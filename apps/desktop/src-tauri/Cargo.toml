@@ -25,7 +25,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
-feed-rs = "2"
+feed-rs = "3"
 uuid = {version="1", features= ["v4"] }
 chrono = "0.4"
 dotenvy = "0.15"
