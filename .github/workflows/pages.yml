@@ -40,7 +40,7 @@ jobs:
         run: |
           pnpm test:landing
           pnpm build:landing
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v3
         with:
           path: apps/landing-page/dist
