@@ -1,0 +1,1556 @@
+/* Personal Investment Journal — styled strictly with traday native theme tokens.
+   Shared primitives (.jm-pill, .jm-primary-btn, .jm-search, .jm-select, .jm-empty-card,
+   .jm-inline-error, .jf-del-icon) live in ../shared.css. */
+
+.jm-root,
+.jd-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 20px 16px;
+  gap: 11px;
+  overflow: hidden;
+}
+
+/* Journal Stance Tones */
+.jm-stance-holding {
+  background: var(--tint);
+  color: var(--accent);
+}
+.jm-stance-abandoned {
+  background: var(--control-tint);
+  color: var(--control-ink);
+}
+.jm-stance-focused {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  color: var(--accent);
+}
+.jm-stance-watching {
+  background: var(--page);
+  color: var(--muted);
+  border: 1px solid var(--hair);
+}
+.jm-stance-txt-holding,
+.jm-stance-txt-focused {
+  color: var(--accent);
+}
+.jm-stance-txt-abandoned {
+  color: var(--j-down);
+}
+.jm-stance-txt-watching {
+  color: var(--ink);
+}
+
+/* Unified Matrix Filter Toolbar */
+.jm-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 13px;
+  flex: none;
+}
+.jm-date-range {
+  height: 30px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
+.jm-date-range input {
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  outline: none;
+  width: 92px;
+}
+.jm-range-sep {
+  font-size: 11px;
+  color: var(--muted);
+}
+.jm-meta-counts {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  padding: 0 4px;
+}
+.jm-meta-counts b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.jm-toolbar-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.jm-chip-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.jm-chip-btn:hover {
+  background: var(--hover);
+}
+.jm-chip-btn.is-bronze {
+  background: var(--control-tint);
+  border-color: color-mix(in srgb, var(--control-ink) 32%, var(--hair));
+  color: var(--control-ink);
+  font-weight: 600;
+}
+
+/* High-Density Matrix Shell */
+.jm-matrix-shell {
+  flex: 1;
+  min-height: 0;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.jm-matrix-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.jm-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+}
+.jm-th-corner {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  width: 196px;
+  min-width: 196px;
+  padding: 13px 14px;
+  background: color-mix(in srgb, var(--page) 70%, var(--panel));
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  vertical-align: top;
+  text-align: left;
+  font-weight: 400;
+}
+.jm-corner-top {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.jm-corner-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.jm-corner-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+.jm-corner-foot {
+  margin-top: 46px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.jm-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* Sticky Ticker Column Header */
+.jm-th-ticker {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  width: 276px;
+  min-width: 268px;
+  padding: 11px 13px;
+  background: var(--panel);
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  vertical-align: top;
+  text-align: left;
+  font-weight: 400;
+}
+.jm-th-ticker.is-selected {
+  background: color-mix(in srgb, var(--control-ink) 4%, var(--panel));
+}
+.jm-th-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jm-th-ident {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.jm-th-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+}
+.jm-th-sym {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.jm-th-cn {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-th-edit {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px;
+  border-radius: 5px;
+  cursor: pointer;
+  opacity: 0.55;
+  display: inline-flex;
+  align-items: center;
+}
+.jm-th-ticker:hover .jm-th-edit {
+  opacity: 1;
+}
+.jm-th-edit:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.jm-th-price-col {
+  text-align: right;
+  flex: none;
+}
+.jm-th-price {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.jm-th-chg {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* 60D Sparkline */
+.jm-spark-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 7px;
+}
+.jm-spark {
+  width: 100%;
+  height: 26px;
+  display: block;
+}
+.jm-spark-line {
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.jm-spark-area {
+  opacity: 0.12;
+}
+.jm-spark.is-up .jm-spark-line {
+  stroke: var(--j-up);
+}
+.jm-spark.is-up .jm-spark-area {
+  fill: var(--j-up);
+}
+.jm-spark.is-down .jm-spark-line {
+  stroke: var(--j-down);
+}
+.jm-spark.is-down .jm-spark-area {
+  fill: var(--j-down);
+}
+.jm-spark-empty {
+  width: 100%;
+  height: 26px;
+  display: flex;
+  align-items: center;
+}
+.jm-spark-empty span {
+  width: 100%;
+  border-top: 1px dashed var(--hair);
+}
+.jm-spark-label {
+  font-size: 10px;
+  color: var(--muted);
+  flex: none;
+}
+
+/* Standard PE / Fwd PE Row */
+.jm-val-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid color-mix(in srgb, var(--hair) 70%, transparent);
+}
+.jm-val-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 11px;
+}
+.jm-val-k {
+  color: var(--muted);
+}
+.jm-val-v {
+  font-weight: 650;
+  color: var(--ink);
+}
+.jm-catalyst-line {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-catalyst-line.has-catalyst {
+  color: var(--control-ink);
+  font-weight: 500;
+}
+.jm-catalyst-line span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+/* Sticky Left Date Column */
+.jm-td-date {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: color-mix(in srgb, var(--page) 45%, var(--panel));
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  vertical-align: top;
+  padding: 0;
+  font-weight: 400;
+  text-align: left;
+}
+.jm-date-card {
+  width: 100%;
+  min-height: 158px;
+  border: 0;
+  background: transparent;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.jm-date-card:hover {
+  background: color-mix(in srgb, var(--hover) 55%, transparent);
+}
+.jm-date-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.jm-date-str {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.jm-date-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.jm-chev {
+  color: var(--muted);
+}
+.jm-date-headline {
+  font-size: 11.5px;
+  color: var(--ink);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.jm-date-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.jm-cnt {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  color: var(--muted);
+}
+.jm-cnt.is-bronze {
+  border-color: color-mix(in srgb, var(--control-ink) 35%, var(--hair));
+  color: var(--control-ink);
+  background: var(--control-tint);
+  font-weight: 600;
+}
+.jm-date-macro {
+  font-size: 11px;
+  color: var(--control-ink);
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 7px;
+  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.jm-date-macro span:first-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-date-macro.is-muted {
+  color: var(--muted);
+  border-style: dashed;
+}
+
+/* Matrix Cell */
+.jm-td-cell {
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  vertical-align: top;
+  padding: 0;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.jm-td-cell:hover {
+  background: color-mix(in srgb, var(--page) 70%, var(--panel));
+}
+.jm-td-cell.is-selected {
+  background: color-mix(in srgb, var(--accent) 4.5%, var(--panel));
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.jm-td-cell.is-empty {
+  cursor: default;
+}
+.jm-empty-cell-btn {
+  width: 100%;
+  height: 158px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  opacity: 0.4;
+  cursor: pointer;
+}
+.jm-empty-cell-btn:hover {
+  opacity: 1;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+
+.jm-cell {
+  padding: 11px 12px;
+  min-height: 158px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jm-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.jm-stance-flow {
+  position: relative;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.jm-flow-prev,
+.jm-flow-arrow {
+  color: var(--muted);
+  font-weight: 500;
+}
+.jm-detail-hint {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  white-space: nowrap;
+  pointer-events: none;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.jm-td-cell:hover .jm-detail-hint,
+.jm-td-cell.is-selected .jm-detail-hint {
+  opacity: 1;
+}
+.jm-cell-price {
+  flex: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11.5px;
+}
+.jm-cell-price b {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+/* Uniform 3-Row Stacked 3-Tier Target Price Strip */
+.jm-targets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--hair);
+  border-radius: 9px;
+  background: var(--page);
+  overflow: hidden;
+}
+.jm-tier {
+  padding: 6px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  border-right: 1px solid var(--hair);
+  text-align: center;
+}
+.jm-tier:last-child {
+  border-right: 0;
+}
+.jm-tier.is-base {
+  background: var(--tint);
+}
+.jm-tier-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.jm-tier.is-base .jm-tier-label {
+  color: var(--accent);
+}
+.jm-tier-price {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.jm-tier.is-base .jm-tier-price {
+  color: var(--accent);
+}
+.jm-tier-pct {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.jm-cell-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink);
+  font-weight: 500;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.jm-cell-summary.is-carried {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.jm-cell-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--hair) 70%, transparent);
+  font-size: 11px;
+}
+.jm-foot-note {
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-foot-alert {
+  color: var(--j-down);
+  background: var(--j-down-bg);
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-foot-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-weight: 600;
+}
+.jm-foot-badge.is-bronze {
+  background: var(--control-tint);
+  color: var(--control-ink);
+}
+.jm-foot-tag {
+  flex: none;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.jm-matrix-footer {
+  padding: 8px 14px;
+  border-top: 1px solid var(--hair);
+  background: color-mix(in srgb, var(--page) 60%, var(--panel));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  flex: none;
+}
+.jm-link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+.jm-link-btn:hover {
+  text-decoration: underline;
+}
+
+/* =====================================================================
+   Stock Detail View with 4-Way Matrix D-Pad
+===================================================================== */
+.jd-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  flex: none;
+}
+.jd-id-block {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.jd-monogram {
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  background: var(--ink);
+  color: var(--panel);
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex: none;
+}
+.jd-title-meta {
+  min-width: 0;
+}
+.jd-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jd-title-row h1 {
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  margin: 0;
+}
+.jd-sub-row {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* 4-Way Matrix D-Pad */
+.jd-dpad-box {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px 6px 14px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+}
+.jd-dpad-hints {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.5;
+  text-align: right;
+}
+.jd-dpad {
+  display: grid;
+  grid-template-columns: repeat(3, 28px);
+  grid-template-rows: repeat(2, 24px);
+  gap: 3px;
+}
+.jd-dpad-btn {
+  border: 1px solid var(--hair);
+  border-radius: 6px;
+  background: var(--page);
+  color: var(--ink);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.jd-dpad-btn:hover:not(:disabled) {
+  background: var(--tint);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.jd-dpad-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.jd-dpad-btn.is-up-btn {
+  grid-column: 2;
+  grid-row: 1;
+}
+.jd-dpad-btn.is-left-btn {
+  grid-column: 1;
+  grid-row: 2;
+}
+.jd-dpad-btn.is-down-btn {
+  grid-column: 2;
+  grid-row: 2;
+}
+.jd-dpad-btn.is-right-btn {
+  grid-column: 3;
+  grid-row: 2;
+}
+
+/* Inner Tabs */
+.jd-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--hair);
+  flex: none;
+  gap: 12px;
+}
+.jd-tabs {
+  display: flex;
+  gap: 18px;
+}
+.jd-tab {
+  border: 0;
+  background: transparent;
+  padding: 6px 2px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.jd-tab.is-active {
+  color: var(--ink);
+  font-weight: 600;
+}
+.jd-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.jd-tab-cnt {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: var(--hover);
+  color: var(--muted);
+}
+.jd-tab-actions {
+  display: flex;
+  gap: 8px;
+  padding-bottom: 6px;
+}
+
+.jd-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 16px;
+  scrollbar-width: thin;
+}
+.jd-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.jd-card {
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 14px;
+  padding: 15px 17px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.jd-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jd-card-head h2 {
+  font-size: 14px;
+  font-weight: 650;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.jd-bronze-ico {
+  color: var(--control-ink);
+}
+.jd-head-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.jd-prose {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--ink);
+  white-space: pre-wrap;
+}
+.jd-summary-quote {
+  padding: 8px 11px;
+  border-left: 2px solid var(--accent);
+  background: var(--page);
+  border-radius: 0 8px 8px 0;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.jd-sub-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.jd-sub-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.jd-sub-box.is-alert {
+  background: var(--j-down-bg);
+  border-color: color-mix(in srgb, var(--j-down) 26%, var(--hair));
+}
+.jd-sub-head {
+  font-size: 12px;
+  font-weight: 650;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.jd-sub-head span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.jd-sub-box.is-alert .jd-sub-head {
+  color: var(--j-down);
+}
+.jd-sub-box p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.jd-sub-box.is-alert p {
+  color: var(--ink);
+}
+
+/* Catalyst List */
+.jd-catalyst-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.jd-catalyst-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.jd-catalyst-item.is-warm {
+  background: var(--control-tint);
+  border-color: color-mix(in srgb, var(--control-ink) 26%, var(--hair));
+}
+.jd-catalyst-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.jd-catalyst-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.jd-empty-inner {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 20px 0;
+}
+
+/* 3-Tier Visual Scenario Ruler */
+.jd-review-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.jd-ruler-wrap {
+  padding: 24px 12px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.jd-ruler-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--j-down) 28%, var(--panel)) 0%,
+    var(--tint) 50%,
+    color-mix(in srgb, var(--accent) 36%, var(--panel)) 100%
+  );
+  border: 1px solid var(--hair);
+}
+.jd-tick {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 2px;
+  height: 12px;
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  border-radius: 1px;
+}
+.jd-tick.is-base {
+  width: 3px;
+  height: 16px;
+  background: var(--accent);
+}
+.jd-ruler-pin {
+  position: absolute;
+  top: -26px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+.jd-pin-tag {
+  background: var(--ink);
+  color: var(--panel);
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 2px 7px;
+  border-radius: 5px;
+  white-space: nowrap;
+}
+.jd-pin-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ink);
+  border: 2px solid var(--panel);
+}
+.jd-ruler-labels {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  text-align: center;
+}
+.jd-rl-col {
+  padding: 5px 8px;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.jd-rl-col.is-base {
+  background: var(--tint);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--hair));
+}
+.jd-rl-k {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.jd-rl-col.is-base .jd-rl-k,
+.jd-rl-col.is-base .jd-rl-v {
+  color: var(--accent);
+}
+.jd-rl-v {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.jd-rl-v em {
+  font-style: normal;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.jd-tracks {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.jd-track {
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.jd-track-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.jd-track-meta {
+  font-size: 11.5px;
+  color: var(--accent);
+  font-weight: 600;
+}
+.jd-track p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.jd-verdict-bar {
+  padding-top: 10px;
+  border-top: 1px solid var(--hair);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jd-verdict-btns {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+/* History & Methods Tabs */
+.jd-history-list,
+.jd-methods-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.jd-history-item,
+.jd-method-item {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jd-method-item {
+  cursor: pointer;
+}
+.jd-method-item:hover {
+  border-color: var(--accent);
+}
+.jd-history-head,
+.jd-method-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jd-history-time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.jd-history-inv {
+  margin: 0;
+  font-size: 12px;
+  color: var(--j-down);
+}
+
+/* =====================================================================
+   Daily Layered Record View
+===================================================================== */
+.jday-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+}
+.jday-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jday-top-left,
+.jday-top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jday-eyebrow {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  color: var(--control-ink);
+}
+.jday-counters {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.jday-counters b {
+  color: var(--ink);
+  font-size: 11.5px;
+  margin-left: 3px;
+}
+.jday-counters .jday-bronze {
+  color: var(--control-ink);
+}
+.jday-title-block h1 {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0 0 2px;
+}
+.jday-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.jday-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.jday-sec-head h2 {
+  font-size: 13.5px;
+  font-weight: 650;
+  margin: 0;
+}
+.jday-events-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.jday-event-card {
+  padding: 13px 15px;
+  gap: 6px;
+}
+.jday-event-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.jday-event-card h3 {
+  font-size: 13.5px;
+  font-weight: 650;
+  margin: 0;
+}
+.jday-event-card p {
+  margin: 0;
+  line-height: 1.55;
+}
+.jday-macro-list {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.jday-macro-row {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--hair);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+.jday-macro-row:last-child {
+  border-bottom: 0;
+}
+.jday-macro-body h3 {
+  font-size: 13.5px;
+  font-weight: 650;
+  margin: 0 0 3px;
+}
+.jday-macro-body p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.jday-evidence {
+  flex: none;
+  padding: 3px 10px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--hair);
+}
+.jday-evidence.is-support {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--hair));
+}
+.jday-evidence.is-mixed {
+  background: var(--j-warn-bg);
+  color: var(--j-warn);
+  border-color: color-mix(in srgb, var(--j-warn) 28%, var(--hair));
+}
+.jday-evidence.is-against {
+  background: var(--j-down-bg);
+  color: var(--j-down);
+  border-color: color-mix(in srgb, var(--j-down) 28%, var(--hair));
+}
+.jday-table-wrap {
+  padding: 0;
+  overflow: auto;
+}
+.jday-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.jday-table th {
+  text-align: left;
+  padding: 9px 14px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--page) 60%, var(--panel));
+  border-bottom: 1px solid var(--hair);
+}
+.jday-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hair);
+  vertical-align: middle;
+}
+.jday-table tr:last-child td {
+  border-bottom: 0;
+}
+.jday-table tbody tr {
+  cursor: pointer;
+}
+.jday-table tbody tr:hover {
+  background: color-mix(in srgb, var(--page) 75%, var(--panel));
+}
+.jday-table .is-right {
+  text-align: right;
+}
+.jday-table .is-nowrap {
+  white-space: nowrap;
+}
+.jday-empty-inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 15px;
+}
+
+/* =====================================================================
+   Forms & AI Proposal Card in Assistant
+===================================================================== */
+.jf-form {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.jf-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  min-width: 0;
+}
+.jf-form .jf-select {
+  height: 34px;
+  width: 100%;
+}
+.jf-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.jf-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.jf-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.jf-grid-2-tight {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.jf-target-box {
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.jf-target-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+}
+.jf-target-box label.is-base {
+  color: var(--accent);
+}
+.jf-pct-hint {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+  margin-left: 4px;
+}
+.jf-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+}
+.jf-sublist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+}
+.jf-catalyst-row {
+  display: grid;
+  grid-template-columns: 102px 1.2fr 132px 1fr 28px;
+  gap: 8px;
+  align-items: center;
+}
+.jf-macro-edit-card {
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.jf-macro-edit-top {
+  display: grid;
+  grid-template-columns: 1fr 100px 28px;
+  gap: 8px;
+  align-items: center;
+}
+
+/* AI Assistant Journal Confirmation Card */
+.journal-suggestion .js-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+.journal-suggestion .js-targets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--page);
+  overflow: hidden;
+  margin: 8px 0;
+}
+.journal-suggestion .js-tier {
+  padding: 5px 4px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border-right: 1px solid var(--hair);
+}
+.journal-suggestion .js-tier:last-child {
+  border-right: 0;
+}
+.journal-suggestion .js-tier.is-base {
+  background: var(--tint);
+  color: var(--accent);
+}
+.journal-suggestion .js-tier span {
+  font-size: 10px;
+  color: var(--muted);
+}
+.journal-suggestion .js-tier.is-base span {
+  color: var(--accent);
+}
+.journal-suggestion .js-tier b {
+  font-size: 12px;
+}
+.journal-suggestion .js-extra {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin: 4px 0;
+}
+
+@container (max-width: 780px) {
+  .jd-two-col,
+  .jd-tracks,
+  .jd-sub-grid,
+  .jday-events-grid,
+  .jf-grid-4,
+  .jf-grid-3,
+  .jf-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .jf-catalyst-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

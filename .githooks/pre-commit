@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+# Collect staged Added/Copied/Modified/Renamed files
+staged_files=()
+while IFS= read -r -d '' file; do
+  staged_files+=("$file")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+if [[ ${#staged_files[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# 1. Safety guards: forbidden files, oversized blobs, conflict markers, secrets
+# ---------------------------------------------------------------------------
+max_bytes=$((2 * 1024 * 1024)) # 2 MiB
+conflict_re='^\+((<){7} |(=){7}$|(>){7} )'
+secret_re='(-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|sk-(proj|ant|live)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{24,}|gh[pou]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})'
+home_path_re='/Users/[A-Za-z0-9._-]+/'
+
+guard_failed=0
+
+for file in "${staged_files[@]}"; do
+  base="$(basename "$file")"
+
+  # 1a. Block sensitive / local-only / build files even if added with `git add -f`
+  case "$file" in
+    .env|*/.env|connection.env|*/connection.env|build/*|apps/*/dist/*|apps/*/dist-native/*)
+      echo "pre-commit: Blocked forbidden file: $file" >&2
+      guard_failed=1
+      continue
+      ;;
+    .env.*|*/.env.*)
+      if [[ "$base" != ".env.example" ]]; then
+        echo "pre-commit: Blocked local env file: $file" >&2
+        guard_failed=1
+        continue
+      fi
+      ;;
+    *.sqlite|*.sqlite3|*.sqlite-wal|*.sqlite-shm|*.db|*.db-wal|*.db-shm|*.p12|*.p8|*.pem|*.key)
+      echo "pre-commit: Blocked local database or key material: $file" >&2
+      guard_failed=1
+      continue
+      ;;
+  esac
+
+  # 1b. Block oversized blobs (> 2 MiB)
+  blob_size="$(git cat-file -s ":$file" 2>/dev/null || echo 0)"
+  if [[ "$blob_size" -gt "$max_bytes" ]]; then
+    echo "pre-commit: File exceeds 2 MiB limit ($blob_size bytes): $file" >&2
+    guard_failed=1
+  fi
+
+  # 1c. Check shell script syntax on staged content
+  case "$file" in
+    *.sh|.githooks/*)
+      if ! git show ":$file" | bash -n; then
+        echo "pre-commit: Shell syntax error in $file" >&2
+        guard_failed=1
+      fi
+      ;;
+  esac
+
+  # 1d. Scan added text lines for merge conflict markers, secrets, and personal paths
+  case "$file" in
+    apps/desktop/src-tauri/THIRD_PARTY_NOTICES.txt|pnpm-lock.yaml|apps/desktop/src-tauri/Cargo.lock|.githooks/*)
+      continue
+      ;;
+  esac
+
+  numstat="$(git diff --cached --numstat -- "$file")"
+  if [[ "$numstat" == $'-\t-'* ]]; then
+    continue
+  fi
+
+  added_lines="$(git diff --cached -U0 -- "$file" | grep -E '^\+[^+]' || true)"
+  if [[ -n "$added_lines" ]]; then
+    if printf '%s\n' "$added_lines" | grep -qE "$conflict_re"; then
+      echo "pre-commit: Unresolved merge conflict marker in $file" >&2
+      guard_failed=1
+    fi
+
+    if printf '%s\n' "$added_lines" | grep -qE "$secret_re"; then
+      echo "pre-commit: Possible secret or private key detected in $file" >&2
+      guard_failed=1
+    fi
+
+    if printf '%s\n' "$added_lines" | grep -E "$home_path_re" | grep -vqE '/Users/(example|you|your-name|username|user)/'; then
+      echo "pre-commit: Local macOS home path (/Users/...) detected in $file" >&2
+      guard_failed=1
+    fi
+  fi
+done
+
+if [[ $guard_failed -ne 0 ]]; then
+  echo "pre-commit: Aborted by safety guard (use --no-verify only if you verified it is a false positive)." >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Auto-format staged desktop (Prettier) and Rust (rustfmt) files
+# ---------------------------------------------------------------------------
+prettier_full=()
+prettier_partial=()
+rust_full=()
+rust_partial=()
+
+for file in "${staged_files[@]}"; do
+  [[ -f "$file" ]] || continue
+
+  is_partial=0
+  if ! git diff --quiet -- "$file"; then
+    is_partial=1
+  fi
+
+  case "$file" in
+    apps/desktop/src/*|apps/desktop/tests/*|apps/desktop/scripts/*.mjs|apps/desktop/vite.config.ts)
+      case "$file" in
+        *.ts|*.tsx|*.js|*.mjs|*.css|*.json)
+          rel="${file#apps/desktop/}"
+          if [[ $is_partial -eq 1 ]]; then
+            prettier_partial+=("$rel")
+          else
+            prettier_full+=("$rel")
+          fi
+          ;;
+      esac
+      ;;
+    apps/desktop/src-tauri/*.rs)
+      case "$file" in
+        apps/desktop/src-tauri/target/*|apps/desktop/src-tauri/gen/*) ;;
+        *)
+          if [[ $is_partial -eq 1 ]]; then
+            rust_partial+=("$file")
+          else
+            rust_full+=("$file")
+          fi
+          ;;
+      esac
+      ;;
+  esac
+done
+
+if [[ ${#prettier_full[@]} -gt 0 || ${#prettier_partial[@]} -gt 0 ]]; then
+  prettier_bin="$repo_root/apps/desktop/node_modules/.bin/prettier"
+  if [[ ! -x "$prettier_bin" ]]; then
+    echo "pre-commit: Prettier not found at apps/desktop/node_modules/.bin/prettier." >&2
+    echo "Run 'pnpm install --frozen-lockfile' (or bypass once with --no-verify)." >&2
+    exit 1
+  fi
+
+  if [[ ${#prettier_full[@]} -gt 0 ]]; then
+    (cd "$repo_root/apps/desktop" && "$prettier_bin" --write --log-level warn "${prettier_full[@]}")
+    for rel in "${prettier_full[@]}"; do
+      git add -- "apps/desktop/$rel"
+    done
+  fi
+
+  if [[ ${#prettier_partial[@]} -gt 0 ]]; then
+    unformatted_partial=()
+    for rel in "${prettier_partial[@]}"; do
+      if ! cmp -s <(git show ":apps/desktop/$rel") <(cd "$repo_root/apps/desktop" && git show ":apps/desktop/$rel" | "$prettier_bin" --stdin-filepath "$rel"); then
+        unformatted_partial+=("apps/desktop/$rel")
+      fi
+    done
+    if [[ ${#unformatted_partial[@]} -gt 0 ]]; then
+      printf 'pre-commit: Partially staged files are not formatted:\n' >&2
+      printf '  %s\n' "${unformatted_partial[@]}" >&2
+      echo "Format them with 'pnpm format' and re-stage (skipped auto-write to protect unstaged edits)." >&2
+      exit 1
+    fi
+  fi
+fi
+
+if [[ ${#rust_full[@]} -gt 0 || ${#rust_partial[@]} -gt 0 ]]; then
+  if ! command -v rustfmt >/dev/null 2>&1; then
+    echo "pre-commit: rustfmt not found in PATH." >&2
+    echo "Install it via 'rustup component add rustfmt' (or bypass once with --no-verify)." >&2
+    exit 1
+  fi
+
+  if [[ ${#rust_full[@]} -gt 0 ]]; then
+    rustfmt --edition 2021 "${rust_full[@]}"
+    git add -- "${rust_full[@]}"
+  fi
+
+  if [[ ${#rust_partial[@]} -gt 0 ]]; then
+    unformatted_rust=()
+    for file in "${rust_partial[@]}"; do
+      if ! cmp -s <(git show ":$file") <(git show ":$file" | rustfmt --edition 2021); then
+        unformatted_rust+=("$file")
+      fi
+    done
+    if [[ ${#unformatted_rust[@]} -gt 0 ]]; then
+      printf 'pre-commit: Partially staged Rust files are not formatted:\n' >&2
+      printf '  %s\n' "${unformatted_rust[@]}" >&2
+      echo "Format them with 'cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml' and re-stage (skipped auto-write to protect unstaged edits)." >&2
+      exit 1
+    fi
+  fi
+fi

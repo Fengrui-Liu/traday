@@ -1,0 +1,228 @@
+import {
+  fetchJournalQuotes,
+  journalEntryHistory,
+  listJournal,
+  saveJournalDay,
+  saveJournalEntry,
+  saveJournalTicker,
+} from "../../lib/ipc/journal"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  buildMatrixModel,
+  type JournalBundle,
+  type JournalDay,
+  type JournalEntry,
+  type JournalFocus,
+  type JournalQuote,
+  type JournalTicker,
+  type MatrixFilters,
+} from "./index"
+
+export type JournalViewState =
+  | { mode: "matrix" }
+  | { mode: "detail"; symbol: string; sessionDate: string; entryId: string }
+  | { mode: "day"; sessionDate: string }
+
+export type JournalEntryEditorState = {
+  value: JournalEntry
+  isNew: boolean
+  after?: (entry: JournalEntry) => void
+}
+
+export function useJournal(epoch: number) {
+  const [bundle, setBundle] = useState<JournalBundle>({ entries: [], days: [], tickers: [] })
+  const [quotes, setQuotes] = useState<Record<string, JournalQuote>>({})
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [view, setView] = useState<JournalViewState>({ mode: "matrix" })
+  const [selectedCell, setSelectedCell] = useState<{ symbol: string; sessionDate: string } | null>(null)
+  const [hideWeight, setHideWeight] = useState(false)
+  const [filters, setFilters] = useState<MatrixFilters>({
+    query: "",
+    fromDate: "",
+    toDate: "",
+    sort: "stance",
+    onlyReview: false,
+  })
+  const [entryEditor, setEntryEditor] = useState<JournalEntryEditorState | null>(null)
+  const [tickerEditor, setTickerEditor] = useState<{ value: JournalTicker; isNew: boolean } | null>(null)
+  const [dayEditor, setDayEditor] = useState<JournalDay | null>(null)
+  const quoteRun = useRef(0)
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    try {
+      const next = await listJournal()
+      setBundle(next)
+      setError("")
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
+  const symbolsKey = useMemo(() => {
+    const syms = new Set<string>()
+    for (const t of bundle.tickers) syms.add(t.symbol)
+    for (const e of bundle.entries) syms.add(e.symbol)
+    return Array.from(syms).sort().join(",")
+  }, [bundle])
+
+  useEffect(() => {
+    if (!symbolsKey) return
+    const symbols = symbolsKey.split(",").filter(Boolean)
+    const run = ++quoteRun.current
+    void fetchJournalQuotes(symbols, epoch)
+      .then((next) => {
+        if (quoteRun.current === run) setQuotes(next)
+      })
+      .catch(() => {})
+  }, [symbolsKey, epoch])
+
+  const matrix = useMemo(() => buildMatrixModel(bundle, filters), [bundle, filters])
+
+  const focus: JournalFocus = useMemo(() => {
+    if (view.mode === "detail") {
+      return {
+        view: "detail",
+        symbol: view.symbol,
+        sessionDate: view.sessionDate,
+        entryId: view.entryId,
+      }
+    }
+    if (view.mode === "day") {
+      return {
+        view: "day",
+        sessionDate: view.sessionDate,
+      }
+    }
+    if (selectedCell) {
+      const cell = bundle.entries.find(
+        (e) => e.symbol === selectedCell.symbol && e.sessionDate === selectedCell.sessionDate,
+      )
+      return {
+        view: "matrix",
+        symbol: selectedCell.symbol,
+        sessionDate: selectedCell.sessionDate,
+        entryId: cell?.id,
+      }
+    }
+    return { view: "matrix" }
+  }, [view, selectedCell, bundle.entries])
+
+  async function persistEntry(item: JournalEntry, remove = false) {
+    setBusy(true)
+    try {
+      const saved = await saveJournalEntry(item, remove)
+      const next = await listJournal()
+      setBundle(next)
+      if (saved) {
+        setSelectedCell({ symbol: saved.symbol, sessionDate: saved.sessionDate })
+        if (view.mode === "detail" && view.entryId === item.id) {
+          setView({
+            mode: "detail",
+            symbol: saved.symbol,
+            sessionDate: saved.sessionDate,
+            entryId: saved.id,
+          })
+        }
+      } else if (remove && view.mode === "detail" && view.entryId === item.id) {
+        setView({ mode: "matrix" })
+      }
+      return saved
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function persistDay(day: JournalDay) {
+    setBusy(true)
+    try {
+      const saved = await saveJournalDay(day)
+      setBundle((old) => ({
+        ...old,
+        days: [saved, ...old.days.filter((d) => d.sessionDate !== saved.sessionDate)].sort((a, b) =>
+          b.sessionDate.localeCompare(a.sessionDate),
+        ),
+      }))
+      return saved
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function persistTicker(ticker: JournalTicker, remove = false) {
+    setBusy(true)
+    try {
+      const saved = await saveJournalTicker(ticker, remove)
+      setBundle((old) => ({
+        ...old,
+        tickers: saved
+          ? [saved, ...old.tickers.filter((t) => t.symbol !== saved.symbol)].sort((a, b) =>
+              a.symbol.localeCompare(b.symbol),
+            )
+          : old.tickers.filter((t) => t.symbol !== ticker.symbol),
+      }))
+      return saved
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function openDetail(entry: JournalEntry) {
+    setSelectedCell({ symbol: entry.symbol, sessionDate: entry.sessionDate })
+    setView({
+      mode: "detail",
+      symbol: entry.symbol,
+      sessionDate: entry.sessionDate,
+      entryId: entry.id,
+    })
+  }
+
+  function openDay(sessionDate: string) {
+    setView({ mode: "day", sessionDate })
+  }
+
+  function backToMatrix() {
+    setView({ mode: "matrix" })
+  }
+
+  return {
+    bundle,
+    quotes,
+    loading,
+    error,
+    busy,
+    refresh,
+    matrix,
+    view,
+    focus,
+    selectedCell,
+    setSelectedCell,
+    hideWeight,
+    setHideWeight,
+    filters,
+    setFilters,
+    entryEditor,
+    setEntryEditor,
+    tickerEditor,
+    setTickerEditor,
+    dayEditor,
+    setDayEditor,
+    persistEntry,
+    persistDay,
+    persistTicker,
+    journalEntryHistory,
+    openDetail,
+    openDay,
+    backToMatrix,
+  }
+}
+
+export type JournalStore = ReturnType<typeof useJournal>

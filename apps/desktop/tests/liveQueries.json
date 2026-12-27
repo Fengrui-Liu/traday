@@ -1,0 +1,12 @@
+{
+  "market": {
+    "title": "半导体股与 SPY",
+    "library": "dashboard",
+    "source": "root = Dashboard([marketSection])\nmarketSection = Section(\"\", [marketRow])\nmarketRow = Row([marketCard], 320)\nmarketCard = Card(\"半导体股与 SPY\", [trend], \"full\", \"共同交易日首日 = 100，SPY 为独立基准\", [period])\n$days = \"20\"\nperiod = ChipFilter($days, [{value:\"5\", label:\"近 5 日\"}, {value:\"20\", label:\"近 20 日\"}, {value:\"60\", label:\"近 60 日\"}])\nprices = Query(\"market\", {connection: \"yahoo\", days: $days}, {rows: []})\ntrend = TimeSeries(prices.rows.day, [Series(\"MU\", prices.rows.MU), Series(\"NVDA\", prices.rows.NVDA), Series(\"AMD\", prices.rows.AMD), Series(\"SPY\", prices.rows.SPY)], \"line\", \"number\")"
+  },
+  "reports": {
+    "title": "半导体毛利率",
+    "library": "dashboard",
+    "source": "root = Dashboard([filings])\nfilings = Section(\"\", [marginRow])\nmarginRow = Row([marginCard], 320)\nmarginCard = Card(\"半导体毛利率\", [comparison], \"full\", \"按财季期末所在自然季 · %\", [quarters])\n$period = \"4\"\nquarters = ChipFilter($period, [{value:\"4\",label:\"近四季\"},{value:\"8\",label:\"近八季\"}])\ndata = Query(\"reports\", {connection: \"sec\", quarters: $period}, {rows: []})\ncomparison = TimeSeries(data.rows.quarter, [Series(\"MU\",data.rows.MU),Series(\"NVDA\",data.rows.NVDA)], \"line\", \"number\")"
+  }
+}

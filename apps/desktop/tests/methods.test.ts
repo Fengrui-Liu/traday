@@ -1,0 +1,48 @@
+import { describe, it, expect } from "vitest"
+import { tagsOf } from "../src/lib/tags"
+import { fresh, matchesMethod, reviewDraft, type Review } from "../src/features/methods/methods"
+
+const example: Review = {
+  kind: "experience",
+  key: "turn",
+  title: "检查库存",
+  body: "核查库存增速",
+  quote: "常常漏掉库存",
+  scope: "制造业",
+}
+
+describe("研究方法", () => {
+  it("手动和对话共用内容结构，新建议只作为未启用的草稿", () => {
+    const { value, original } = reviewDraft([], example)
+    expect(original).toBeUndefined()
+    expect(value.enabled).toBe(false)
+    expect(value.revision).toBe(0)
+    expect(value).not.toHaveProperty("key")
+    expect(value.quote).toBe(example.quote)
+    const saved = { ...value, revision: 1 }
+    expect(reviewDraft([saved], example).original).toEqual(saved)
+  })
+  it("核对引用版本，明确指定时只修订该条", () => {
+    const original = { ...fresh("experience"), title: "旧方法", body: "旧内容", revision: 4 }
+    const proposal = { ...example, target: { id: original.id, revision: 4 } }
+    const result = reviewDraft([original], proposal)
+    expect(result.value.id).toEqual(original.id)
+    expect(result.value.body).toEqual(example.body)
+    expect(() => reviewDraft([], proposal)).toThrow("已变化")
+    expect(() => reviewDraft([{ ...original, revision: 5 }], proposal)).toThrow("已变化")
+    expect(() => reviewDraft([original], { ...proposal, kind: "profile" })).toThrow("已变化")
+  })
+  it("新增画像偏好保留已经保存的原文", () => {
+    const current = { ...fresh("profile"), body: "旧偏好", revision: 1 }
+    const result = reviewDraft([current], { ...example, kind: "profile" })
+    expect(result.value.id).toBe(current.id)
+    expect(result.value.body).toBe("旧偏好\n\n" + example.body)
+  })
+  it("跨字段分词搜索并去除重复标签", () => {
+    const tags = tagsOf("现金，现金、利润 盈利")
+    expect(tags).toEqual(["现金", "利润", "盈利"])
+    const item = { ...fresh("rule"), title: "营运效率", body: "季度变化", tags, group: "硬件", scope: "MU" }
+    expect(matchesMethod(item, "硬件 季度 利润 mu")).toBe(true)
+    expect(matchesMethod(item, "行业 现金")).toBe(false)
+  })
+})

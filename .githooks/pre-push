@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+# A push should never turn a filtered install into a full workspace install.
+export pnpm_config_verify_deps_before_run=warn
+
+zero_sha="0000000000000000000000000000000000000000"
+
+need_openui=0
+need_desktop=0
+need_rust=0
+need_landing=0
+need_links=0
+shared_config=0
+shared_brand=0
+tags_to_check=()
+
+collect_changed_files() {
+  local local_sha="$1"
+  local remote_sha="$2"
+
+  if [[ "$remote_sha" != "$zero_sha" ]] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    git diff --name-only "$remote_sha..$local_sha"
+  elif git rev-parse --verify --quiet origin/main >/dev/null; then
+    local base
+    base="$(git merge-base origin/main "$local_sha" 2>/dev/null || true)"
+    if [[ -n "$base" && "$base" != "$local_sha" ]]; then
+      git diff --name-only "$base..$local_sha"
+    else
+      git diff-tree --root --no-commit-id --name-only -r "$local_sha"
+    fi
+  else
+    git diff-tree --root --no-commit-id --name-only -r "$local_sha"
+  fi
+}
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ -n "${local_ref:-}" ]] || continue
+  if [[ "$local_sha" == "$zero_sha" ]]; then
+    continue
+  fi
+
+  case "$local_ref" in
+    refs/tags/v*)
+      tags_to_check+=("${local_ref#refs/tags/}")
+      continue
+      ;;
+    refs/tags/*)
+      continue
+      ;;
+  esac
+
+  while IFS= read -r file; do
+    [[ -n "$file" ]] || continue
+    case "$file" in
+      *.md)
+        need_links=1
+        ;;
+      apps/desktop/src/openui/*|apps/desktop/scripts/build-openui-validator.mjs)
+        need_openui=1
+        need_desktop=1
+        ;;
+      apps/desktop/src-tauri/*)
+        need_rust=1
+        ;;
+      apps/desktop/*)
+        need_desktop=1
+        ;;
+      apps/landing-page/*)
+        need_landing=1
+        ;;
+      assets/brand/*)
+        shared_brand=1
+        ;;
+      package.json|pnpm-lock.yaml|pnpm-workspace.yaml)
+        shared_config=1
+        ;;
+    esac
+  done < <(collect_changed_files "$local_sha" "$remote_sha")
+done
+
+# Filtered installs only have the binaries of the selected app. Shared changes
+# add checks for installed apps without weakening checks for direct app edits.
+if [[ $shared_config -eq 1 || $shared_brand -eq 1 ]]; then
+  if [[ -x apps/desktop/node_modules/.bin/tsc ]]; then
+    need_desktop=1
+  elif [[ $need_desktop -eq 0 ]]; then
+    echo "[pre-push] Desktop dependencies absent. CI will check shared changes for desktop."
+  fi
+  if [[ -x apps/landing-page/node_modules/.bin/esbuild ]]; then
+    need_landing=1
+  elif [[ $need_landing -eq 0 ]]; then
+    echo "[pre-push] Landing page dependencies absent. CI will check shared changes for the landing page."
+  fi
+fi
+
+if [[ ${#tags_to_check[@]} -gt 0 ]]; then
+  for tag in "${tags_to_check[@]}"; do
+    echo "[pre-push] Checking version alignment for tag $tag..."
+    node scripts/check-version.mjs "$tag"
+  done
+fi
+
+if [[ $need_links -eq 1 ]]; then
+  echo "[pre-push] Checking Markdown links and anchors..."
+  node scripts/check-links.mjs
+fi
+
+if [[ $need_openui -eq 1 ]]; then
+  echo "[pre-push] Verifying generated OpenUI validator assets..."
+  if git diff --quiet -- apps/desktop/src/openui apps/desktop/scripts/build-openui-validator.mjs apps/desktop/src-tauri/openui; then
+    pnpm --filter traday-desktop run build:validator
+    if ! git diff --exit-code -- apps/desktop/src-tauri/openui; then
+      echo "pre-push: apps/desktop/src-tauri/openui is out of date. Commit regenerated files before pushing." >&2
+      exit 1
+    fi
+  else
+    echo "[pre-push] Skipped OpenUI drift check because working tree has uncommitted edits under openui/." >&2
+  fi
+fi
+
+if [[ $need_desktop -eq 1 ]]; then
+  echo "[pre-push] Running TypeScript typecheck and i18n checks..."
+  pnpm --filter traday-desktop exec tsc --noEmit
+  pnpm --filter traday-desktop exec vitest run tests/i18n.test.ts
+  if [[ $shared_brand -eq 1 ]]; then
+    pnpm --filter traday-desktop exec vite build
+  fi
+fi
+
+if [[ $need_landing -eq 1 ]]; then
+  echo "[pre-push] Running landing page tests..."
+  pnpm test:landing
+  if [[ $shared_brand -eq 1 ]]; then
+    pnpm build:landing
+  fi
+fi
+
+if [[ $need_rust -eq 1 ]]; then
+  echo "[pre-push] Running Rust backend tests..."
+  cargo test --locked --offline --manifest-path apps/desktop/src-tauri/Cargo.toml
+fi

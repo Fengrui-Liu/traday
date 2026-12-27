@@ -1,0 +1,102 @@
+import { invoke } from "./invoke"
+import { tr } from "../i18n"
+import type { InterpreterRequest } from "@openuidev/server"
+import type { QueryResult } from "../../openui/opendashboards"
+import type { Script } from "../../openui/scripts"
+import type { Catalog } from "../workspace"
+
+export const appUpdated = () => invoke<boolean>("app_updated")
+export const restartApp = () => invoke<void>("restart_app")
+export const listTools = () => invoke<Catalog>("list_tools")
+export const setMarket = (allow: boolean) => invoke<Catalog>("set_market_access", { allow })
+export const setSource = (epoch: number, id: string, enabled: boolean | null) =>
+  invoke<Catalog>("set_source", { epoch, id, enabled })
+export type TableInput = { name: string; url: string; path: string }
+export const connectTable = (epoch: number, input: TableInput, provider?: string, httpId?: string) =>
+  invoke<Catalog>("connect_table", {
+    epoch,
+    input,
+    model: provider ? { provider, httpId: provider === "http" ? httpId : null } : null,
+  })
+export type McpInput = { name: string; url: string; authHeader: string }
+export const connectMcp = (epoch: number, input: McpInput) => invoke<Catalog>("connect_mcp", { epoch, input })
+export const authorizeMcp = (epoch: number, id: string, names: string[]) =>
+  invoke<Catalog>("authorize_mcp", { epoch, id, names })
+export const refreshMcp = (epoch: number, id: string) => invoke<Catalog>("refresh_mcp", { epoch, id })
+export type HttpEndpointInfo = {
+  id: string
+  model: string
+  host: string
+  baseUrl?: string
+  local?: boolean
+  hasKey?: boolean
+}
+export type ProvidersSnapshot = {
+  codex: boolean
+  codexPath?: string | null
+  claude?: boolean
+  claudePath?: string | null
+  antigravity: boolean
+  antigravityPath?: string | null
+  http: HttpEndpointInfo | null
+}
+export type HttpConnectionInput = {
+  baseUrl: string
+  model: string
+  localOnly?: boolean
+}
+export type ConnectionTestResult = {
+  ok: boolean
+  message: string
+  path?: string
+  version?: string
+}
+export const connections = () => invoke<ProvidersSnapshot>("connections")
+export const saveHttpConnection = (input: HttpConnectionInput) =>
+  invoke<ProvidersSnapshot>("save_http_connection", { input })
+export const testConnection = (
+  provider: "codex" | "claude" | "antigravity" | "http",
+  input?: HttpConnectionInput,
+) =>
+  invoke<ConnectionTestResult>("test_connection", { provider, input: input ?? null }).then((result) => ({
+    ...result,
+    message: result.ok ? tr("ai.testOk", { detail: result.message }) : result.message,
+  }))
+export const openExternalUrl = (url: string) => invoke<void>("open_external_url", { url })
+export type Quote = {
+  symbol: string
+  currency: string
+  close: number
+  from: string
+  changePct: number
+  count: number
+  requested: number | null
+}
+export type RowSet = QueryResult & {
+  connection: string
+  provider: string
+  source: string
+  secCache?: { observedAt: string; reason: string }
+  filings?: Record<string, unknown>[]
+  periodEnds?: Record<string, string>
+  asOf: string
+  quote?: Quote
+}
+export function query(
+  request: Pick<InterpreterRequest, "name" | "arguments">,
+  date: string,
+  epoch: number,
+  script?: Script,
+  signal?: AbortSignal,
+) {
+  if (!script) return invoke<RowSet>("query_data", { request, date, epoch })
+  signal?.throwIfAborted()
+  const queryId = crypto.randomUUID()
+  const cancel = () => void invoke("cancel_query", { queryId }).catch(() => {})
+  signal?.addEventListener("abort", cancel, { once: true })
+  return invoke<RowSet>("query_data", { request, date, epoch, script, queryId }).finally(() =>
+    signal?.removeEventListener("abort", cancel),
+  )
+}
+
+export const editConnection = () => invoke<void>("edit_connection")

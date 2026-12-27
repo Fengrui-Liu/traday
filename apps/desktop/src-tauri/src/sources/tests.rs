@@ -1,0 +1,593 @@
+use super::*;
+use chrono::{Days, NaiveDate};
+
+#[tokio::test]
+async fn caller_and_network_permissions_are_enforced_in_the_registry() {
+    let mut s = Sources::default();
+    let name = uuid::Uuid::new_v4().simple().to_string();
+    s.session.get_mut().unwrap().registry = Arc::new(Registry::new(vec![
+        yahoo_finance(),
+        crate::sec::source(),
+        fixture(name.clone()),
+    ]));
+    assert_eq!(
+        s.run(
+            Caller::Dashboard,
+            &name,
+            json!({"connection":"fixture"}),
+            "",
+            0
+        )
+        .await
+        .unwrap()["rows"][0]["value"],
+        "样本 173"
+    );
+    assert!(s
+        .run(Caller::Agent, &name, json!({"connection":"fixture"}), "", 0)
+        .await
+        .is_err());
+    assert!(s
+        .run(Caller::Dashboard, "list_connections", json!({}), "", 0)
+        .await
+        .is_err());
+    let agent = s.descriptors(Caller::Agent, 0).unwrap();
+    let board = s.catalog()["tools"].clone();
+    assert!(!agent.to_string().contains(&name));
+    let connections = s
+        .run(Caller::Agent, "list_connections", json!({}), "", 0)
+        .await
+        .unwrap();
+    assert_eq!(connections.as_array().unwrap().len(), 2);
+    assert!(!connections.to_string().contains("fixture"));
+    for name in ["reports", "market", "price_history"] {
+        let find = |list: &Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        let d = find(&agent);
+        assert_eq!(d, find(&board));
+        assert_eq!(d["external"], true);
+        assert!(d.get("execute").is_none());
+        assert_eq!(d["parameters"]["additionalProperties"], false);
+        assert_eq!(
+            d["parameters"]["properties"]["connection"]["enum"][0],
+            d["connection"]
+        );
+        if name == "price_history" {
+            let p = &d["parameters"];
+            assert_eq!(p["required"], json!(["symbol", "connection"]));
+            assert_eq!(p["properties"]["days"]["anyOf"][0]["maximum"], 252.0);
+            assert!(p["properties"]["days"]["anyOf"][1]["pattern"].is_string());
+        }
+    }
+    for caller in SHARED {
+        for args in [
+            json!({"connection":"sec","quarters":"4","caller":"agent"}),
+            json!({"connection":"yahoo","quarters":"4"}),
+            json!({"connection":"sec","quarters":"4","date":"2026-01-01"}),
+            json!({"quarters":"4"}),
+            json!({"connection":"sec","quarters":4}),
+            json!({"connection":"sec","quarters":"4","userId":"other"}),
+            json!({"connection":"sec","quarters":"4","epoch":0}),
+        ] {
+            assert!(s.run(*caller, "reports", args, "", 0).await.is_err());
+        }
+        assert!(s
+            .run(
+                *caller,
+                "reports",
+                json!({"connection":"sec","quarters":"4"}),
+                "invalid",
+                0
+            )
+            .await
+            .is_err());
+        assert!(s
+            .run(
+                *caller,
+                "watch",
+                json!({"connection":"sample","days":"5"}),
+                "",
+                0
+            )
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        s.warehouse
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let offline = s.allow_market(false);
+    assert!(s.descriptors(Caller::Agent, 0).is_err());
+    assert_eq!(offline["connections"].as_array().unwrap().len(), 1);
+    for caller in SHARED {
+        for epoch in [0, 1] {
+            assert!(s
+                .run(
+                    *caller,
+                    "reports",
+                    json!({"connection":"sec","quarters":"4"}),
+                    "",
+                    epoch
+                )
+                .await
+                .is_err());
+            assert!(s
+                .run(
+                    *caller,
+                    "market",
+                    json!({"connection":"yahoo","days":"5"}),
+                    "",
+                    epoch
+                )
+                .await
+                .is_err());
+        }
+    }
+    let s = Sources::new(false);
+    assert_eq!(s.catalog()["tools"], json!([]));
+    assert_eq!(
+        s.run(Caller::Agent, "list_connections", json!({}), "", 0)
+            .await
+            .unwrap(),
+        json!([])
+    );
+    assert!(s.session.lock().unwrap().prices.is_empty());
+    assert_eq!(
+        s.warehouse
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+fn fixture(name: String) -> ConnectionSource {
+    ConnectionSource {
+        id: "fixture".into(),
+        name: "测试来源".into(),
+        kind: "fixture",
+        probe: Value::Null,
+        summary: "",
+        external: false,
+        tools: vec![SourceTool::new(
+            name,
+            "仅供看板验证动态来源。",
+            &[Caller::Dashboard],
+            json!({"rows":[{"value":""}]}),
+            |_, _: crate::tools::NoArgs| {
+                Box::pin(async { Ok(json!({"rows":[{"value":"样本 173"}],"asOf":""})) })
+            },
+        )],
+    }
+}
+
+fn sample(index: usize) -> History {
+    let start = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+    (0..84)
+        .map(|i| {
+            let day = start + Days::new(i / 5 * 7 + i % 5);
+            let (t, k) = (i as f64, index as f64);
+            let price = 90.
+                + t * [0.36, 0.17, -0.14, 0.09][index]
+                + (t * 0.32 + k * 2.).sin() * (4. - k)
+                + (t * 1.78 + k * 2.3).cos() * 1.1;
+            (day.to_string(), price)
+        })
+        .collect()
+}
+#[tokio::test]
+async fn same_history_in_memory_for_agent_and_dashboard() {
+    let s = Sources::default();
+    let h = sample(0);
+    let cell = Arc::new(OnceCell::new_with(Some(Ok(h))));
+    s.session
+        .lock()
+        .unwrap()
+        .prices
+        .insert("ABC".into(), (Instant::now(), cell.clone()));
+    let a = s
+        .run(
+            Caller::Agent,
+            "price_history",
+            json!({"connection":"yahoo","symbol":"abc"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    let b = s
+        .run(
+            Caller::Dashboard,
+            "price_history",
+            json!({"connection":"yahoo","symbol":"ABC","days":"60"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a["quote"]["count"], 60);
+    let c = s
+        .run(
+            Caller::Dashboard,
+            "price_history",
+            json!({"connection":"yahoo","symbol":"ABC","days":20}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(a["rows"][40], c["rows"][0]);
+    assert_eq!(c["quote"]["count"], 20);
+    assert!(Arc::ptr_eq(
+        &s.session.lock().unwrap().prices["ABC"].1,
+        &cell
+    ));
+    s.allow_market(false);
+    assert!(s.session.lock().unwrap().prices.is_empty());
+}
+
+#[test]
+fn single_stock_prices_are_not_rebased() {
+    let mut h = History::new();
+    for i in 1..=20 {
+        h.insert(format!("2026-02-{i:02}"), 100. + i as f64);
+    }
+    let r = price_window("TEST", &h, Some(2)).unwrap();
+    assert_eq!(r["rows"][0]["close"], 119.0);
+    assert_eq!(r["rows"][0]["ma5"], 117.0);
+    assert_eq!(r["rows"][1]["ma20"], 110.5);
+    assert!(r["rows"][0]["ma20"].is_null());
+    assert_eq!(r["quote"]["count"], 2);
+    assert_eq!(r["asOf"], "2026-02-20");
+    assert_eq!(r["quote"]["changePct"], 0.8403);
+}
+#[test]
+fn excludes_in_progress_and_unrelated_quotes() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-03-20T18:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t = now.timestamp();
+    let data = json!({"chart":{"result":[{"meta":{"symbol":"XYZ","currency":"USD","instrumentType":"EQUITY","currentTradingPeriod":{"regular":{"end":t+3600}}},"timestamp":[t-172800,t-86400,t-3000],"indicators":{"quote":[{"close":[null,54.,55.]}]}}]}});
+    let h = parse_yahoo("XYZ", &data, now).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h["2026-03-19"], 54.);
+    assert!(parse_yahoo("OTHER", &data, now).is_err());
+}
+#[tokio::test]
+async fn public_quotes_obey_scope() {
+    let s = Sources::default();
+    assert!(s.catalog()["online"] == true);
+    for args in [
+        json!({"connection":"yahoo","symbol":"foo?x=1"}),
+        json!({"connection":"yahoo","symbol":"./NFLX"}),
+        json!({"connection":"yahoo","symbol":"NFLX","days":0}),
+        json!({"connection":"yahoo","symbol":"NFLX","url":"foo"}),
+    ] {
+        assert!(s
+            .run(Caller::Dashboard, "price_history", args, "", 0)
+            .await
+            .is_err())
+    }
+    let symbol = SingleStock {
+        symbol: "brk-b".into(),
+        days: Period::Count(60),
+    }
+    .parameters()
+    .unwrap();
+    assert_eq!(symbol, ("BRK-B".into(), Some(60)));
+    assert!(s.session.lock().unwrap().prices.is_empty());
+    s.allow_market(false);
+    assert!(!s.catalog().to_string().contains("price_history"));
+    for epoch in [0, 1] {
+        assert!(s
+            .run(
+                Caller::Dashboard,
+                "price_history",
+                json!({"connection":"yahoo","symbol":"NFLX"}),
+                "",
+                epoch
+            )
+            .await
+            .is_err());
+    }
+}
+#[tokio::test]
+#[ignore = "Yahoo Finance public data"]
+async fn single_market() {
+    let s = Sources::default();
+    for days in ["20", "60", "120", "1y"] {
+        let r = s
+            .run(
+                Caller::Dashboard,
+                "price_history",
+                json!({"connection":"yahoo","symbol":"nflx","days":days}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["provider"], "Yahoo Finance");
+        assert_eq!(r["quote"]["symbol"], "NFLX");
+        assert_eq!(
+            r["rows"].as_array().unwrap().last().unwrap()["close"],
+            r["quote"]["close"]
+        );
+        if days != "1y" {
+            assert_eq!(r["quote"]["count"], days.parse::<i32>().unwrap());
+        }
+        eprintln!("as_of={} {}", r["asOf"], r["quote"]);
+    }
+    assert_eq!(s.session.lock().unwrap().prices.len(), 1);
+    s.allow_market(false);
+    assert!(s.session.lock().unwrap().prices.is_empty());
+}
+#[tokio::test]
+#[ignore = "real public data, no broker account"]
+async fn market() {
+    let s = Sources::default();
+    for d in ["5", "60"] {
+        let r = s
+            .run(
+                Caller::Dashboard,
+                "market",
+                json!({"connection":"yahoo","days":d}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        eprintln!(
+            "Yahoo {} rows, through {}",
+            r["rows"].as_array().unwrap().len(),
+            r["asOf"]
+        );
+    }
+    assert_eq!(s.session.lock().unwrap().prices.len(), 4);
+}
+
+#[tokio::test]
+async fn dynamic_comparison_and_per_connection_revocation() {
+    let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+    let s = Sources::default();
+    for (i, name) in ["NFLX", "SPY"].into_iter().enumerate() {
+        s.session.lock().unwrap().prices.insert(
+            name.into(),
+            (
+                Instant::now(),
+                Arc::new(OnceCell::new_with(Some(Ok(sample(i))))),
+            ),
+        );
+    }
+    let args = json!({"connection":"yahoo","symbols":["nflx","SPY"],"days":"20"});
+    let run = |caller, args| s.run(caller, "market", args, "", 0);
+    let data = run(Caller::Agent, args.clone()).await.unwrap();
+    assert_eq!(data, run(Caller::Dashboard, args.clone()).await.unwrap());
+    assert_eq!(data["rows"][0]["NFLX"], 100.0);
+    assert!(data["rows"][0].get("MU").is_none());
+    for symbols in [json!(["SPY"]), json!(["SPY", "spy"]), json!(["SPY", "a/b"])] {
+        assert!(run(
+            Caller::Agent,
+            json!({"connection":"yahoo","symbols":symbols,"days":"5"})
+        )
+        .await
+        .is_err());
+    }
+    let next = s.set_source(&db, 0, "yahoo".into(), Some(false)).unwrap();
+    assert_eq!(next["tools"].as_array().unwrap().len(), 2);
+    assert!(run(Caller::Dashboard, args.clone()).await.is_err());
+    assert!(s.run(Caller::Agent, "market", args, "", 1).await.is_err());
+    assert!(s.session.lock().unwrap().prices.is_empty());
+    let opened = Sources::configured(true, db.data_plane().unwrap());
+    assert_eq!(opened.catalog()["tools"], next["tools"]);
+    assert_eq!(opened.catalog()["connections"][0]["id"], "sec");
+    assert!(s.set_source(&db, 0, "yahoo".into(), Some(true)).is_err());
+}
+#[tokio::test]
+#[ignore = "real user-authorized public JSON HTTPS feed, isolated in-memory config"]
+async fn public_json_integration() {
+    let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+    let s = Sources::default();
+    let cat = s
+        .connect(
+            &db,
+            0,
+            Endpoint {
+                name: "Frankfurter".into(),
+                url: "https://api.frankfurter.dev/v2/rates".into(),
+                path: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let t = cat["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str().unwrap().starts_with("json_"))
+        .unwrap();
+    let name = t["name"].as_str().unwrap();
+    assert!(name.starts_with("json_"));
+    let args = json!({"connection":t["connection"],"limit":3});
+    let a = s
+        .run(Caller::Agent, name, args.clone(), "", 1)
+        .await
+        .unwrap();
+    let d = s
+        .run(Caller::Dashboard, name, args.clone(), "", 1)
+        .await
+        .unwrap();
+    assert_eq!(a, d);
+    assert_eq!(a["rows"].as_array().unwrap().len(), 3);
+    assert!(a["rows"][0]["rate"].is_number());
+    assert_eq!(a["truncated"], true);
+    eprintln!(
+        "real public table: columns {} total {} received {}",
+        a["columns"], a["total"], a["asOf"]
+    );
+    assert!(!s
+        .descriptors(Caller::Agent, 1)
+        .unwrap()
+        .to_string()
+        .contains("frankfurter.dev"));
+    assert!(s
+        .run(
+            Caller::Agent,
+            name,
+            json!({"connection":name,"url":"https://other.org"}),
+            "",
+            1
+        )
+        .await
+        .is_err());
+    let opened = Sources::configured(true, db.data_plane().unwrap());
+    assert_eq!(opened.catalog()["tools"], cat["tools"]);
+    s.set_source(&db, 1, name.into(), None).unwrap();
+    assert!(s.run(Caller::Dashboard, name, args, "", 2).await.is_err());
+    assert!(db.data_plane().unwrap().feeds.is_empty());
+}
+
+#[tokio::test]
+async fn local_script_uses_shared_history_and_rechecks_permissions() {
+    use crate::{scripts, tools::InterpreterRequest};
+    let s = Sources::default();
+    s.session.lock().unwrap().prices.insert(
+        "ABC".into(),
+        (
+            Instant::now(),
+            Arc::new(OnceCell::new_with(Some(Ok(sample(0))))),
+        ),
+    );
+    let code = r#"
+        if (typeof process !== "undefined" || typeof fetch !== "undefined" || typeof require !== "undefined" || typeof std !== "undefined" || typeof os !== "undefined" || typeof window !== "undefined") throw Error("ambient authority");
+        const data=tool("price_history",args);
+        return {rows:data.rows.slice(-2),n:data.rows.length,token:Math.random()}
+    "#;
+    let args = json!({"symbol":"abc","days":"20"});
+    let (script, trial) = scripts::create(
+        &s,
+        json!({"name":"calc_tail","code":code,"args":args}),
+        "",
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(trial["n"], 20);
+    assert_eq!(trial["provider"], "Yahoo Finance");
+    assert_eq!(script.tools, BTreeSet::from(["price_history".to_owned()]));
+    let run = |script, days, epoch| {
+        scripts::query(
+            &s,
+            script,
+            InterpreterRequest {
+                name: "calc_tail".into(),
+                arguments: json!({"symbol":"ABC","days":days}),
+            },
+            "",
+            epoch,
+        )
+    };
+    let (x, y) = tokio::join!(run(script.clone(), 20, 0), run(script.clone(), 20, 0));
+    assert_eq!(x.as_ref().unwrap(), y.as_ref().unwrap());
+    let other = run(script.clone(), 60, 0).await.unwrap();
+    assert_eq!(other["n"], 60);
+    let mut changed = script.clone();
+    changed.code = changed.code.replace("slice(-2)", "slice(-1)");
+    assert_eq!(
+        run(changed, 20, 0).await.unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    s.allow_market(false);
+    assert!(run(script.clone(), 20, 0).await.is_err());
+    assert!(run(script, 20, 1).await.is_err());
+}
+
+#[tokio::test]
+async fn worker_is_bounded_and_no_arbitrary_tools() {
+    let sources = Sources::default();
+    for (code, why) in [
+        ("return {rows:[]}", "真实数据"),
+        ("return tool('list_connections',{})", "已授权"),
+        ("return tool('calc_recursive',{})", "已授权"),
+        (
+            "return tool('price_history',{symbol:'ABC',connection:'sec'})",
+            "连接",
+        ),
+        ("throw Error('trial failure')", "trial failure"),
+        ("while(true){}", "超时"),
+        ("return new ArrayBuffer(100000000)", "计算"),
+    ] {
+        let result = crate::scripts::create(
+            &sources,
+            json!({"name":"calc_test","code":code,"args":{}}),
+            "",
+            0,
+        )
+        .await;
+        let message = result.err().unwrap();
+        assert!(message.contains(why), "{message}");
+    }
+}
+
+#[test]
+fn mcp_config_ignores_old_secrets_and_reloads_only_matching_env_tokens() {
+    let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+    let original = json!({
+        "disabled": [], "feeds": [], "mcps": [{
+            "id":"id", "name":"demo", "url":"https://example.org/mcp", "external":true,
+            "authHeader":"Authorization", "authValue":"Bearer example", "credential":"old-ref", "tools":[]
+        }]
+    });
+    db.0.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO data_plane(id,config) VALUES(1,?1)",
+            [original.to_string()],
+        )
+        .unwrap();
+    let config = db.data_plane().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connection.env");
+    let source = &config.mcps[0];
+    let url = reqwest::Url::parse(&source.url).unwrap();
+    assert_eq!(
+        source.credential(dir.path(), &url).unwrap_err(),
+        "error.mcpEnv"
+    );
+    for token in ["first", "rotated"] {
+        std::fs::write(
+            &path,
+            format!("TRADAY_MCP_QUOTES_URL={url}\nTRADAY_MCP_QUOTES_TOKEN={token}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            source.credential(dir.path(), &url).unwrap(),
+            format!("Bearer {token}")
+        );
+    }
+    db.set_plane(&config).unwrap();
+    let stored: String =
+        db.0.lock()
+            .unwrap()
+            .query_row("SELECT config FROM data_plane WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+    for marker in [
+        "authValue",
+        "Bearer example",
+        "old-ref",
+        "rotated",
+        "credential",
+    ] {
+        assert!(!stored.contains(marker));
+    }
+}

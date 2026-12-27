@@ -1,0 +1,237 @@
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { useTranslation } from "react-i18next"
+import { PanelLeft, PanelRight, Search } from "lucide-react"
+import { IconButton } from "@openuidev/react-ui"
+import { workspacePrefs } from "../features/settings/preferences"
+import { compactBelow, panelSize, type PanelMode } from "./windowLayout"
+
+export type WindowChrome = ReturnType<typeof useWindowChrome>
+export function useWindowChrome() {
+  const [expanded, expand] = useState(false)
+  const [compact, setCompact] = useState(() => window.innerWidth < compactBelow)
+  const [docked, dock] = useState(true)
+  const [drawer, float] = useState(false)
+  const pending = useRef<number>(0)
+  const open = compact ? drawer : docked
+  const setOpen = compact ? float : dock
+
+  function sidebar(show: boolean) {
+    clearTimeout(pending.current)
+    expand(show)
+  }
+  function hover(inside: boolean) {
+    clearTimeout(pending.current)
+    if (expanded === inside) return
+    pending.current = window.setTimeout(
+      () => {
+        if (inside && document.querySelector('[role="dialog"],[role="menu"],[role="listbox"]')) return
+        expand(inside)
+      },
+      inside ? 160 : 140,
+    )
+  }
+  function dismiss() {
+    sidebar(false)
+    float(false)
+  }
+  useEffect(() => {
+    const media = matchMedia("(width < " + compactBelow + "px)")
+    const resize = () => {
+      setCompact(media.matches)
+      float(false)
+    }
+    const collapse = () => sidebar(false)
+    media.addEventListener("change", resize)
+    window.addEventListener("blur", collapse)
+    return () => {
+      media.removeEventListener("change", resize)
+      window.removeEventListener("blur", collapse)
+      clearTimeout(pending.current)
+    }
+  }, [])
+  return {
+    compact,
+    expanded,
+    open,
+    sidebar,
+    hover,
+    dismiss,
+    floating: compact && open,
+    toggleSidebar: () => {
+      float(false)
+      sidebar(!expanded)
+    },
+    assistant: (show: boolean) => {
+      sidebar(false)
+      setOpen(show)
+    },
+  }
+}
+
+export function WindowToolbar({ chrome, search }: { chrome: WindowChrome; search: () => void }) {
+  const { t } = useTranslation()
+  const sidebar = chrome.expanded ? t("nav.closeSidebar") : t("nav.openSidebar")
+  const assistant = chrome.open ? t("nav.closeAssistant") : t("nav.openAssistant")
+  return (
+    <header
+      className="window-toolbar"
+      role="toolbar"
+      aria-label={t("nav.toolbarAria")}
+      data-mac={navigator.platform.startsWith("Mac")}
+      data-tauri-drag-region=""
+    >
+      <IconButton
+        variant="tertiary"
+        size="small"
+        className="chrome-toggle"
+        icon={<PanelLeft size={17} />}
+        aria-label={sidebar}
+        aria-controls="workspace-nav"
+        aria-expanded={chrome.expanded}
+        aria-keyshortcuts="Alt+Meta+S"
+        title={sidebar + "　⌥⌘S"}
+        onClick={chrome.toggleSidebar}
+      />
+      <button
+        className="workspace-finder"
+        aria-label={t("nav.searchGo")}
+        aria-keyshortcuts="Meta+K"
+        title={t("nav.searchButtonTitle")}
+        onClick={search}
+      >
+        <Search size={14} />
+        <span>{t("nav.search")}</span>
+        <kbd>⌘K</kbd>
+      </button>
+      <IconButton
+        variant="tertiary"
+        size="small"
+        className="chrome-toggle"
+        icon={<PanelRight size={17} />}
+        aria-label={assistant}
+        aria-controls="research-assistant"
+        aria-expanded={chrome.open}
+        aria-keyshortcuts="Alt+Meta+I"
+        title={assistant + "　⌥⌘I"}
+        onClick={() => chrome.assistant(!chrome.open)}
+      />
+    </header>
+  )
+}
+
+function preferredWidth(mode: PanelMode) {
+  const value = Number(workspacePrefs().getItem("assistant.width." + mode))
+  return Number.isFinite(value) && value > 0 ? value : undefined
+}
+type Drag = { id: number; start: number; width: number; mode: PanelMode }
+
+export function AssistantPane({
+  chrome,
+  board,
+  editing,
+  children,
+}: {
+  chrome: WindowChrome
+  board: boolean
+  editing: boolean
+  children: ReactNode
+}) {
+  const { t } = useTranslation()
+  const { compact, open } = chrome
+  const mode: PanelMode = compact ? "floating" : editing ? "editing" : "browsing"
+  const [viewport, resize] = useState(window.innerWidth)
+  const [widths, setWidths] = useState(() => ({
+    floating: preferredWidth("floating"),
+    browsing: preferredWidth("browsing"),
+    editing: preferredWidth("editing"),
+  }))
+  const drag = useRef<Drag | undefined>(undefined)
+  const [proposed, propose] = useState<number>()
+  const { min, max, width } = panelSize(viewport, mode, board, proposed ?? widths[mode])
+  useEffect(() => {
+    const update = () => resize(window.innerWidth)
+    window.addEventListener("resize", update)
+    return () => window.removeEventListener("resize", update)
+  }, [])
+  function cancel() {
+    drag.current = undefined
+    propose(undefined)
+  }
+  useEffect(cancel, [mode, open])
+  function save(next?: number) {
+    const value = next === undefined ? undefined : panelSize(viewport, mode, board, next).width
+    const key = "assistant.width." + mode
+    if (value === undefined) workspacePrefs().removeItem(key)
+    else workspacePrefs().setItem(key, String(value))
+    setWidths((old) => ({ ...old, [mode]: value }))
+  }
+  return (
+    <>
+      {chrome.floating && (
+        <button
+          className="assistant-shade"
+          aria-label={t("nav.closeFloatingAssistant")}
+          tabIndex={-1}
+          onClick={chrome.dismiss}
+        />
+      )}
+      <div
+        className="assistant-slot"
+        data-compact={compact}
+        data-open={open}
+        style={{ "--assistant-width": width + "px" } as CSSProperties}
+        aria-hidden={!open}
+        inert={!open}
+      >
+        <aside id="research-assistant" className="chat" aria-label={t("nav.assistant")}>
+          <div
+            className="assistant-divider"
+            role="separator"
+            aria-label={t("nav.dividerLabel")}
+            tabIndex={0}
+            aria-controls="research-assistant"
+            aria-orientation="vertical"
+            aria-valuemin={min}
+            aria-valuemax={max}
+            aria-valuenow={width}
+            aria-valuetext={t("nav.dividerValue", { width })}
+            data-resizing={proposed !== undefined}
+            title={t("nav.dividerTitle")}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || !e.isPrimary) return
+              // Avoid starting WebKit's native text selection when dragging across the page.
+              e.preventDefault()
+              e.currentTarget.setPointerCapture(e.pointerId)
+              drag.current = { id: e.pointerId, start: e.clientX, width, mode }
+            }}
+            onPointerMove={(e) => {
+              const start = drag.current
+              if (start?.id === e.pointerId && start.mode === mode)
+                propose(start.width + start.start - e.clientX)
+            }}
+            onPointerUp={(e) => {
+              const start = drag.current
+              if (start?.id !== e.pointerId) return
+              if (start.mode === mode && start.start !== e.clientX)
+                save(start.width + start.start - e.clientX)
+              cancel()
+            }}
+            onPointerCancel={cancel}
+            onLostPointerCapture={cancel}
+            onDoubleClick={() => save()}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowLeft") save(width + 20)
+              else if (e.key === "ArrowRight") save(width - 20)
+              else if (e.key === "Home") save(min)
+              else if (e.key === "End") save(max)
+              else if (e.key === "Enter") save()
+              else return
+              e.preventDefault()
+            }}
+          />
+          {children}
+        </aside>
+      </div>
+    </>
+  )
+}

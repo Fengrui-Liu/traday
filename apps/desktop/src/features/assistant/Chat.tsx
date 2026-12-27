@@ -1,0 +1,349 @@
+import { remoteHistory } from "../../lib/ipc/assistant"
+import { useContext, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import { useTranslation } from "react-i18next"
+import { createPortal } from "react-dom"
+import { AgentInterface, Button, IconButton, ToolLabelsProvider, useLayoutContext } from "@openuidev/react-ui"
+import {
+  ArrowUpRight,
+  ChartSpline,
+  Columns3,
+  LayoutDashboard,
+  Newspaper,
+  NotebookPen,
+  Pin,
+  Sparkles,
+  X,
+} from "lucide-react"
+import brandMark from "../../../../../assets/brand/brand-mark-small.svg"
+import { ChatContext, artifactRenderers, assistantComponents, type ChatProps } from "./ArtifactCards"
+import { createChatLLM, type Run } from "./llm"
+import { SaveMessages, sessionChatStorage } from "./ChatStorage"
+import { kindTitle } from "../methods/methods"
+import { DataContext } from "../boards/Surface"
+
+const markStyle = { "--assistant-mark": `url("${brandMark}")` } as CSSProperties
+const assistantMark = <span className="assistant-mark" aria-hidden="true" />
+
+function ModelLabel({ name }: { name: string }) {
+  const { layout } = useLayoutContext()
+  const anchor = useRef<HTMLSpanElement>(null)
+  const [title, setTitle] = useState<HTMLElement | null>(null)
+  // Replacing MobileHeader also replaces OpenUI's workspace toggle and artifact navigation.
+  useLayoutEffect(() => {
+    const panel = anchor.current?.closest(".openui-agent-thread-chat-panel")
+    setTitle(
+      layout === "mobile"
+        ? (panel?.querySelector<HTMLElement>(".openui-agent-mobile-header-logo-container") ?? null)
+        : null,
+    )
+  }, [layout])
+  const label = (
+    <span className="assistant-model" title={name}>
+      {name}
+    </span>
+  )
+  return (
+    <>
+      <span hidden ref={anchor} />
+      {title ? createPortal(label, title) : label}
+    </>
+  )
+}
+
+export function Chat(props: ChatProps) {
+  const { t, i18n } = useTranslation()
+  const data = useContext(DataContext)
+  const { models, provider, prefs } = props.config
+  const model = models.find((m) => m.id === provider)
+  const httpId = provider === "http" ? props.config.providers.http?.id : undefined
+  const scope = [provider, httpId, data.catalog.epoch, data.date, prefs.useMethods].join("-")
+  const resolved = useMemo(() => new Map<string, string>(), [scope])
+  const store = useMemo(
+    () =>
+      sessionChatStorage(
+        provider === "codex" || provider === "claude" || provider === "antigravity"
+          ? remoteHistory(provider, {
+              epoch: data.catalog.epoch,
+              date: data.date,
+              useMethods: prefs.useMethods,
+            })
+          : undefined,
+      ),
+    [scope],
+  )
+  const available = (name: string) => data.catalog.tools.some((t) => t.name === name)
+  const starters = props.quotedNews?.length
+    ? [
+        {
+          displayText: t("chat.starter.newsAnalyze"),
+          prompt: t("chat.starter.newsAnalyzePrompt"),
+          icon: <Newspaper size={16} />,
+        },
+        {
+          displayText: t("chat.starter.newsDraft"),
+          prompt: t("chat.starter.newsDraftPrompt"),
+          icon: <NotebookPen size={16} />,
+        },
+      ]
+    : props.reference
+      ? [
+          {
+            displayText: t("chat.starter.methodReview"),
+            prompt: t("chat.starter.methodReviewPrompt"),
+            icon: <Sparkles />,
+          },
+        ]
+      : props.journalFocus
+        ? props.journalFocus.view === "detail" && props.journalFocus.symbol
+          ? [
+              {
+                displayText: t("chat.starter.journalBearCase", { symbol: props.journalFocus.symbol }),
+                prompt: t("chat.starter.journalBearCasePrompt", { symbol: props.journalFocus.symbol }),
+                icon: <Sparkles />,
+              },
+              {
+                displayText: t("chat.starter.journalHistory", { symbol: props.journalFocus.symbol }),
+                prompt: t("chat.starter.journalHistoryPrompt", { symbol: props.journalFocus.symbol }),
+                icon: <NotebookPen size={16} />,
+              },
+              {
+                displayText: t("chat.starter.journalTargets"),
+                prompt: t("chat.starter.journalTargetsPrompt", { symbol: props.journalFocus.symbol }),
+                icon: <ChartSpline />,
+              },
+            ]
+          : props.journalFocus.view === "day" && props.journalFocus.sessionDate
+            ? [
+                {
+                  displayText: t("chat.starter.dayReview", { date: props.journalFocus.sessionDate }),
+                  prompt: t("chat.starter.dayReviewPrompt", { date: props.journalFocus.sessionDate }),
+                  icon: <Sparkles />,
+                },
+                {
+                  displayText: t("chat.starter.dayMacro"),
+                  prompt: t("chat.starter.dayMacroPrompt", { date: props.journalFocus.sessionDate }),
+                  icon: <NotebookPen size={16} />,
+                },
+              ]
+            : [
+                {
+                  displayText: t("chat.starter.journalQuick"),
+                  prompt: t("chat.starter.journalQuickPrompt"),
+                  icon: <NotebookPen size={16} />,
+                },
+                {
+                  displayText: t("chat.starter.journalDue"),
+                  prompt: t("chat.starter.journalDuePrompt"),
+                  icon: <Sparkles />,
+                },
+              ]
+        : props.methodKind && prefs.suggest
+          ? [
+              {
+                displayText: t(`chat.starter.method.${props.methodKind}`),
+                prompt: t("chat.starter.methodPrompt", { kind: t(`methods.kind.${props.methodKind}`) }),
+                icon: <Sparkles />,
+              },
+            ]
+          : props.target
+            ? [
+                {
+                  displayText: t("chat.starter.cardAnalyze"),
+                  prompt: t("chat.starter.cardAnalyzePrompt"),
+                  icon: <ChartSpline />,
+                },
+              ]
+            : [
+                ...(available("price_history")
+                  ? [
+                      {
+                        displayText: t("chat.starter.nflxPrice"),
+                        prompt: t("chat.starter.nflxPricePrompt"),
+                        icon: <ChartSpline />,
+                      },
+                    ]
+                  : []),
+                ...(available("reports")
+                  ? [
+                      {
+                        displayText: t("chat.starter.marginCompare"),
+                        prompt: t("chat.starter.marginComparePrompt"),
+                        icon: <Columns3 />,
+                      },
+                    ]
+                  : []),
+                ...(available("market")
+                  ? [
+                      {
+                        displayText: t("chat.starter.nflxSpyBoard"),
+                        prompt: t("chat.starter.nflxSpyBoardPrompt"),
+                        icon: <LayoutDashboard size={16} />,
+                      },
+                    ]
+                  : []),
+                ...data.catalog.connections
+                  .filter((c) => c.type === "https_json" || c.type === "mcp")
+                  .map((c) => ({
+                    displayText: t("chat.starter.exploreSource", { name: c.name }),
+                    prompt:
+                      c.type === "mcp"
+                        ? t("chat.starter.exploreMcpPrompt", { name: c.name, id: c.id })
+                        : t("chat.starter.exploreTablePrompt", { name: c.name, id: c.id }),
+                    icon: <Columns3 />,
+                  })),
+              ]
+  const labels = useMemo(() => {
+    const toolKeys = [
+      "web_search",
+      "read_research_methods",
+      "propose_method",
+      "render_method",
+      "read_journal",
+      "propose_journal_entry",
+      "render_journal_entry",
+      "read_news",
+      "sqlite_tables",
+      "sqlite_query",
+      "price_history",
+      "market",
+      "reports",
+      "request_connection",
+      "openui_create_script",
+      "traday_present",
+      "submit_table_schema",
+      "list_connections",
+      "list_dashboards",
+      "read_dashboard",
+      "edit_dashboard",
+      "create_dashboard",
+      "delete_dashboard",
+      "render_component",
+    ] as const
+    const titles: Record<string, string> = {}
+    for (const key of toolKeys) titles[key] = t(`chat.tool.${key}`)
+    for (const tool of data.catalog.tools)
+      titles[tool.name] ??= data.catalog.connections.find((c) => c.id === tool.connection)?.name ?? tool.name
+    return Object.fromEntries(
+      Object.entries(titles).map(([key, title]) => [
+        key,
+        {
+          running: t("chat.toolRunning", { title }),
+          done: title,
+          failed: t("chat.toolFailed", { title }),
+        },
+      ]),
+    )
+  }, [data.catalog, t, i18n.language])
+  const run: Run = {
+    provider,
+    httpId,
+    reference: props.reference,
+    suggest: prefs.suggest,
+    enabled: prefs.useMethods,
+    resolved,
+    viewingBoard: props.viewingBoard,
+    journalFocus: props.journalFocus,
+    quotedNews: props.quotedNews,
+    workspace: props.workspace,
+    savedWorkspace: props.savedWorkspace,
+    draft: props.draft,
+    board: props.board.id,
+    target: props.target,
+    data,
+  }
+  // A slow createThread must never redirect a pending question to a newly selected provider.
+  const current = useMemo(() => ({ current: run }), [scope])
+  current.current = run
+  const adapter = useMemo(() => createChatLLM(() => current.current), [current])
+  return (
+    <ChatContext.Provider value={{ ...props, resolved, selections: store.selections }}>
+      {(props.reference || props.target || Boolean(props.quotedNews?.length)) && (
+        <div className="reference">
+          <Pin size={16} />
+          <span>
+            {t("chat.quotePrefix")}
+            {props.quotedNews?.length
+              ? props.quotedNews.length === 1
+                ? t("chat.quoteNewsSingle", { title: props.quotedNews[0].title })
+                : t("chat.quoteNewsMulti", {
+                    count: props.quotedNews.length,
+                    title: props.quotedNews[0].title,
+                  })
+              : (props.reference?.title ?? props.target?.card?.title)}
+          </span>
+          <IconButton
+            icon={<X />}
+            size="extra-small"
+            variant="tertiary"
+            aria-label={t("chat.removeQuote")}
+            onClick={props.clear}
+          />
+        </div>
+      )}
+      <div className="agent" style={markStyle}>
+        {!provider ? (
+          <div className="starters">
+            {assistantMark}
+            <h3>{t("chat.connectTitle")}</h3>
+            <p>{models.length ? t("chat.connectUnavailable") : t("chat.connectEmpty")}</p>
+            <Button onClick={props.settings} iconRight={<ArrowUpRight size={16} />}>
+              {t("chat.openSettings")}
+            </Button>
+          </div>
+        ) : (
+          <ToolLabelsProvider labels={labels}>
+            <AgentInterface
+              key={scope}
+              storage={store.storage}
+              llm={adapter}
+              components={assistantComponents}
+              disableThemeProvider
+              artifactRenderers={artifactRenderers}
+              artifactAutoOpen={false}
+              labels={{
+                defaultCategory: t("chat.defaultCategory"),
+                workspaceToggle: t("chat.workspaceToggle"),
+                tabs: {
+                  all: t("chat.tabAll"),
+                  artifacts: t("chat.tabArtifacts"),
+                  apps: t("chat.tabApps"),
+                },
+              }}
+              agentName={t("chat.agentName")}
+              starters={starters}
+            >
+              <AgentInterface.ThreadHeader
+                showChatTitle={false}
+                start={model && <ModelLabel name={model.name} />}
+              />
+              <AgentInterface.Welcome
+                title={t("chat.welcomeTitle")}
+                image={assistantMark}
+                description={starters.length ? undefined : t("chat.welcomeNoSources")}
+                starterVariant="card"
+                glowAnimation
+              />
+              <SaveMessages
+                save={store.save}
+                refresh={store.refresh}
+                clear={props.clear}
+                startThread={props.startThread}
+              />
+              <AgentInterface.Composer
+                placeholder={
+                  props.journalFocus
+                    ? t("chat.composerJournal")
+                    : props.methodKind && prefs.suggest
+                      ? t("chat.composerMethod", {
+                          kind: t(`methods.kind.${props.methodKind}`) || kindTitle[props.methodKind],
+                        })
+                      : t("chat.composerDefault")
+                }
+              />
+            </AgentInterface>
+          </ToolLabelsProvider>
+        )}
+      </div>
+    </ChatContext.Provider>
+  )
+}

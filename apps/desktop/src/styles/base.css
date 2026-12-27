@@ -1,0 +1,794 @@
+/* The grid's default handles rotate and offset their entire hit boxes. */
+@import "react-grid-layout/css/styles.css" layer(grid-defaults);
+
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root,
+#root > div {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  font:
+    13px/1.5 -apple-system,
+    BlinkMacSystemFont,
+    "PingFang SC",
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.app {
+  --accent: #487766;
+  --page: #f7f8f9;
+  --panel: #fff;
+  --ink: #21272b;
+  --muted: #697279;
+  --hair: #e2e5e8;
+  --hover: #e9edf0;
+  --tint: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  color: var(--ink);
+  background: var(--page);
+  font-variant-numeric: tabular-nums;
+  color-scheme: light;
+}
+.app.dark {
+  --accent: #8aceb6;
+  --page: #17191c;
+  --panel: #23262a;
+  --ink: #ecedef;
+  --muted: #adb4bb;
+  --hair: #34383e;
+  --hover: #34393f;
+  color-scheme: dark;
+}
+.app :where(h1, h2, h3, p):where(:not(.chat *, .surface *)) {
+  margin: 0;
+}
+.app small:not(.chat *, .surface *) {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.nav,
+main,
+.chat {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.dashboard-title > div,
+.dialog-title,
+.actions,
+.reference {
+  display: flex;
+  align-items: center;
+}
+main > header h1,
+.reference span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+main {
+  flex: 1;
+}
+.dashboard-title {
+  padding: 16px 24px 12px 18px;
+  flex: none;
+}
+.dashboard-title > div {
+  gap: 4px;
+}
+.auto-arrange {
+  flex: none;
+  white-space: nowrap;
+  margin-inline-end: 8px;
+}
+.auto-arrange label {
+  cursor: pointer;
+}
+.dashboard-title h1 {
+  font-size: 22px;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  font-weight: 600;
+  margin-right: 8px;
+  flex: 1;
+  min-width: 50px;
+}
+.dashboard-title h1 > :is(span, button, input) {
+  display: block;
+  padding: 2px 6px;
+  width: 100%;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  letter-spacing: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.dashboard-title h1 button {
+  cursor: text;
+}
+.dashboard-title h1 button:hover {
+  background: var(--hover);
+}
+.dashboard-title h1 input {
+  background: var(--panel);
+  outline: 1px solid var(--accent);
+}
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 20px 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--tint);
+}
+.update-banner button {
+  flex: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+.menu {
+  z-index: 30;
+  padding: 5px;
+  min-width: 192px;
+  max-height: var(--radix-dropdown-menu-content-available-height);
+  overflow: auto;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--hair);
+  box-shadow: 0 8px 28px #0002;
+  border-radius: 10px;
+}
+.menu [role="separator"] {
+  border-top: 1px solid var(--hair);
+  margin: 5px 4px;
+}
+.menu [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  padding: 7px 9px;
+  cursor: pointer;
+  border-radius: 6px;
+  outline: none;
+}
+.menu [data-highlighted] {
+  background: var(--hover);
+}
+.menu [data-disabled] {
+  opacity: 0.5;
+  cursor: default;
+}
+.menu svg,
+.grip svg {
+  width: 16px;
+  height: 16px;
+}
+.app .search-item {
+  justify-content: flex-start;
+  display: flex;
+  width: 100%;
+  gap: 10px;
+}
+.menu kbd,
+.search-item small {
+  margin-left: auto;
+  font: inherit;
+  color: var(--muted);
+  font-size: 12px;
+}
+.scroller {
+  /* Reserve the same gutter when collision avoidance creates another row. */
+  overflow-x: auto;
+  overflow-y: scroll;
+  flex: 1;
+  min-height: 0;
+  padding: 0 20px 32px;
+  scrollbar-gutter: stable;
+}
+.tile {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+/* The grid owns the outer box. Leave the chart's sizing to OpenUI. */
+.scroller > .surface.dashboard {
+  overflow: visible;
+}
+.board-grid .react-grid-layout {
+  transition: none;
+}
+.board-grid {
+  min-width: 0;
+  width: 100%;
+}
+.board-grid[data-editing] {
+  min-width: 624px;
+}
+.board-grid:not([data-active]) .grid-panel {
+  transition: none;
+}
+.board-grid[data-active] .react-grid-layout {
+  background: radial-gradient(
+    circle at 1px 1px,
+    color-mix(in srgb, var(--muted) 38%, transparent) 1px,
+    transparent 1.2px
+  );
+  background-size: calc((100% + 12px) / 24) 24px;
+  user-select: none;
+}
+.board-grid .react-grid-placeholder {
+  pointer-events: none;
+  background: var(--accent);
+  border-radius: 12px;
+  opacity: 0.12;
+}
+.grid-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 12px;
+  container-type: inline-size;
+}
+.grid-panel > .openui-dashboard-section,
+.grid-panel .tile {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.grid-panel :is(.openui-dashboard-card, .openui-dashboard-kpis) {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+}
+/* Reserve a rim inside the panel only while editing. Each hit target
+   extends 5px into the 12px gap, leaving space between adjacent panels. */
+.board-grid[data-editing] .grid-panel {
+  --rim: 7px;
+  --outset: 5px;
+  --target: calc(var(--rim) + var(--outset));
+  padding: var(--rim);
+  border-radius: 6px;
+}
+.board-grid[data-editing]
+  .grid-panel:is([data-selected], :focus-within, .resizing, .react-draggable-dragging) {
+  outline: 1px solid var(--accent);
+  outline-offset: 0;
+}
+.grid-panel > .react-resizable-handle {
+  position: absolute;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: var(--target);
+  height: var(--target);
+  margin: 0;
+  transform: none;
+  touch-action: none;
+  user-select: none;
+  color: var(--muted);
+}
+.grid-panel > .react-resizable-handle::after {
+  content: "";
+  position: static;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+  background: var(--panel);
+  pointer-events: none;
+}
+.grid-panel > .react-resizable-handle-se {
+  opacity: 1;
+}
+.grid-panel:is([data-selected], :focus-within, :hover) > .react-resizable-handle {
+  opacity: 1;
+  color: var(--accent);
+}
+.grid-panel > .react-resizable-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 3px;
+}
+.grid-panel > :is(.react-resizable-handle-w, .react-resizable-handle-nw, .react-resizable-handle-sw) {
+  left: calc(-1 * var(--outset));
+}
+.grid-panel > :is(.react-resizable-handle-e, .react-resizable-handle-ne, .react-resizable-handle-se) {
+  right: calc(-1 * var(--outset));
+}
+.grid-panel > :is(.react-resizable-handle-n, .react-resizable-handle-nw, .react-resizable-handle-ne) {
+  top: calc(-1 * var(--outset));
+}
+.grid-panel > :is(.react-resizable-handle-s, .react-resizable-handle-sw, .react-resizable-handle-se) {
+  bottom: calc(-1 * var(--outset));
+}
+.grid-panel > :is(.react-resizable-handle-w, .react-resizable-handle-e) {
+  top: var(--rim);
+  bottom: var(--rim);
+  height: auto;
+}
+.grid-panel > :is(.react-resizable-handle-n, .react-resizable-handle-s) {
+  left: var(--rim);
+  right: var(--rim);
+  width: auto;
+}
+.grid-panel
+  > :is(
+    .react-resizable-handle-w,
+    .react-resizable-handle-e,
+    .react-resizable-handle-n,
+    .react-resizable-handle-s
+  )::after {
+  border: 0;
+  border-radius: 3px;
+  background: currentColor;
+  width: 3px;
+  height: 20px;
+}
+.grid-panel > :is(.react-resizable-handle-n, .react-resizable-handle-s)::after {
+  width: 20px;
+  height: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .board-grid :is(.react-grid-layout, .react-grid-item) {
+    transition: none;
+  }
+}
+.tile-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  color: var(--muted);
+  z-index: 1;
+}
+.tile-tools:not(.editing) {
+  position: absolute;
+  bottom: -6px;
+  right: 12px;
+  background: var(--page);
+  border-radius: 6px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .tile:not(:hover, :focus-within) > .tile-tools:not(.editing) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+.tile-tools.editing {
+  margin: 0 0 6px;
+  cursor: grab;
+}
+.tile .tile-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  cursor: default;
+  color: var(--muted);
+}
+.tile[data-editing] :is(.openui-dashboard-card-head, .unavailable-title, .tile-tools.editing) {
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+}
+.tile[data-editing] .openui-dashboard-card-head {
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 6px;
+}
+.tile[data-editing] .openui-dashboard-card-head > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tile .openui-dashboard-card-head > .tile-tools.editing {
+  display: contents;
+}
+.tile .openui-dashboard-card-head > .openui-dashboard-card-controls {
+  cursor: default;
+}
+.tile .openui-dashboard-card-head .grip {
+  order: -1;
+  margin-left: -7px;
+}
+@container (max-width: 520px) {
+  .tile[data-editing] .openui-dashboard-card-controls {
+    order: 2;
+    flex-basis: 100%;
+  }
+  .tile[data-editing] .openui-dashboard-card-head > div:first-child {
+    flex: 1 1 50px;
+  }
+}
+.tile[data-editing] .openui-dashboard-card-head:hover .grip {
+  color: var(--accent);
+}
+.sec-cache-status {
+  display: block;
+  flex: none;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.tile .notice {
+  flex: 1;
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  background: var(--panel);
+  padding: 20px;
+}
+.tile .grip {
+  user-select: none;
+  flex: none;
+  padding: 3px;
+  border-radius: 6px;
+}
+.tile .grip:focus-visible {
+  outline: 2px solid var(--accent);
+}
+.tile .grip:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.tile .grip:active {
+  cursor: grabbing;
+}
+.tile .grip svg {
+  pointer-events: none;
+}
+.removed-cards {
+  color: var(--ink);
+  font-weight: 550;
+  font-size: 13px;
+  margin: 6px 0 10px !important;
+}
+.grip {
+  display: flex;
+  color: var(--muted);
+  cursor: grab;
+  padding: 5px;
+}
+.surface {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  width: 100%;
+}
+.empty {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  padding-top: 20vh;
+}
+.empty > svg {
+  color: var(--accent);
+  width: 26px;
+  height: 26px;
+  stroke-width: 1.5;
+}
+.empty h2 {
+  font-size: 18px;
+  margin: 14px 0 5px;
+}
+.empty p,
+.starters p,
+.host-dialog p {
+  color: var(--muted);
+  margin-bottom: 17px;
+  line-height: 1.7;
+}
+
+.reference {
+  gap: 4px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--tint);
+  padding: 5px 14px;
+  color: var(--accent);
+}
+.reference span {
+  flex: 1;
+}
+.reference svg {
+  width: 14px;
+  height: 14px;
+}
+.agent {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.agent > div {
+  height: 100%;
+}
+/* AgentInterface normally owns the viewport. In this app it measures the assistant rail. */
+.codex-sync-error {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--tint);
+  color: var(--ink);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.codex-sync-error button {
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  font-weight: 500;
+}
+.agent .openui-agent-container {
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+}
+.agent .openui-agent-mobile-header-new-chat {
+  display: none;
+}
+.agent .openui-agent-mobile-header-logo-container {
+  gap: 8px;
+}
+.agent .openui-agent-mobile-header-agent-name:has(+ .assistant-model) {
+  flex: none;
+}
+.assistant-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--openui-text-neutral-secondary);
+}
+.assistant-mark {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+}
+/* OpenUI embeds its mascot in both status SVGs. Keep their sizing and status semantics. */
+.agent :is(.openui-agent-mascot, .openui-agent-mascot-loader) > * {
+  display: none;
+}
+.agent :is(.assistant-mark, .openui-agent-mascot, .openui-agent-mascot-loader) {
+  background: var(--assistant-mark) center / contain no-repeat;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .agent .openui-agent-mascot-loader,
+  .agent .openui-behind-the-scenes:not(.openui-behind-the-scenes--settled) .openui-agent-mascot {
+    animation: assistant-pulse 1.6s ease-in-out infinite;
+  }
+}
+@keyframes assistant-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+.agent .proposal details {
+  font-size: 11px;
+  margin: 7px 0;
+  overflow-wrap: anywhere;
+}
+.agent .proposal summary {
+  cursor: pointer;
+}
+.agent .proposal pre {
+  max-height: 130px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.scroller {
+  scrollbar-width: thin;
+}
+.starters {
+  margin: 40px 20px 12px;
+  text-align: left;
+  color: var(--ink);
+  font:
+    13px/1.6 -apple-system,
+    BlinkMacSystemFont,
+    "PingFang SC",
+    sans-serif;
+}
+.starters h3 {
+  font-size: 17px;
+  font-weight: 600;
+  margin: 9px 0 5px;
+}
+.starters p {
+  font-size: 13px;
+}
+
+.proposal {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.proposal .surface {
+  min-width: 0;
+  max-width: 100%;
+  overflow: auto;
+}
+.proposal .pin,
+.proposal .as-board {
+  margin-top: 8px;
+  width: 100%;
+}
+.surface-heading {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 6px 0 10px;
+}
+.toast {
+  position: absolute;
+  bottom: 20px;
+  align-self: center;
+  background: var(--ink);
+  color: var(--panel);
+  padding: 8px 18px;
+  border-radius: 10px;
+  box-shadow: 0 3px 10px #0002;
+  max-width: 46vw;
+}
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  background: #0b101530;
+}
+.host-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 1101;
+  overflow: auto;
+  width: min(436px, 95vw);
+  padding: 18px 22px 22px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink);
+  border-radius: 15px;
+  box-shadow: 0 18px 60px #0003;
+  max-height: 85vh;
+}
+.host-dialog.wide {
+  width: min(960px, 94vw);
+}
+.dialog-title {
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+.dialog-title h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+.actions {
+  margin-top: 18px;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.host-dialog code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.host-dialog :is(input, textarea):not(.surface *) {
+  width: 100%;
+  margin: 5px 0 10px;
+}
+.editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 18px;
+}
+.editor label {
+  color: var(--muted);
+  font-size: 12px;
+}
+.editor textarea:not(.surface *) {
+  min-height: 285px;
+  resize: vertical;
+  font:
+    12px/1.6 "SF Mono",
+    Menlo,
+    monospace;
+  color: var(--ink);
+}
+.preview,
+.big-chart {
+  overflow: auto;
+  max-height: 65vh;
+}
+.notice {
+  font-size: 13px;
+  margin: 10px;
+  padding: 15px;
+  color: #b86a3a;
+  background: #b86a3a0f;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 990px) {
+  .scroller {
+    padding: 0 12px 20px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app * {
+    animation-duration: 0s !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+.connections {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.connections section {
+  border-top: 1px solid var(--hair);
+  padding: 10px 0;
+}
+.connections details {
+  margin: 5px 0;
+  font-size: 12px;
+}
+.connections summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+.connections details div {
+  padding: 10px;
+  background: var(--page);
+  margin-top: 7px;
+  border-radius: 8px;
+}
+.connections form {
+  border-top: 1px solid var(--hair);
+  padding-top: 10px;
+}
+.connection-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.connection-row > svg {
+  height: 16px;
+  color: var(--muted);
+}
+.connection-row strong {
+  flex: 1;
+}
+.app .danger {
+  color: #bd5b4b;
+}
+.tile .unavailable-title {
+  font-size: 14px;
+  margin: 10px 0;
+  color: var(--ink);
+}

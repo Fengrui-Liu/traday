@@ -1,0 +1,10 @@
+packages:
+  - "apps/*"
+
+allowBuilds:
+  "@openuidev/lang-core": false
+  esbuild: true
+
+overrides:
+  immer: 11.2.15
+  electron-to-chromium: 1.5.510

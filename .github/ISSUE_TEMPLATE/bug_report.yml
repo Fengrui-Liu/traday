@@ -1,0 +1,34 @@
+name: Bug Report
+description: Report a crash, incorrect behavior, or UI issue in Traday
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: macOS version, Apple Silicon / Intel, app version or commit SHA, active AI runtime.
+      placeholder: "macOS 15.x (arm64), Traday 0.1.0, Codex CLI"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Optional error messages, screenshots, or console output (remove credentials, account details, journal text, and personal paths. Never attach databases or connection.env).
