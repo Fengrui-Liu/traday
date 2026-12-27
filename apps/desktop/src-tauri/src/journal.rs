@@ -456,7 +456,7 @@ impl Store {
                 .find(|c| c.kind == CatalystKind::Upcoming)
                 .map(|c| {
                     if c.date.len() >= 10 {
-                        format!("{} {}", &c.date[5..10].replace('-', "/"), c.title)
+                        format!("{} {}", c.date[5..10].replace('-', "/"), c.title)
                     } else {
                         c.title.clone()
                     }
