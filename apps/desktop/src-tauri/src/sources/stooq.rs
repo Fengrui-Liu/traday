@@ -7,7 +7,7 @@ use rusqlite::params;
 const HOST: &str = "stooq.com";
 const CACHE_TTL: i64 = 43_200; // 12 hours (daily OHLCV bars update once per trading day)
 
-pub fn source() -> ConnectionSource {
+pub fn source(tools: Vec<SourceTool>) -> ConnectionSource {
     ConnectionSource {
         id: "stooq".into(),
         name: "Stooq".into(),
@@ -15,7 +15,7 @@ pub fn source() -> ConnectionSource {
         external: true,
         summary: "全球股票、指数与大宗商品日线 OHLCV（自动并入 stock_daily · Yahoo 备用源）",
         probe: json!({"name": "price_history", "arguments": {"symbol": "XAUUSD", "days": 5}}),
-        tools: vec![],
+        tools,
     }
 }
 

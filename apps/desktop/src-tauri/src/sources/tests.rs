@@ -6,7 +6,7 @@ async fn caller_and_network_permissions_are_enforced_in_the_registry() {
     let mut s = Sources::default();
     let name = uuid::Uuid::new_v4().simple().to_string();
     s.session.get_mut().unwrap().registry = Arc::new(Registry::new(vec![
-        yahoo_finance(),
+        yahoo_finance(price_tools()),
         crate::sec::source(),
         fixture(name.clone()),
     ]));
@@ -413,15 +413,44 @@ async fn dynamic_comparison_and_per_connection_revocation() {
     }
     let before_tools = s.catalog()["tools"].as_array().unwrap().len();
     let next = s.set_source(&db, 0, "yahoo".into(), Some(false)).unwrap();
-    assert_eq!(next["tools"].as_array().unwrap().len(), before_tools - 2);
-    assert!(!next["tools"].to_string().contains("\"price_history\""));
+    // Disabling Yahoo while Stooq stays enabled revokes `connection: "yahoo"`
+    // while keeping unified `price_history`/`market` registered under `stooq`.
+    assert_eq!(next["tools"].as_array().unwrap().len(), before_tools);
+    let ph_conn = next["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "price_history")
+        .and_then(|t| t["connection"].as_str());
+    assert_eq!(ph_conn, Some("stooq"));
     assert!(run(Caller::Dashboard, args.clone()).await.is_err());
-    assert!(s.run(Caller::Agent, "market", args, "", 1).await.is_err());
+    assert!(s
+        .run(Caller::Agent, "market", args.clone(), "", 1)
+        .await
+        .is_err());
     assert!(s.session.lock().unwrap().prices.is_empty());
     let opened = Sources::configured(true, db.data_plane().unwrap());
     assert_eq!(opened.catalog()["tools"], next["tools"]);
     assert_eq!(opened.catalog()["connections"][0]["id"], "sec");
     assert!(s.set_source(&db, 0, "yahoo".into(), Some(true)).is_err());
+
+    // Disabling Stooq as well removes both unified price tools completely.
+    let no_prices = s.set_source(&db, 1, "stooq".into(), Some(false)).unwrap();
+    assert_eq!(
+        no_prices["tools"].as_array().unwrap().len(),
+        before_tools - 2
+    );
+    assert!(!no_prices["tools"].to_string().contains("\"price_history\""));
+    assert!(s
+        .run(
+            Caller::Agent,
+            "market",
+            json!({"connection":"stooq","symbols":["nflx","SPY"],"days":"20"}),
+            "",
+            2,
+        )
+        .await
+        .is_err());
 }
 #[tokio::test]
 #[ignore = "real user-authorized public JSON HTTPS feed, isolated in-memory config"]

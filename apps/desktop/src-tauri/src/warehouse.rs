@@ -197,7 +197,7 @@ impl Warehouse {
 #[cfg(test)]
 mod tests;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 fn table_columns(
     c: &Connection,
@@ -287,8 +287,9 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
             )?;
         }
     }
-    if version < 3 {
-        // Align legacy _company_financials source_type CHECK constraint with Rust SourceType enum.
+    if version < 4 {
+        // Align legacy _company_financials source_type CHECK constraint and include filed_date in
+        // primary keys so amended filings preserve prior Point-in-Time disclosure versions.
         let ddl: Option<String> = c
             .query_row(
                 "SELECT sql FROM sqlite_schema WHERE type='table' AND name='_company_financials'",
@@ -298,11 +299,11 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
             .optional()?;
         if ddl
             .as_deref()
-            .is_some_and(|sql| !sql.contains("'sec_xbrl'"))
+            .is_some_and(|sql| !sql.contains("'sec_xbrl'") || !sql.contains("basis, filed_date"))
         {
             c.execute_batch(
                 "BEGIN IMMEDIATE;
-                 CREATE TABLE _company_financials_v3 (
+                 CREATE TABLE _company_financials_v4 (
                    symbol TEXT NOT NULL,
                    fiscal_year INTEGER NOT NULL CHECK(fiscal_year BETWEEN 1990 AND 2100),
                    fiscal_period TEXT NOT NULL CHECK(fiscal_period IN ('Q1','Q2','Q3','Q4','FY')),
@@ -354,9 +355,9 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
                    batch_id TEXT NOT NULL,
                    observed_at TEXT NOT NULL,
                    CHECK(filed_date >= period_end),
-                   PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis)
+                   PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis, filed_date)
                  ) STRICT, WITHOUT ROWID;
-                 INSERT INTO _company_financials_v3(
+                 INSERT INTO _company_financials_v4(
                    symbol,fiscal_year,fiscal_period,basis,period_start,period_end,filed_date,currency,form,
                    revenue,cost_of_revenue,gross_profit,r_and_d,sga,operating_income,ebitda,net_income,
                    eps_basic,eps_diluted,sbc,operating_cash_flow,capex,free_cash_flow,share_buybacks,
@@ -386,9 +387,57 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
                    reported_by,verification,notes,batch_id,observed_at
                  FROM _company_financials;
                  DROP TABLE _company_financials;
-                 ALTER TABLE _company_financials_v3 RENAME TO _company_financials;
+                 ALTER TABLE _company_financials_v4 RENAME TO _company_financials;
                  CREATE INDEX IF NOT EXISTS company_financials_date ON _company_financials(symbol, filed_date, period_end);
                  CREATE INDEX IF NOT EXISTS company_financials_batch ON _company_financials(batch_id);
+                 COMMIT;",
+            )?;
+        }
+
+        let metrics_ddl: Option<String> = c
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='_company_financial_metrics'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if metrics_ddl
+            .as_deref()
+            .is_some_and(|sql| !sql.contains("metric_key, filed_date"))
+        {
+            c.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE _company_financial_metrics_v4 (
+                   symbol TEXT NOT NULL,
+                   fiscal_year INTEGER NOT NULL CHECK(fiscal_year BETWEEN 1990 AND 2100),
+                   fiscal_period TEXT NOT NULL CHECK(fiscal_period IN ('Q1','Q2','Q3','Q4','FY')),
+                   basis TEXT NOT NULL CHECK(basis IN ('GAAP','Non-GAAP','IFRS')),
+                   metric_key TEXT NOT NULL,
+                   filed_date TEXT NOT NULL,
+                   metric_label TEXT NOT NULL,
+                   metric_group TEXT NOT NULL,
+                   value REAL NOT NULL,
+                   unit TEXT NOT NULL,
+                   source_url TEXT NOT NULL,
+                   note TEXT NOT NULL,
+                   batch_id TEXT NOT NULL,
+                   observed_at TEXT NOT NULL,
+                   PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis, metric_key, filed_date)
+                 ) STRICT, WITHOUT ROWID;
+                 INSERT INTO _company_financial_metrics_v4(
+                   symbol,fiscal_year,fiscal_period,basis,metric_key,filed_date,metric_label,
+                   metric_group,value,unit,source_url,note,batch_id,observed_at
+                 )
+                 SELECT
+                   symbol,fiscal_year,fiscal_period,basis,metric_key,filed_date,metric_label,
+                   metric_group,value,unit,source_url,note,batch_id,observed_at
+                 FROM _company_financial_metrics;
+                 DROP TABLE _company_financial_metrics;
+                 ALTER TABLE _company_financial_metrics_v4 RENAME TO _company_financial_metrics;
+                 CREATE INDEX IF NOT EXISTS company_financial_metrics_date
+                   ON _company_financial_metrics(symbol, filed_date, metric_key);
+                 CREATE INDEX IF NOT EXISTS company_financial_metrics_batch
+                   ON _company_financial_metrics(batch_id);
                  COMMIT;",
             )?;
         }

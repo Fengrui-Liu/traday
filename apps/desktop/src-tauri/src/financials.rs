@@ -459,6 +459,8 @@ struct FinancialKey {
     fiscal_year: i64,
     fiscal_period: String,
     basis: String,
+    #[serde(default)]
+    filed_date: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -468,6 +470,8 @@ struct MetricKey {
     fiscal_period: String,
     basis: String,
     metric_key: String,
+    #[serde(default)]
+    filed_date: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1029,6 +1033,7 @@ pub fn save_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
                 fiscal_year: row.fiscal_year,
                 fiscal_period: row.fiscal_period.clone(),
                 basis: row.basis.clone(),
+                filed_date: row.filed_date.clone(),
             });
             if let Some(existing) = read_one_financial(
                 &tx,
@@ -1036,6 +1041,7 @@ pub fn save_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
                 row.fiscal_year,
                 &row.fiscal_period,
                 &row.basis,
+                &row.filed_date,
             )? {
                 prior_financials.push(existing);
                 updated_count += 1;
@@ -1052,6 +1058,7 @@ pub fn save_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
                 fiscal_period: m.fiscal_period.clone(),
                 basis: m.basis.clone(),
                 metric_key: m.metric_key.clone(),
+                filed_date: m.filed_date.clone(),
             });
             if let Some(existing) = read_one_metric(
                 &tx,
@@ -1060,6 +1067,7 @@ pub fn save_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
                 &m.fiscal_period,
                 &m.basis,
                 &m.metric_key,
+                &m.filed_date,
             )? {
                 prior_metrics.push(existing);
             }
@@ -1162,17 +1170,34 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
                 fiscal_year: prior.fiscal_year,
                 fiscal_period: prior.fiscal_period.clone(),
                 basis: prior.basis.clone(),
+                filed_date: prior.filed_date.clone(),
             });
         }
         for key in &financial_keys {
-            let current_batch: Option<String> = tx
-                .query_row(
+            let current_batch: Option<String> = if key.filed_date.is_empty() {
+                tx.query_row(
                     "SELECT batch_id FROM _company_financials
-                     WHERE symbol=?1 AND fiscal_year=?2 AND fiscal_period=?3 AND basis=?4",
+                     WHERE symbol=?1 AND fiscal_year=?2 AND fiscal_period=?3 AND basis=?4
+                     ORDER BY filed_date DESC LIMIT 1",
                     params![key.symbol, key.fiscal_year, key.fiscal_period, key.basis],
                     |r| r.get(0),
                 )
-                .optional()?;
+                .optional()?
+            } else {
+                tx.query_row(
+                    "SELECT batch_id FROM _company_financials
+                     WHERE symbol=?1 AND fiscal_year=?2 AND fiscal_period=?3 AND basis=?4 AND filed_date=?5",
+                    params![
+                        key.symbol,
+                        key.fiscal_year,
+                        key.fiscal_period,
+                        key.basis,
+                        key.filed_date
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?
+            };
             if current_batch.as_deref() != Some(id) {
                 return Err(rusqlite::Error::ToSqlConversionFailure(
                     format!(
@@ -1193,13 +1218,15 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
                 fiscal_period: prior.fiscal_period.clone(),
                 basis: prior.basis.clone(),
                 metric_key: prior.metric_key.clone(),
+                filed_date: prior.filed_date.clone(),
             });
         }
         for key in &metric_keys {
-            let current_batch: Option<String> = tx
-                .query_row(
+            let current_batch: Option<String> = if key.filed_date.is_empty() {
+                tx.query_row(
                     "SELECT batch_id FROM _company_financial_metrics
-                     WHERE symbol=?1 AND fiscal_year=?2 AND fiscal_period=?3 AND basis=?4 AND metric_key=?5",
+                     WHERE symbol=?1 AND fiscal_year=?2 AND fiscal_period=?3 AND basis=?4 AND metric_key=?5
+                     ORDER BY filed_date DESC LIMIT 1",
                     params![
                         key.symbol,
                         key.fiscal_year,
@@ -1209,7 +1236,23 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
                     ],
                     |r| r.get(0),
                 )
-                .optional()?;
+                .optional()?
+            } else {
+                tx.query_row(
+                    "SELECT batch_id FROM _company_financial_metrics
+                     WHERE symbol=?1 AND fiscal_year=?2 AND fiscal_period=?3 AND basis=?4 AND metric_key=?5 AND filed_date=?6",
+                    params![
+                        key.symbol,
+                        key.fiscal_year,
+                        key.fiscal_period,
+                        key.basis,
+                        key.metric_key,
+                        key.filed_date
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?
+            };
             if current_batch.as_deref() != Some(id) {
                 return Err(rusqlite::Error::ToSqlConversionFailure(
                     format!(
@@ -1260,15 +1303,22 @@ fn read_one_financial(
     fy: i64,
     fp: &str,
     basis: &str,
+    filed_date: &str,
 ) -> rusqlite::Result<Option<StoredFinancial>> {
     let sql = format!(
         "SELECT {}, batch_id FROM _company_financials
-         WHERE symbol=:symbol AND fiscal_year=:fy AND fiscal_period=:fp AND basis=:basis",
+         WHERE symbol=:symbol AND fiscal_year=:fy AND fiscal_period=:fp AND basis=:basis AND filed_date=:filed_date",
         PUBLIC_FINANCIAL_COLUMNS.join(",")
     );
     c.query_row(
         &sql,
-        named_params! { ":symbol": symbol, ":fy": fy, ":fp": fp, ":basis": basis },
+        named_params! {
+            ":symbol": symbol,
+            ":fy": fy,
+            ":fp": fp,
+            ":basis": basis,
+            ":filed_date": filed_date,
+        },
         |r| {
             Ok(StoredFinancial {
                 symbol: r.get("symbol")?,
@@ -1334,15 +1384,23 @@ fn read_one_metric(
     fp: &str,
     basis: &str,
     key: &str,
+    filed_date: &str,
 ) -> rusqlite::Result<Option<StoredMetric>> {
     let sql = format!(
         "SELECT {}, batch_id FROM _company_financial_metrics
-         WHERE symbol=:symbol AND fiscal_year=:fy AND fiscal_period=:fp AND basis=:basis AND metric_key=:key",
+         WHERE symbol=:symbol AND fiscal_year=:fy AND fiscal_period=:fp AND basis=:basis AND metric_key=:key AND filed_date=:filed_date",
         PUBLIC_METRIC_COLUMNS.join(",")
     );
     c.query_row(
         &sql,
-        named_params! { ":symbol": symbol, ":fy": fy, ":fp": fp, ":basis": basis, ":key": key },
+        named_params! {
+            ":symbol": symbol,
+            ":fy": fy,
+            ":fp": fp,
+            ":basis": basis,
+            ":key": key,
+            ":filed_date": filed_date,
+        },
         |r| {
             Ok(StoredMetric {
                 symbol: r.get("symbol")?,
@@ -1386,9 +1444,9 @@ fn upsert_financial(c: &rusqlite::Connection, r: &StoredFinancial) -> rusqlite::
            :guidance_revenue_low,:guidance_revenue_high,:guidance_eps_low,:guidance_eps_high,
            :accession,:source_url,:source_type,:reported_by,:verification,:notes,:batch_id,:observed_at
          )
-         ON CONFLICT(symbol,fiscal_year,fiscal_period,basis) DO UPDATE SET
+         ON CONFLICT(symbol,fiscal_year,fiscal_period,basis,filed_date) DO UPDATE SET
            period_start=excluded.period_start, period_end=excluded.period_end,
-           filed_date=excluded.filed_date, currency=excluded.currency, form=excluded.form,
+           currency=excluded.currency, form=excluded.form,
            revenue=excluded.revenue, cost_of_revenue=excluded.cost_of_revenue,
            gross_profit=excluded.gross_profit, r_and_d=excluded.r_and_d, sga=excluded.sga,
            operating_income=excluded.operating_income, ebitda=excluded.ebitda,
@@ -1478,8 +1536,8 @@ fn upsert_metric(c: &rusqlite::Connection, m: &StoredMetric) -> rusqlite::Result
            :symbol,:fiscal_year,:fiscal_period,:basis,:metric_key,:filed_date,:metric_label,
            :metric_group,:value,:unit,:source_url,:note,:batch_id,:observed_at
          )
-         ON CONFLICT(symbol,fiscal_year,fiscal_period,basis,metric_key) DO UPDATE SET
-           filed_date=excluded.filed_date, metric_label=excluded.metric_label,
+         ON CONFLICT(symbol,fiscal_year,fiscal_period,basis,metric_key,filed_date) DO UPDATE SET
+           metric_label=excluded.metric_label,
            metric_group=excluded.metric_group, value=excluded.value, unit=excluded.unit,
            source_url=excluded.source_url, note=excluded.note, batch_id=excluded.batch_id,
            observed_at=excluded.observed_at",
@@ -1529,8 +1587,16 @@ fn query_stored(
             };
             let sql = format!(
                 "SELECT {cols_sql}
-                 FROM _company_financials
-                 WHERE symbol=?1 AND filed_date<=?2 {basis_clause} {period_clause}
+                 FROM (
+                   SELECT {cols_sql},
+                          ROW_NUMBER() OVER (
+                            PARTITION BY symbol, fiscal_year, fiscal_period, basis
+                            ORDER BY filed_date DESC
+                          ) AS _pit_rn
+                   FROM _company_financials
+                   WHERE symbol=?1 AND filed_date<=?2 {basis_clause} {period_clause}
+                 )
+                 WHERE _pit_rn = 1
                  ORDER BY period_end DESC, fiscal_year DESC, fiscal_period DESC
                  LIMIT {limit}"
             );
@@ -1574,8 +1640,16 @@ fn query_stored(
                     let b = row["basis"].as_str().unwrap_or("");
                     let mut mstmt = db.prepare(
                         "SELECT metric_key,metric_label,metric_group,value,unit,note
-                         FROM _company_financial_metrics
-                         WHERE symbol=?1 AND fiscal_year=?2 AND fiscal_period=?3 AND basis=?4 AND filed_date<=?5
+                         FROM (
+                           SELECT metric_key,metric_label,metric_group,value,unit,note,
+                                  ROW_NUMBER() OVER (
+                                    PARTITION BY metric_key
+                                    ORDER BY filed_date DESC
+                                  ) AS _pit_rn
+                           FROM _company_financial_metrics
+                           WHERE symbol=?1 AND fiscal_year=?2 AND fiscal_period=?3 AND basis=?4 AND filed_date<=?5
+                         )
+                         WHERE _pit_rn = 1
                          ORDER BY metric_key",
                     )?;
                     let extras: BTreeMap<String, Value> = mstmt
@@ -2049,5 +2123,115 @@ mod tests {
             .collect();
         let expected: BTreeSet<&str> = variants.iter().map(|(st, ..)| *st).collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn preserves_prior_disclosures_across_amended_filings_for_pit_queries() {
+        let w = Warehouse::temporary();
+        save_batch(
+            &w,
+            json!({
+                "records": [{
+                    "symbol": "NVDA",
+                    "fiscalYear": 2026,
+                    "fiscalPeriod": "Q2",
+                    "periodEnd": "2025-07-27",
+                    "filedDate": "2025-08-27",
+                    "currency": "USD",
+                    "basis": "GAAP",
+                    "form": "10-Q",
+                    "amountUnit": "millions",
+                    "revenue": 35082,
+                    "sourceType": "sec_filing",
+                    "notes": "Original 10-Q",
+                    "extraMetrics": [
+                        {"key": "data_center_revenue", "label": "Data Center", "value": 30771, "unit": "millions USD"}
+                    ]
+                }]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        let amended = save_batch(
+            &w,
+            json!({
+                "records": [{
+                    "symbol": "NVDA",
+                    "fiscalYear": 2026,
+                    "fiscalPeriod": "Q2",
+                    "periodEnd": "2025-07-27",
+                    "filedDate": "2026-02-26",
+                    "currency": "USD",
+                    "basis": "GAAP",
+                    "form": "10-Q/A",
+                    "amountUnit": "millions",
+                    "revenue": 35200,
+                    "sourceType": "sec_filing",
+                    "notes": "Amended 10-Q/A",
+                    "extraMetrics": [
+                        {"key": "data_center_revenue", "label": "Data Center", "value": 30900, "unit": "millions USD"}
+                    ]
+                }]
+            }),
+            "codex",
+        )
+        .unwrap();
+        assert_eq!(amended["inserted"], 1);
+        let amended_id = amended["batchId"].as_str().unwrap().to_owned();
+
+        // Cutoff between original and amended returns the original 10-Q version.
+        let between = query_stored(
+            &w,
+            &["NVDA".into()],
+            Some(Basis::Gaap),
+            PeriodFilter::Quarterly,
+            8,
+            true,
+            "2025-10-01",
+        )
+        .unwrap();
+        assert_eq!(between["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(between["rows"][0]["filed_date"], "2025-08-27");
+        assert_eq!(between["rows"][0]["revenue"], 35_082_000_000.0);
+        assert_eq!(
+            between["rows"][0]["extra_metrics"]["data_center_revenue"]["value"],
+            30771.0
+        );
+
+        // Cutoff on/after amended returns only the latest amended version (no duplicates).
+        let latest = query_stored(
+            &w,
+            &["NVDA".into()],
+            Some(Basis::Gaap),
+            PeriodFilter::Quarterly,
+            8,
+            true,
+            "2026-03-01",
+        )
+        .unwrap();
+        assert_eq!(latest["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(latest["rows"][0]["filed_date"], "2026-02-26");
+        assert_eq!(latest["rows"][0]["revenue"], 35_200_000_000.0);
+        assert_eq!(
+            latest["rows"][0]["extra_metrics"]["data_center_revenue"]["value"],
+            30900.0
+        );
+
+        // Undoing the amended batch restores the latest view to the original 10-Q.
+        undo_batch(&w, &amended_id).unwrap();
+        let after_undo = query_stored(
+            &w,
+            &["NVDA".into()],
+            Some(Basis::Gaap),
+            PeriodFilter::Quarterly,
+            8,
+            true,
+            "2026-03-01",
+        )
+        .unwrap();
+        assert_eq!(after_undo["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(after_undo["rows"][0]["filed_date"], "2025-08-27");
+        assert_eq!(after_undo["rows"][0]["revenue"], 35_082_000_000.0);
     }
 }

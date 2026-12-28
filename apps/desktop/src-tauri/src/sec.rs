@@ -873,8 +873,16 @@ pub(crate) fn parse_submissions_json(
     let items = recent["items"].as_array();
     let descs = recent["primaryDocDescription"].as_array();
 
+    // Persist all entries from SEC's `filings.recent` manifest (typically <= 1,000 rows)
+    // so downstream form and Point-in-Time cutoff filters never miss older 10-K/10-Q filings
+    // sitting behind bursts of recent Form 4 / 8-K submissions.
+    const MAX_RECENT_SUBMISSIONS: usize = 5_000;
     let mut rows = Vec::new();
-    let len = accns.len().min(forms.len()).min(filed.len()).min(200);
+    let len = accns
+        .len()
+        .min(forms.len())
+        .min(filed.len())
+        .min(MAX_RECENT_SUBMISSIONS);
     for i in 0..len {
         let (Some(accn), Some(form), Some(filed_date)) =
             (accns[i].as_str(), forms[i].as_str(), filed[i].as_str())
@@ -1009,40 +1017,56 @@ async fn fetch_submissions_list(
     let cik = resolve_cik(&http, sources, epoch, symbol).await?;
     sync_submissions(&http, sources, epoch, cik, symbol).await?;
     let cutoff_s = cutoff.to_string();
-    let form_set: BTreeSet<String> = forms.iter().cloned().collect();
+    let mut accepted_forms: Vec<String> = Vec::with_capacity(forms.len() * 2);
+    for form in forms {
+        let upper = form.to_ascii_uppercase();
+        if !accepted_forms.contains(&upper) {
+            accepted_forms.push(upper.clone());
+        }
+        let amended = format!("{upper}/A");
+        if !accepted_forms.contains(&amended) {
+            accepted_forms.push(amended);
+        }
+    }
     sources.warehouse.with(|db| {
-        let mut stmt = db.prepare(
+        // Apply symbol, disclosure cutoff, and form filters in SQL *before* LIMIT so bursts of
+        // unrelated filings (e.g. Form 4s) never truncate matching 10-K/10-Q rows.
+        let placeholders = (0..accepted_forms.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect::<Vec<_>>()
+            .join(",");
+        let limit_slot = accepted_forms.len() + 3;
+        let sql = format!(
             "SELECT symbol,accession,form,filed_date,report_date,items,description,doc_url
              FROM _sec_submissions
-             WHERE symbol=?1 AND filed_date<=?2
-             ORDER BY filed_date DESC, accession DESC LIMIT 200",
-        )?;
-        let mut rows = Vec::new();
-        let mut cursor = stmt.query(params![symbol, cutoff_s])?;
-        while let Some(r) = cursor.next()? {
-            let form: String = r.get("form")?;
-            let upper = form.to_ascii_uppercase();
-            if !form_set.contains(&upper)
-                && !form_set
-                    .iter()
-                    .any(|f| upper == format!("{f}/A") || f == &upper)
-            {
-                continue;
-            }
-            rows.push(json!({
-                "symbol": r.get::<_, String>("symbol")?,
-                "accession": r.get::<_, String>("accession")?,
-                "form": form,
-                "filed_date": r.get::<_, String>("filed_date")?,
-                "report_date": r.get::<_, String>("report_date")?,
-                "items": r.get::<_, String>("items")?,
-                "description": r.get::<_, String>("description")?,
-                "doc_url": r.get::<_, String>("doc_url")?,
-            }));
-            if rows.len() >= limit {
-                break;
-            }
+             WHERE symbol=?1 AND filed_date<=?2 AND UPPER(form) IN ({placeholders})
+             ORDER BY filed_date DESC, accession DESC
+             LIMIT ?{limit_slot}"
+        );
+        let mut bind_values: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(accepted_forms.len() + 3);
+        bind_values.push(symbol.to_owned().into());
+        bind_values.push(cutoff_s.into());
+        for f in &accepted_forms {
+            bind_values.push(f.clone().into());
         }
+        bind_values.push((limit as i64).into());
+
+        let mut stmt = db.prepare(&sql)?;
+        let rows: Vec<Value> = stmt
+            .query_map(rusqlite::params_from_iter(bind_values), |r| {
+                Ok(json!({
+                    "symbol": r.get::<_, String>("symbol")?,
+                    "accession": r.get::<_, String>("accession")?,
+                    "form": r.get::<_, String>("form")?,
+                    "filed_date": r.get::<_, String>("filed_date")?,
+                    "report_date": r.get::<_, String>("report_date")?,
+                    "items": r.get::<_, String>("items")?,
+                    "description": r.get::<_, String>("description")?,
+                    "doc_url": r.get::<_, String>("doc_url")?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         let as_of = rows
             .first()
             .and_then(|r| r["filed_date"].as_str())
@@ -2218,5 +2242,115 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn submissions_parser_and_filter_apply_before_truncation() {
+        // Build a manifest with 240 newer Form 4 entries followed by an older 10-K and 10-K/A.
+        let mut accns = Vec::with_capacity(242);
+        let mut forms = Vec::with_capacity(242);
+        let mut filed = Vec::with_capacity(242);
+        let mut report = Vec::with_capacity(242);
+        let mut docs = Vec::with_capacity(242);
+        for i in 0..240 {
+            accns.push(json!(format!("0001045810-26-{:06}", 9000 - i)));
+            forms.push(json!("4"));
+            filed.push(json!("2026-09-01"));
+            report.push(json!("2026-08-30"));
+            docs.push(json!("form4.xml"));
+        }
+        accns.push(json!("0001045810-26-000100"));
+        forms.push(json!("10-K/A"));
+        filed.push(json!("2026-04-01"));
+        report.push(json!("2026-01-25"));
+        docs.push(json!("nvda-10ka.htm"));
+
+        accns.push(json!("0001045810-26-000050"));
+        forms.push(json!("10-K"));
+        filed.push(json!("2026-02-26"));
+        report.push(json!("2026-01-25"));
+        docs.push(json!("nvda-10k.htm"));
+
+        let manifest = json!({
+            "filings": {
+                "recent": {
+                    "accessionNumber": accns,
+                    "form": forms,
+                    "filingDate": filed,
+                    "reportDate": report,
+                    "primaryDocument": docs,
+                }
+            }
+        });
+
+        let parsed =
+            parse_submissions_json("NVDA", 1_045_810, &manifest, "2026-09-02T00:00:00Z").unwrap();
+        assert_eq!(parsed.len(), 242);
+
+        let sources = Sources::default();
+        let fresh = Stamp {
+            observed: "2026-09-02T00:00:00Z".into(),
+            next_check: i64::MAX / 2,
+            ..Default::default()
+        };
+        sources
+            .warehouse
+            .with(|db| {
+                db.execute("INSERT INTO _sec_issuers VALUES('NVDA', 1045810)", [])?;
+                fresh.save(db, INDEX)?;
+                fresh.save(db, "sec/submissions/NVDA")?;
+                let mut stmt = db.prepare(
+                    "INSERT INTO _sec_submissions(symbol,accession,form,filed_date,report_date,primary_document,items,description,doc_url,observed_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                )?;
+                for r in &parsed {
+                    stmt.execute(params![
+                        r["symbol"].as_str().unwrap(),
+                        r["accession"].as_str().unwrap(),
+                        r["form"].as_str().unwrap(),
+                        r["filed_date"].as_str().unwrap(),
+                        r["report_date"].as_str().unwrap(),
+                        r["primary_document"].as_str().unwrap(),
+                        r["items"].as_str().unwrap(),
+                        r["description"].as_str().unwrap(),
+                        r["doc_url"].as_str().unwrap(),
+                        r["observed_at"].as_str().unwrap(),
+                    ])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Querying for 10-K with a cutoff after the 240 Form 4s must still return both 10-K/A and 10-K.
+        let all_10k = sources
+            .run(
+                Caller::Agent,
+                "sec_filings_list",
+                json!({"connection": "sec", "symbol": "NVDA", "forms": ["10-K"], "limit": 10}),
+                "2026-09-02",
+                0,
+            )
+            .await
+            .unwrap();
+        let rows = all_10k["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["form"], "10-K/A");
+        assert_eq!(rows[1]["form"], "10-K");
+
+        // Historical cutoff between 10-K and 10-K/A returns only the original 10-K.
+        let historical = sources
+            .run(
+                Caller::Agent,
+                "sec_filings_list",
+                json!({"connection": "sec", "symbol": "NVDA", "forms": ["10-K"], "limit": 10}),
+                "2026-03-15",
+                0,
+            )
+            .await
+            .unwrap();
+        let hist_rows = historical["rows"].as_array().unwrap();
+        assert_eq!(hist_rows.len(), 1);
+        assert_eq!(hist_rows[0]["form"], "10-K");
+        assert_eq!(hist_rows[0]["filed_date"], "2026-02-26");
     }
 }

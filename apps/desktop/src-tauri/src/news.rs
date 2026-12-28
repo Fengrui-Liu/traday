@@ -883,6 +883,8 @@ pub fn parse_rss(xml: &str, default_tag: &str, default_provider: &str) -> Vec<Ne
             .or_else(|| rss_sources.get(idx).and_then(|s| s.as_deref()))
             .unwrap_or(default_provider)
             .to_owned();
+        // `feed-rs` v3 parses timestamps as `jiff::ZonedDateTime`; `Timestamp::to_string()`
+        // always formats as UTC RFC 3339 (e.g. "2026-12-23T14:30:00Z"), not Unix seconds.
         let published_at = entry
             .published
             .or(entry.updated)
@@ -1318,7 +1320,7 @@ mod tests {
             <title><![CDATA[NVIDIA &amp; TSMC&#8217;s Blackwell &mdash; EPS < $2?]]></title>
             <link>https://finance.yahoo.com/news/nvda-tsmc-123.html?utm_source=rss&amp;guccounter=1&amp;.tsrc=rss#top</link>
             <description><![CDATA[<p>Strong <b>AI demand</b> drives 2027 orders &nbsp;&amp;&nbsp; CapEx.</p>]]></description>
-            <pubDate>Wed, 23 Dec 2026 14:30:00 GMT</pubDate>
+            <pubDate>Wed, 23 Dec 2026 09:30:00 -0500</pubDate>
             <source url="https://www.reuters.com">Reuters &amp; Co</source>
           </item>
         </channel></rss>

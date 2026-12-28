@@ -207,7 +207,7 @@ CREATE TABLE IF NOT EXISTS _company_financials (
   batch_id TEXT NOT NULL,
   observed_at TEXT NOT NULL,
   CHECK(filed_date >= period_end),
-  PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis)
+  PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis, filed_date)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS company_financials_date ON _company_financials(symbol, filed_date, period_end);
 CREATE INDEX IF NOT EXISTS company_financials_batch ON _company_financials(batch_id);
@@ -227,7 +227,7 @@ CREATE TABLE IF NOT EXISTS _company_financial_metrics (
   note TEXT NOT NULL,
   batch_id TEXT NOT NULL,
   observed_at TEXT NOT NULL,
-  PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis, metric_key)
+  PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis, metric_key, filed_date)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS company_financial_metrics_date
   ON _company_financial_metrics(symbol, filed_date, metric_key);

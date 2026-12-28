@@ -135,7 +135,31 @@ fn market() -> SourceTool {
         })
     )
 }
-fn yahoo_finance() -> ConnectionSource {
+fn price_tools() -> Vec<SourceTool> {
+    vec![
+        SourceTool::new(
+            "price_history",
+            r#"统一的日线 OHLCV（open/high/low/close/volume）行情工具。支持美股与 ETF（如 NVDA、SPY、BRK-B）、主要指数（^VIX、^TNX、^GSPC、^NDX、^SOX、^HSI、^NKX、^DAX）、全球主要市场股票（如 0700.HK、7203.JP、AZN.UK、SAP.DE）及大宗商品/外汇（如 XAUUSD、CL.F、GC.F）。美股默认走 Yahoo Finance（失败时自动回退 Stooq），非美市场与商品自动路由 Stooq，统一落入本地 stock_daily。days 可选，默认 60 个交易日，支持 2 到 252 或 "1y"。可绘制 Candlestick K 线或 Chart("line", data.rows, "day", ["close"], "number", false, 210)。"#,
+            SHARED,
+            json!({"symbol":"string","currency":"string","asOf":"date",
+                  "quote":{"symbol":"string","currency":"string","close":"number","from":"date","changePct":"number","count":"integer","requested":"integer | null"},
+                  "rows":[{"date":"date","day":"MM-DD","open":"number | null","high":"number | null","low":"number | null","close":"number","volume":"integer | null","ma5":"number | null","ma20":"number | null"}]}),
+            |ctx, p: SingleStock| {
+                Box::pin(async move {
+                    let (symbol, limit) = p.parameters()?;
+                    let prices = ctx.sources.history(&symbol, ctx.epoch).await?;
+                    let mut out = price_window(&symbol, &prices, limit)?;
+                    let provider = ctx.sources.provider_for_symbol(&symbol);
+                    out["providers"] = json!([provider]);
+                    Ok(out)
+                })
+            },
+        ),
+        market(),
+    ]
+}
+
+fn yahoo_finance(tools: Vec<SourceTool>) -> ConnectionSource {
     ConnectionSource {
         id: "yahoo".into(),
         name: "Yahoo Finance".into(),
@@ -143,27 +167,7 @@ fn yahoo_finance() -> ConnectionSource {
         probe: json!({"name":"price_history","arguments":{"symbol":"SPY","days":2}}),
         summary: "美股、ETF 与主要指数日线 OHLCV（自动联动 Stooq 全球行情与备用源，统一入库 stock_daily）",
         external: true,
-        tools: vec![
-            SourceTool::new(
-                "price_history",
-                r#"统一的日线 OHLCV（open/high/low/close/volume）行情工具。支持美股与 ETF（如 NVDA、SPY、BRK-B）、主要指数（^VIX、^TNX、^GSPC、^NDX、^SOX、^HSI、^NKX、^DAX）、全球主要市场股票（如 0700.HK、7203.JP、AZN.UK、SAP.DE）及大宗商品/外汇（如 XAUUSD、CL.F、GC.F）。美股默认走 Yahoo Finance（失败时自动回退 Stooq），非美市场与商品自动路由 Stooq，统一落入本地 stock_daily。days 可选，默认 60 个交易日，支持 2 到 252 或 "1y"。可绘制 Candlestick K 线或 Chart("line", data.rows, "day", ["close"], "number", false, 210)。"#,
-                SHARED,
-                json!({"symbol":"string","currency":"string","asOf":"date",
-                      "quote":{"symbol":"string","currency":"string","close":"number","from":"date","changePct":"number","count":"integer","requested":"integer | null"},
-                      "rows":[{"date":"date","day":"MM-DD","open":"number | null","high":"number | null","low":"number | null","close":"number","volume":"integer | null","ma5":"number | null","ma20":"number | null"}]}),
-                |ctx, p: SingleStock| {
-                    Box::pin(async move {
-                        let (symbol, limit) = p.parameters()?;
-                        let prices = ctx.sources.history(&symbol, ctx.epoch).await?;
-                        let mut out = price_window(&symbol, &prices, limit)?;
-                        let provider = ctx.sources.provider_for_symbol(&symbol);
-                        out["providers"] = json!([provider]);
-                        Ok(out)
-                    })
-                },
-            ),
-            market(),
-        ],
+        tools,
     }
 }
 #[derive(Clone, Default, serde::Serialize, Deserialize)]
@@ -175,14 +179,20 @@ pub struct Config {
 }
 impl Config {
     fn registry(&self) -> (Arc<Registry>, Value) {
+        let yahoo_enabled = !self.disabled.contains("yahoo");
+        let stooq_enabled = !self.disabled.contains("stooq");
         let mut sources = vec![
-            yahoo_finance(),
+            yahoo_finance(if yahoo_enabled { price_tools() } else { vec![] }),
             crate::sec::source(),
             crate::financials::source(),
             fred::source(),
             treasury::source(),
             finnhub::source(),
-            stooq::source(),
+            stooq::source(if !yahoo_enabled && stooq_enabled {
+                price_tools()
+            } else {
+                vec![]
+            }),
         ];
         sources.extend(self.feeds.iter().map(feed::Feed::source));
         sources.extend(self.mcps.iter().map(mcp::McpSource::source));

@@ -694,6 +694,90 @@ async fn pit_views_filter_financials_and_protect_private_tables() {
         assert_eq!(on["rows"][0]["n"], 1, "{table} on cutoff");
     }
 
+    // Saving an amended filing on a later filedDate preserves the original disclosure
+    // for historical cutoffs while returning only the amended version on/after the amendment date.
+    crate::financials::save_batch(
+        &s.warehouse,
+        json!({
+            "records": [{
+                "symbol": "NVDA",
+                "fiscalYear": 2026,
+                "fiscalPeriod": "Q2",
+                "periodEnd": "2025-07-27",
+                "filedDate": "2025-11-15",
+                "amountUnit": "millions",
+                "revenue": 36000,
+                "grossProfit": 27000,
+                "form": "10-Q/A",
+                "sourceType": "sec_filing",
+                "notes": "Amended Q2 10-Q/A",
+                "extraMetrics": [
+                    {"key": "data_center_revenue", "label": "Data Center", "value": 31500, "unit": "millions USD"}
+                ]
+            }]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    let mid = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT filed_date, revenue FROM company_financials WHERE symbol='NVDA'"),
+            "2025-09-15",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mid["rows"],
+        json!([{"filed_date": "2025-08-27", "revenue": 35_082_000_000.0}])
+    );
+    let mid_metric = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT filed_date, value FROM company_financial_metrics WHERE symbol='NVDA' AND metric_key='data_center_revenue'"),
+            "2025-09-15",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mid_metric["rows"],
+        json!([{"filed_date": "2025-08-27", "value": 30771.0}])
+    );
+
+    let after_amend = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT filed_date, revenue FROM company_financials WHERE symbol='NVDA'"),
+            "2025-11-15",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_amend["rows"],
+        json!([{"filed_date": "2025-11-15", "revenue": 36_000_000_000.0}])
+    );
+    let after_metric = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT filed_date, value FROM company_financial_metrics WHERE symbol='NVDA' AND metric_key='data_center_revenue'"),
+            "2025-11-15",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_metric["rows"],
+        json!([{"filed_date": "2025-11-15", "value": 31500.0}])
+    );
+
     // Raw private backing tables remain blocked by authorizer
     for raw in [
         "_company_financials",
@@ -973,7 +1057,7 @@ fn legacy_v2_company_financials_source_type_check_migrates_to_v3() {
     assert_eq!(st_q1, "sec_filing");
     assert_eq!(st_q2, "web_verified");
 
-    // Migrated schema accepts all Rust SourceType variants (including sec_xbrl & investor_presentation).
+    // Migrated schema accepts all Rust SourceType variants and preserves multi-version PIT disclosures.
     let saved = crate::financials::save_batch(
         &w,
         json!({
@@ -993,12 +1077,32 @@ fn legacy_v2_company_financials_source_type_check_migrates_to_v3() {
     )
     .unwrap();
     assert_eq!(saved["saved"], true);
+    let amended = crate::financials::save_batch(
+        &w,
+        json!({
+            "records": [{
+                "symbol": "NVDA",
+                "fiscalYear": 2026,
+                "fiscalPeriod": "Q3",
+                "periodEnd": "2025-10-26",
+                "filedDate": "2025-12-10",
+                "amountUnit": "millions",
+                "revenue": 50500,
+                "sourceType": "sec_filing",
+                "notes": "amended Q3"
+            }]
+        }),
+        "codex",
+    )
+    .unwrap();
+    assert_eq!(amended["inserted"], 1);
 }
 
 #[tokio::test]
 async fn yahoo_disabled_stooq_enabled_routes_us_symbols_without_contacting_yahoo() {
     let db = store::open(Path::new(":memory:")).unwrap();
     let s = Sources::default();
+    let older = (Utc::now().date_naive() - chrono::Days::new(3)).to_string();
     let recent = (Utc::now().date_naive() - chrono::Days::new(2)).to_string();
 
     // Seed NVDA only under Stooq (with a fresh stooq/NVDA sync stamp and NO yahoo/NVDA stamp).
@@ -1006,8 +1110,9 @@ async fn yahoo_disabled_stooq_enabled_routes_us_symbols_without_contacting_yahoo
         .with(|c| {
             c.execute(
                 "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source)
-                 VALUES('NVDA',?1,142.5,'2026-09-01T00:00:00Z','stooq')",
-                [&recent],
+                 VALUES('NVDA',?1,140.0,'2026-09-01T00:00:00Z','stooq'),
+                       ('NVDA',?2,142.5,'2026-09-01T00:00:00Z','stooq')",
+                [&older, &recent],
             )?;
             stamp(1).save(c, "stooq/NVDA")
         })
@@ -1016,6 +1121,21 @@ async fn yahoo_disabled_stooq_enabled_routes_us_symbols_without_contacting_yahoo
     // Disable Yahoo while keeping Stooq enabled (epoch becomes 1).
     s.set_source(&db, 0, "yahoo".into(), Some(false)).unwrap();
 
+    // Unified price_history remains registered under `stooq` and serves NVDA without Yahoo.
+    let ph = s
+        .run(
+            Caller::Agent,
+            "price_history",
+            json!({"connection": "stooq", "symbol": "NVDA", "days": 2}),
+            "",
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ph["provider"], "Stooq");
+    assert_eq!(ph["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(count(&s), 0);
+
     // Syncing a US symbol via sqlite_query must route directly to Stooq and NEVER contact Yahoo.
     let res = s
         .run(
@@ -1023,7 +1143,7 @@ async fn yahoo_disabled_stooq_enabled_routes_us_symbols_without_contacting_yahoo
             "sqlite_query",
             json!({
                 "connection": "warehouse",
-                "sql": "SELECT symbol, close, source FROM stock_daily WHERE symbol = ?",
+                "sql": "SELECT symbol, close, source FROM stock_daily WHERE symbol = ? ORDER BY trade_date DESC LIMIT 1",
                 "params": ["NVDA"],
                 "symbols": ["NVDA"]
             }),

@@ -68,6 +68,9 @@ pub(super) struct PitView {
     pub(super) date_col: &'static str,
     pub(super) columns: Option<&'static [&'static str]>,
     pub(super) hidden: &'static [&'static str],
+    /// When set, keep only the latest disclosure version (`ORDER BY date_col DESC`)
+    /// available on or before the PIT cutoff per partition key.
+    pub(super) latest_by: Option<&'static [&'static str]>,
 }
 
 impl PitView {
@@ -86,6 +89,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
         date_col: "filed",
         columns: None,
         hidden: &[],
+        latest_by: None,
     },
     PitView {
         public: "sec_submissions",
@@ -93,6 +97,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
         date_col: "filed_date",
         columns: None,
         hidden: &[],
+        latest_by: None,
     },
     PitView {
         public: "sec_insiders",
@@ -100,6 +105,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
         date_col: "filed_date",
         columns: None,
         hidden: &[],
+        latest_by: None,
     },
     PitView {
         public: "company_financials",
@@ -107,6 +113,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
         date_col: "filed_date",
         columns: Some(crate::financials::PUBLIC_FINANCIAL_COLUMNS),
         hidden: &["batch_id"],
+        latest_by: Some(&["symbol", "fiscal_year", "fiscal_period", "basis"]),
     },
     PitView {
         public: "company_financial_metrics",
@@ -114,6 +121,13 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
         date_col: "filed_date",
         columns: Some(crate::financials::PUBLIC_METRIC_COLUMNS),
         hidden: &["batch_id"],
+        latest_by: Some(&[
+            "symbol",
+            "fiscal_year",
+            "fiscal_period",
+            "basis",
+            "metric_key",
+        ]),
     },
 ];
 
@@ -356,17 +370,25 @@ fn select(
             temp_only.insert(v.public.to_owned());
         } else if target_tables.is_some_and(|t| t.contains(v.public)) {
             if let Some(day) = cutoff {
-                c.execute(
-                    &format!(
-                        "CREATE TEMP TABLE {} AS SELECT {} FROM main.{} WHERE {}<=?1",
+                let cols = v.select_list();
+                let stmt = if let Some(partition) = v.latest_by {
+                    let part_sql = partition.join(",");
+                    format!(
+                        "CREATE TEMP TABLE {} AS SELECT {cols} FROM (SELECT {cols}, ROW_NUMBER() OVER (PARTITION BY {part_sql} ORDER BY {} DESC) AS _pit_rn FROM main.{} WHERE {}<=?1) WHERE _pit_rn = 1",
                         ident(v.public),
-                        v.select_list(),
+                        ident(v.date_col),
                         ident(v.internal),
-                        ident(v.date_col)
-                    ),
-                    [day],
-                )
-                .map_err(db)?;
+                        ident(v.date_col),
+                    )
+                } else {
+                    format!(
+                        "CREATE TEMP TABLE {} AS SELECT {cols} FROM main.{} WHERE {}<=?1",
+                        ident(v.public),
+                        ident(v.internal),
+                        ident(v.date_col),
+                    )
+                };
+                c.execute(&stmt, [day]).map_err(db)?;
                 temp_only.insert(v.public.to_owned());
             }
         }
