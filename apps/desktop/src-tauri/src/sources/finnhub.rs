@@ -358,12 +358,33 @@ pub(crate) fn missing_date_ranges(
 
 pub(crate) fn persist_calendar_items(
     c: &mut rusqlite::Connection,
+    symbol_scope: Option<&str>,
+    range_from: NaiveDate,
+    range_to: NaiveDate,
     items: &[Value],
     observed: &str,
 ) -> rusqlite::Result<usize> {
     let tx = c.transaction()?;
+    let from_s = range_from.to_string();
+    let to_s = range_to.to_string();
+    // Atomically reconcile the refreshed symbol/date window so rescheduled or withdrawn
+    // earnings events do not remain in the warehouse alongside updated schedules.
+    if let Some(sym) = symbol_scope {
+        tx.execute(
+            "DELETE FROM earnings_calendar WHERE symbol=?1 AND report_date>=?2 AND report_date<=?3",
+            params![sym, &from_s, &to_s],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM earnings_calendar WHERE report_date>=?1 AND report_date<=?2",
+            params![&from_s, &to_s],
+        )?;
+    }
     let mut written = 0usize;
     {
+        let mut clear_period = tx.prepare(
+            "DELETE FROM earnings_calendar WHERE symbol=?1 AND year=?2 AND quarter=?3 AND report_date!=?4",
+        )?;
         let mut stmt = tx.prepare(
             "INSERT INTO earnings_calendar(
                symbol,report_date,hour,quarter,year,
@@ -392,13 +413,19 @@ pub(crate) fn persist_calendar_items(
             else {
                 continue;
             };
+            let upper_sym = sym.to_ascii_uppercase();
+            let quarter = item["quarter"].as_i64();
+            let year = item["year"].as_i64();
+            if let (Some(y), Some(q)) = (year, quarter) {
+                clear_period.execute(params![&upper_sym, y, q, date])?;
+            }
             let hour = item["hour"].as_str().unwrap_or("").trim();
             stmt.execute(named_params! {
-                ":symbol": sym.to_ascii_uppercase(),
+                ":symbol": &upper_sym,
                 ":report_date": date,
                 ":hour": hour,
-                ":quarter": item["quarter"].as_i64(),
-                ":year": item["year"].as_i64(),
+                ":quarter": quarter,
+                ":year": year,
                 ":eps_estimate": num(&item["epsEstimate"]),
                 ":eps_actual": num(&item["epsActual"]),
                 ":revenue_estimate": num(&item["revenueEstimate"]),
@@ -483,8 +510,18 @@ async fn sync_calendar(
                     .clone();
                 sources.access(epoch)?;
                 let observed = updated.observed.clone();
-                w.with_blocking(move |c| persist_calendar_items(c, &items, &observed))
-                    .await?;
+                let sym_scope = symbol.map(str::to_owned);
+                w.with_blocking(move |c| {
+                    persist_calendar_items(
+                        c,
+                        sym_scope.as_deref(),
+                        gap_from,
+                        gap_to,
+                        &items,
+                        &observed,
+                    )
+                })
+                .await?;
             } else {
                 all_persisted = false;
             }
@@ -784,7 +821,14 @@ mod tests {
         let written = sources
             .warehouse
             .with(|c| {
-                let count = persist_calendar_items(c, &items, "2026-11-10T00:00:00Z")?;
+                let count = persist_calendar_items(
+                    c,
+                    None,
+                    NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+                    NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+                    &items,
+                    "2026-11-10T00:00:00Z",
+                )?;
                 crate::warehouse::Stamp {
                     observed: "2026-11-10T00:00:00Z".into(),
                     next_check: Utc::now().timestamp() + CALENDAR_TTL,
@@ -818,6 +862,100 @@ mod tests {
                 .requests
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
+        );
+    }
+
+    #[test]
+    fn reconciles_rescheduled_and_withdrawn_earnings_dates_atomically() {
+        let w = crate::warehouse::Warehouse::temporary();
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+
+        // Initial wildcard load caches:
+        // - META outside the later refresh window (must survive untouched)
+        // - AAPL Q4 on Oct 25 (later rescheduled across the window boundary to Nov 2)
+        // - NVDA Q3 on Oct 27 (later rescheduled inside the window to Oct 29)
+        // - MSFT Q1 on Oct 28 (later withdrawn)
+        let initial = vec![
+            json!({"symbol": "META", "date": "2026-10-20", "hour": "amc", "quarter": 3, "year": 2026}),
+            json!({"symbol": "AAPL", "date": "2026-10-25", "hour": "amc", "quarter": 4, "year": 2026}),
+            json!({"symbol": "NVDA", "date": "2026-10-27", "hour": "amc", "quarter": 3, "year": 2026}),
+            json!({"symbol": "MSFT", "date": "2026-10-28", "hour": "amc", "quarter": 1, "year": 2027}),
+        ];
+        w.with(|c| {
+            persist_calendar_items(
+                c,
+                None,
+                d(10, 20),
+                d(10, 31),
+                &initial,
+                "2026-10-15T00:00:00Z",
+            )
+        })
+        .unwrap();
+
+        // Refreshed window [Oct 27..Nov 5]: NVDA moved to Oct 29, MSFT removed, AAPL moved to Nov 2.
+        let refreshed = vec![
+            json!({"symbol": "NVDA", "date": "2026-10-29", "hour": "amc", "quarter": 3, "year": 2026}),
+            json!({"symbol": "AAPL", "date": "2026-11-02", "hour": "amc", "quarter": 4, "year": 2026}),
+        ];
+        w.with(|c| {
+            persist_calendar_items(
+                c,
+                None,
+                d(10, 27),
+                d(11, 5),
+                &refreshed,
+                "2026-10-20T00:00:00Z",
+            )
+        })
+        .unwrap();
+
+        let remaining: Vec<(String, String)> = w
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT symbol, report_date FROM earnings_calendar ORDER BY report_date ASC, symbol ASC",
+                )?;
+                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                mapped.collect::<rusqlite::Result<_>>()
+            })
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![
+                ("META".into(), "2026-10-20".into()),
+                ("NVDA".into(), "2026-10-29".into()),
+                ("AAPL".into(), "2026-11-02".into()),
+            ]
+        );
+
+        // Symbol-scoped refresh only reconciles that symbol inside the window, leaving others intact.
+        w.with(|c| {
+            persist_calendar_items(
+                c,
+                Some("NVDA"),
+                d(10, 27),
+                d(11, 5),
+                &[json!({"symbol": "NVDA", "date": "2026-11-03", "hour": "amc", "quarter": 3, "year": 2026})],
+                "2026-10-21T00:00:00Z",
+            )
+        })
+        .unwrap();
+        let after_sym: Vec<(String, String)> = w
+            .with(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT symbol, report_date FROM earnings_calendar ORDER BY report_date ASC, symbol ASC",
+                )?;
+                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                mapped.collect::<rusqlite::Result<_>>()
+            })
+            .unwrap();
+        assert_eq!(
+            after_sym,
+            vec![
+                ("META".into(), "2026-10-20".into()),
+                ("AAPL".into(), "2026-11-02".into()),
+                ("NVDA".into(), "2026-11-03".into()),
+            ]
         );
     }
 }
