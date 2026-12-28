@@ -191,6 +191,43 @@ fn url_encode_symbol(symbol: &str) -> String {
     symbol.replace('^', "%5E")
 }
 
+fn yahoo_sync_state(
+    w: &crate::warehouse::Warehouse,
+    symbol: &str,
+    since: NaiveDate,
+) -> Result<(Option<NaiveDate>, bool, bool)> {
+    w.with(|c| {
+        let last: Option<NaiveDate> = c.query_row(
+            "SELECT MAX(trade_date) FROM stock_daily WHERE symbol=?1 AND source='yahoo'",
+            [symbol],
+            |r| r.get(0),
+        )?;
+        let missing_ohlcv: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stock_daily WHERE symbol=?1 AND source='yahoo' AND trade_date>=?2 AND open IS NULL)",
+            params![symbol, since],
+            |r| r.get(0),
+        )?;
+        let has_other_source: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stock_daily WHERE symbol=?1 AND source!='yahoo')",
+            [symbol],
+            |r| r.get(0),
+        )?;
+        Ok((last, missing_ohlcv, has_other_source))
+    })
+}
+
+fn yahoo_start_date(
+    last: Option<NaiveDate>,
+    needs_backfill: bool,
+    has_other_source: bool,
+) -> Option<NaiveDate> {
+    if needs_backfill || has_other_source {
+        None
+    } else {
+        last.map(|d| next_weekday(d + Days::new(1)))
+    }
+}
+
 impl Sources {
     pub(crate) fn validated_symbol(symbol: String) -> Result<String> {
         classify_market_symbol(&symbol).map(|(sym, _)| sym)
@@ -315,27 +352,11 @@ impl Sources {
         let _lock = w.lock(&key).await;
         let now = Utc::now();
         let since = now.date_naive() - Months::new(12);
-        let (last, missing_ohlcv): (Option<NaiveDate>, bool) = w.with(|c| {
-            let last: Option<NaiveDate> = c.query_row(
-                "SELECT MAX(trade_date) FROM stock_daily WHERE symbol=?1 AND source='yahoo'",
-                [symbol],
-                |r| r.get(0),
-            )?;
-            let missing_ohlcv: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM stock_daily WHERE symbol=?1 AND source='yahoo' AND trade_date>=?2 AND open IS NULL)",
-                params![symbol, since],
-                |r| r.get(0),
-            )?;
-            Ok((last, missing_ohlcv))
-        })?;
-        let needs_backfill =
-            last.is_some() && missing_ohlcv && w.stamp(&backfill_key)?.observed.is_empty();
-        if last.is_none() || needs_backfill || !w.stamp(&key)?.fresh() {
-            let start = if needs_backfill {
-                None
-            } else {
-                last.map(|d| next_weekday(d + Days::new(1)))
-            };
+        let (last, missing_ohlcv, has_other_source) = yahoo_sync_state(w, symbol, since)?;
+        let needs_backfill = last.is_some()
+            && (has_other_source || (missing_ohlcv && w.stamp(&backfill_key)?.observed.is_empty()));
+        if last.is_none() || needs_backfill || has_other_source || !w.stamp(&key)?.fresh() {
+            let start = yahoo_start_date(last, needs_backfill, has_other_source);
             // A manual clock change or an expired cursor cannot produce an inverted
             // range during a weekend or before the current US session could close
             // (even an early close is at 1pm ET = ~3h before normal close_at).
@@ -364,6 +385,7 @@ impl Sources {
             }
             let bars = if last.is_some()
                 && !needs_backfill
+                && !has_other_source
                 && data["chart"]["result"][0]["meta"]["symbol"] == symbol
                 && data["chart"]["result"][0]["timestamp"].is_null()
             {
@@ -382,8 +404,19 @@ impl Sources {
             let key_owned = key.clone();
             let backfill_owned = backfill_key.clone();
             let mark_backfill = needs_backfill || start.is_none();
+            let replace_other_source = start.is_none() && !bars.is_empty();
             w.with_blocking(move |c| {
                 let tx = c.transaction()?;
+                if replace_other_source {
+                    tx.execute(
+                        "DELETE FROM stock_daily WHERE symbol=?1 AND source!='yahoo'",
+                        [&sym_owned],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM _sync WHERE resource=?1",
+                        [format!("stooq/{sym_owned}")],
+                    )?;
+                }
                 {
                     let mut insert = tx.prepare(
                         "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
@@ -558,5 +591,33 @@ mod tests {
         for bad in ["foo?x=1", "./NFLX", "../etc", "a/b", "0700.ZZ", "123"] {
             assert!(classify_market_symbol(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn mixed_stooq_and_yahoo_rows_force_full_yahoo_backfill() {
+        let w = crate::warehouse::Warehouse::temporary();
+        w.with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+                 VALUES('NVDA','2026-09-01',100.0,'2026-09-01T00:00:00Z',100.0,101.0,99.0,1000,'stooq'),
+                       ('NVDA','2026-09-04',106.0,'2026-09-04T00:00:00Z',105.0,107.0,104.0,1200,'yahoo')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let since = NaiveDate::from_ymd_opt(2025, 9, 4).unwrap();
+        let (last, missing_ohlcv, has_other_source) = yahoo_sync_state(&w, "NVDA", since).unwrap();
+        assert_eq!(last, Some(NaiveDate::from_ymd_opt(2026, 9, 4).unwrap()));
+        assert!(!missing_ohlcv);
+        assert!(has_other_source);
+        // Even with a cached Yahoo tail bar, mixed provider rows force start=None (full 1y backfill).
+        assert_eq!(yahoo_start_date(last, true, has_other_source), None);
+        assert_eq!(yahoo_start_date(last, false, has_other_source), None);
+        // Pure Yahoo history resumes incrementally from the next trading day.
+        assert_eq!(
+            yahoo_start_date(last, false, false),
+            Some(NaiveDate::from_ymd_opt(2026, 9, 7).unwrap())
+        );
     }
 }

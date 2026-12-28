@@ -822,15 +822,48 @@ pub fn save_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
         let fcf_margin_pct =
             check_or_derive_margin(rec.fcf_margin_pct, free_cash_flow, revenue, "fcfMarginPct")?;
 
-        let has_any_metric = revenue.is_some()
-            || gross_profit.is_some()
-            || operating_income.is_some()
-            || net_income.is_some()
-            || eps_diluted.is_some()
-            || operating_cash_flow.is_some()
-            || free_cash_flow.is_some()
-            || guidance_revenue_low.is_some()
-            || !rec.extra_metrics.is_empty();
+        let numeric_fields = [
+            // Income statement
+            revenue,
+            cost_of_revenue,
+            gross_profit,
+            r_and_d,
+            sga,
+            operating_income,
+            ebitda,
+            net_income,
+            eps_basic,
+            eps_diluted,
+            sbc,
+            // Cash flow & capital return
+            operating_cash_flow,
+            capex,
+            free_cash_flow,
+            share_buybacks,
+            dividends_paid,
+            // Balance sheet & cycle
+            cash_and_short_term_investments,
+            total_debt,
+            accounts_receivable,
+            inventory,
+            deferred_revenue,
+            total_assets,
+            total_liabilities,
+            stockholders_equity,
+            shares_diluted,
+            // Margins
+            gross_margin_pct,
+            operating_margin_pct,
+            net_margin_pct,
+            fcf_margin_pct,
+            // Next-period guidance
+            guidance_revenue_low,
+            guidance_revenue_high,
+            guidance_eps_low,
+            guidance_eps_high,
+        ];
+        let has_any_metric =
+            numeric_fields.iter().any(Option::is_some) || !rec.extra_metrics.is_empty();
         if !has_any_metric {
             return Err(format!(
                 "{symbol} FY{} {} 至少需要提供一项有效财务或指引数值",
@@ -2354,5 +2387,90 @@ mod tests {
         assert_eq!(after_undo["rows"].as_array().unwrap().len(), 1);
         assert_eq!(after_undo["rows"][0]["filed_date"], "2025-08-27");
         assert_eq!(after_undo["rows"][0]["revenue"], 35_082_000_000.0);
+    }
+
+    #[test]
+    fn accepts_balance_sheet_and_other_preset_numeric_fields_without_income_metrics() {
+        let w = Warehouse::temporary();
+        let saved = save_batch(
+            &w,
+            json!({
+                "records": [
+                    {
+                        "symbol": "AAPL",
+                        "fiscalYear": 2026,
+                        "fiscalPeriod": "Q2",
+                        "periodEnd": "2026-03-28",
+                        "filedDate": "2026-05-01",
+                        "amountUnit": "millions",
+                        "totalAssets": 360_000,
+                        "totalLiabilities": 290_000,
+                        "stockholdersEquity": 70_000,
+                        "totalDebt": 100_000,
+                        "sourceType": "sec_filing",
+                        "notes": "Balance-sheet-only filing extract"
+                    },
+                    {
+                        "symbol": "MSFT",
+                        "fiscalYear": 2026,
+                        "fiscalPeriod": "Q3",
+                        "periodEnd": "2026-03-31",
+                        "filedDate": "2026-04-30",
+                        "epsBasic": 3.46,
+                        "sourceType": "earnings_release",
+                        "notes": "EPS basic only"
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "fiscalYear": 2027,
+                        "fiscalPeriod": "Q1",
+                        "periodEnd": "2026-04-26",
+                        "filedDate": "2026-05-20",
+                        "amountUnit": "millions",
+                        "guidanceRevenueHigh": 45_000,
+                        "sourceType": "earnings_release",
+                        "notes": "Guidance high only"
+                    }
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+        assert_eq!(saved["inserted"], 3);
+
+        let aapl = query_stored(
+            &w,
+            &["AAPL".into()],
+            Some(Basis::Gaap),
+            PeriodFilter::Quarterly,
+            4,
+            false,
+            "2026-05-02",
+        )
+        .unwrap();
+        assert_eq!(aapl["rows"][0]["total_assets"], 360_000_000_000.0);
+        assert_eq!(aapl["rows"][0]["stockholders_equity"], 70_000_000_000.0);
+
+        // Completely empty numeric/extra payload is still rejected.
+        let empty_err = save_batch(
+            &w,
+            json!({
+                "records": [{
+                    "symbol": "AAPL",
+                    "fiscalYear": 2026,
+                    "fiscalPeriod": "Q3",
+                    "periodEnd": "2026-06-27",
+                    "filedDate": "2026-08-01",
+                    "sourceType": "sec_filing",
+                    "notes": "No numeric metrics supplied"
+                }]
+            }),
+            "codex",
+        )
+        .unwrap_err();
+        assert!(
+            empty_err.contains("至少需要提供一项有效财务或指引数值"),
+            "{empty_err}"
+        );
     }
 }

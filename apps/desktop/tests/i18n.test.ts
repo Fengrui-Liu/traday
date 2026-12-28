@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { en, getResolvedLocale, resolveLocale, syncAppLocale, tr, zhCN } from "../src/lib/i18n"
-import { localizeIpcError } from "../src/lib/ipc/invoke"
+import { localizeIpcError, localizeIpcMessage } from "../src/lib/ipc/invoke"
 
 function placeholders(text: string): string[] {
   return Array.from(text.matchAll(/\{\{(\w+)\}\}/g), (m) => m[1]).sort()
@@ -60,6 +60,19 @@ describe("bilingual i18n dictionary and locale switching", () => {
     expect(localizeIpcError("error.financialsBatchAlreadyUndone")).toBe("该批次已撤销，无需重复操作")
     expect(localizeIpcError(rowPayload)).toBe(
       "NVDA FY2027 Q2 (GAAP) 已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次",
+    )
+
+    const multiWarn = JSON.stringify([
+      "news.warn.finnhubRateLimited",
+      { key: "news.warn.yahooMarketUnavailable", params: { detail: "news.warn.feedTooLarge" } },
+    ])
+    syncAppLocale("en")
+    expect(localizeIpcMessage(multiWarn)).toBe(
+      "Finnhub rate limit reached; kept already-fetched items; Yahoo macro news feed is temporarily unavailable (feed response exceeds the 2 MB limit)",
+    )
+    syncAppLocale("zh-CN")
+    expect(localizeIpcMessage(multiWarn)).toBe(
+      "Finnhub 触发限流，已保留已获取部分；Yahoo 宏观资讯源暂不可用（资讯源响应超过 2 MB 限制）",
     )
   })
 })

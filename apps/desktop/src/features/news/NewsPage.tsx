@@ -23,6 +23,7 @@ import {
   type NewsStory,
 } from "./types"
 import { openExternalUrl } from "../../lib/ipc"
+import { localizeIpcMessage } from "../../lib/ipc/invoke"
 import type { NewsTranslateMode } from "../settings/preferences"
 import type { NewsStore } from "./useNews"
 
@@ -286,13 +287,13 @@ export function NewsPage({
 
       {news.batch?.warning && (
         <div className="wp-banner is-warn">
-          <span>{t("news.partialWarn", { warning: news.batch.warning })}</span>
+          <span>{t("news.partialWarn", { warning: localizeIpcMessage(news.batch.warning) })}</span>
         </div>
       )}
 
       {translateMode !== "off" && news.translateWarning && (
         <div className="wp-banner is-warn">
-          <span>{news.translateWarning}</span>
+          <span>{localizeIpcMessage(news.translateWarning)}</span>
           <div className="nf-banner-actions">
             <Button size="small" variant="tertiary" onClick={news.retryTranslate}>
               {t("common.retry")}

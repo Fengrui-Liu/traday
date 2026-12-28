@@ -495,18 +495,39 @@ pub async fn verify_finnhub_key(key: &str) -> Result<()> {
     }
 }
 
+fn warning_key(key: &str) -> Value {
+    Value::String(key.to_owned())
+}
+
+fn warning_with_params(key: &str, params: Value) -> Value {
+    json!({"key": key, "params": params})
+}
+
+fn format_warnings(warnings: &[Value]) -> String {
+    match warnings {
+        [Value::String(key)] => key.clone(),
+        [single] => single.to_string(),
+        many => Value::Array(many.to_vec()).to_string(),
+    }
+}
+
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("拉取失败：{e}"))?;
+    let resp = client.get(url).send().await.map_err(|e| {
+        if e.is_timeout() {
+            "news.warn.requestTimeout".to_owned()
+        } else {
+            e.to_string()
+        }
+    })?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(|_| "读取响应失败".to_string())?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| "news.warn.readResponseFailed".to_owned())?;
     if bytes.len() > MAX_FEED_BYTES {
-        return Err("资讯源响应超过 2 MB 限制".into());
+        return Err("news.warn.feedTooLarge".into());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -517,7 +538,7 @@ async fn fetch_finnhub(
     key: &str,
     symbols: &[String],
     input: &NewsFetchInput,
-) -> (Vec<NewsStory>, Vec<String>) {
+) -> (Vec<NewsStory>, Vec<Value>) {
     let mut stories = Vec::new();
     let mut warnings = Vec::new();
     let now = Utc::now().date_naive();
@@ -543,10 +564,11 @@ async fn fetch_finnhub(
                         stories.extend(parsed);
                     }
                 }
-                Ok(resp) => {
-                    warnings.push(format!("Finnhub 综合资讯 HTTP {}", resp.status().as_u16()))
-                }
-                Err(_) => warnings.push("Finnhub 综合资讯连接失败".into()),
+                Ok(resp) => warnings.push(warning_with_params(
+                    "news.warn.finnhubGeneralHttp",
+                    json!({"status": resp.status().as_u16()}),
+                )),
+                Err(_) => warnings.push(warning_key("news.warn.finnhubGeneralUnavailable")),
             }
         }
     }
@@ -577,7 +599,7 @@ async fn fetch_finnhub(
                 }
             }
             Ok(resp) if resp.status().as_u16() == 429 => {
-                warnings.push("Finnhub 触发限流，已保留已获取部分".into());
+                warnings.push(warning_key("news.warn.finnhubRateLimited"));
                 break;
             }
             _ => {}
@@ -627,7 +649,7 @@ pub async fn fetch_batch(
     let saved = store.saved_news()?;
     let saved_ids: HashSet<String> = saved.iter().map(|s| s.id.clone()).collect();
     if !online {
-        return Err("公开数据访问已关闭，请在「基础设置」中开启后刷新资讯流".into());
+        return Err("news.warn.publicAccessOff".into());
     }
     let symbols: Vec<String> = input
         .symbols
@@ -673,7 +695,7 @@ pub async fn fetch_batch(
     let client = http_client()?;
     let mut raw = Vec::new();
     let mut sources_used = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<Value> = Vec::new();
 
     // 1. Optional Finnhub source (fetches only missing tickers/market)
     if let Some((key, _, _)) = finnhub_key {
@@ -734,7 +756,10 @@ pub async fn fetch_batch(
                     yahoo_hits += parsed.len();
                     raw.extend(parsed);
                 }
-                Err(e) => warnings.push(format!("Yahoo 宏观资讯源暂不可用（{e}）")),
+                Err(e) => warnings.push(warning_with_params(
+                    "news.warn.yahooMarketUnavailable",
+                    json!({"detail": e}),
+                )),
             }
         }
     }
@@ -777,7 +802,10 @@ pub async fn fetch_batch(
                     raw.extend(parsed);
                 }
             }
-            Err(e) => warnings.push(format!("{} 拉取失败（{e}）", feed.name)),
+            Err(e) => warnings.push(warning_with_params(
+                "news.warn.customFeedFailed",
+                json!({"name": feed.name, "detail": e}),
+            )),
         }
     }
 
@@ -786,7 +814,7 @@ pub async fn fetch_batch(
         s.saved = saved_ids.contains(&s.id);
     }
     if stories.is_empty() && !warnings.is_empty() {
-        return Err(warnings.join("；"));
+        return Err(format_warnings(&warnings));
     }
 
     runtime.set_latest(stories.clone());
@@ -794,7 +822,7 @@ pub async fn fetch_batch(
         stories,
         fetched_at: Utc::now().to_rfc3339(),
         sources_used,
-        warning: (!warnings.is_empty()).then(|| warnings.join("；")),
+        warning: (!warnings.is_empty()).then(|| format_warnings(&warnings)),
     };
     if let Ok(mut guard) = runtime.cached_batch.lock() {
         *guard = Some((Instant::now(), cache_key, batch.clone()));
@@ -1429,5 +1457,32 @@ mod tests {
         assert_eq!(db.saved_news().unwrap().len(), 1);
         db.save_news_item(story, true).unwrap();
         assert!(db.saved_news().unwrap().is_empty());
+    }
+
+    #[test]
+    fn formats_localized_news_warnings_without_hardcoded_locale_separators() {
+        assert_eq!(
+            format_warnings(&[warning_key("news.warn.finnhubRateLimited")]),
+            "news.warn.finnhubRateLimited"
+        );
+        let single_param = format_warnings(&[warning_with_params(
+            "news.warn.yahooMarketUnavailable",
+            json!({"detail": "HTTP 503"}),
+        )]);
+        let parsed: Value = serde_json::from_str(&single_param).unwrap();
+        assert_eq!(parsed["key"], "news.warn.yahooMarketUnavailable");
+        assert_eq!(parsed["params"]["detail"], "HTTP 503");
+
+        let multi = format_warnings(&[
+            warning_key("news.warn.finnhubRateLimited"),
+            warning_with_params(
+                "news.warn.yahooMarketUnavailable",
+                json!({"detail": "news.warn.feedTooLarge"}),
+            ),
+        ]);
+        let arr: Vec<Value> = serde_json::from_str(&multi).unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0], "news.warn.finnhubRateLimited");
+        assert_eq!(arr[1]["key"], "news.warn.yahooMarketUnavailable");
     }
 }

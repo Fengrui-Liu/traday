@@ -136,6 +136,48 @@ pub(crate) fn build_stooq_url(remote_symbol: &str, d1: NaiveDate, d2: NaiveDate)
     )
 }
 
+pub(crate) fn persist_stooq_bars(
+    tx: &rusqlite::Transaction<'_>,
+    symbol: &str,
+    rows: &History,
+    recent_cutoff: &str,
+    observed: &str,
+) -> rusqlite::Result<usize> {
+    let mut written = 0usize;
+    let to_write: Vec<(&String, &Bar)> = rows.range(recent_cutoff.to_owned()..).collect();
+    if to_write.is_empty() {
+        return Ok(0);
+    }
+    // Keep one consistent provider history per symbol: remove any remaining Yahoo rows
+    // (such as a newer tail bar beyond Stooq's latest date) and invalidate Yahoo's sync
+    // stamps so Yahoo performs a full 1y backfill once it recovers instead of resuming
+    // incrementally from a lone tail bar.
+    tx.execute(
+        "DELETE FROM stock_daily WHERE symbol=?1 AND source!='stooq'",
+        [symbol],
+    )?;
+    tx.execute(
+        "DELETE FROM _sync WHERE resource IN (?1, ?2)",
+        params![format!("yahoo/{symbol}"), format!("yahoo/{symbol}:ohlcv")],
+    )?;
+    let mut stmt = tx.prepare(
+        "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'stooq')
+         ON CONFLICT(symbol,trade_date) DO UPDATE SET
+           close=excluded.close, observed_at=excluded.observed_at,
+           open=excluded.open, high=excluded.high, low=excluded.low,
+           volume=excluded.volume, source='stooq'
+         WHERE (close,open,high,low,volume,source) IS NOT (excluded.close,excluded.open,excluded.high,excluded.low,excluded.volume,'stooq')",
+    )?;
+    for (date, bar) in to_write {
+        stmt.execute(params![
+            symbol, date, bar.close, observed, bar.open, bar.high, bar.low, bar.volume,
+        ])?;
+        written += 1;
+    }
+    Ok(written)
+}
+
 pub(crate) async fn sync_into_stock_daily(
     sources: &Sources,
     canonical_symbol: &str,
@@ -148,20 +190,27 @@ pub(crate) async fn sync_into_stock_daily(
     let stamp = w.stamp(&key)?;
     let today = Utc::now().date_naive();
     let since = today - Months::new(12);
-    let last_local: Option<NaiveDate> = w.with(|c| {
-        c.query_row(
+    let (last_local, has_other_source): (Option<NaiveDate>, bool) = w.with(|c| {
+        let last: Option<NaiveDate> = c.query_row(
             "SELECT MAX(trade_date) FROM stock_daily WHERE symbol=?1 AND source='stooq' AND trade_date>=?2",
             params![canonical_symbol, since],
             |r| r.get(0),
-        )
+        )?;
+        let other: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stock_daily WHERE symbol=?1 AND source!='stooq')",
+            [canonical_symbol],
+            |r| r.get(0),
+        )?;
+        Ok((last, other))
     })?;
-    if !stamp.fresh() || last_local.is_none() {
-        let Some((d1, d2)) = stooq_missing_window(last_local, today) else {
+    if !stamp.fresh() || last_local.is_none() || has_other_source {
+        let effective_last = if has_other_source { None } else { last_local };
+        let Some((d1, d2)) = stooq_missing_window(effective_last, today) else {
             w.renew_stamp(&key, &stamp, CACHE_TTL)?;
             return sources.local_bars_for_source(canonical_symbol, since, Some("stooq"));
         };
         let url = build_stooq_url(remote_symbol, d1, d2);
-        let cond_stamp = if last_local.is_some() {
+        let cond_stamp = if effective_last.is_some() || has_other_source {
             crate::warehouse::Stamp::default()
         } else {
             stamp.clone()
@@ -188,27 +237,7 @@ pub(crate) async fn sync_into_stock_daily(
         let recent_cutoff = (today - Months::new(24)).to_string();
         let sym_owned = canonical_symbol.to_owned();
         w.commit_sync(&key, &updated, parsed, move |tx, rows, observed| {
-            let mut stmt = tx.prepare(
-                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'stooq')
-                 ON CONFLICT(symbol,trade_date) DO UPDATE SET
-                   close=excluded.close, observed_at=excluded.observed_at,
-                   open=excluded.open, high=excluded.high, low=excluded.low,
-                   volume=excluded.volume, source='stooq'
-                 WHERE (close,open,high,low,volume,source) IS NOT (excluded.close,excluded.open,excluded.high,excluded.low,excluded.volume,'stooq')",
-            )?;
-            for (date, bar) in rows.range(recent_cutoff..) {
-                stmt.execute(params![
-                    &sym_owned,
-                    date,
-                    bar.close,
-                    observed,
-                    bar.open,
-                    bar.high,
-                    bar.low,
-                    bar.volume,
-                ])?;
-            }
+            persist_stooq_bars(tx, &sym_owned, &rows, &recent_cutoff, observed)?;
             Ok(())
         })
         .await?;
@@ -258,5 +287,73 @@ mod tests {
             url,
             "https://stooq.com/q/d/l/?s=%5Ehsi&d1=20261218&d2=20261228&i=d"
         );
+    }
+
+    #[test]
+    fn stooq_fallback_invalidates_yahoo_tail_so_recovery_backfills_full_history() {
+        let w = crate::warehouse::Warehouse::temporary();
+        // Seed 4 cached Yahoo bars including a newest bar (2026-09-04) ahead of Stooq.
+        w.with(|c| {
+            for (d, close) in [
+                ("2026-09-01", 100.0),
+                ("2026-09-02", 102.0),
+                ("2026-09-03", 104.0),
+                ("2026-09-04", 106.0),
+            ] {
+                c.execute(
+                    "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+                     VALUES('NVDA',?1,?2,'2026-09-04T21:00:00Z',?2,?2,?2,1000,'yahoo')",
+                    params![d, close],
+                )?;
+            }
+            crate::warehouse::Stamp {
+                observed: "2026-09-04T21:00:00Z".into(),
+                next_check: Utc::now().timestamp() + 3600,
+                etag: None,
+                modified: None,
+            }
+            .save(c, "yahoo/NVDA")
+        })
+        .unwrap();
+
+        // Stooq fallback returns bars ending on 2026-09-03 (1 day behind Yahoo).
+        let stooq_rows = parse_stooq_csv(
+            "NVDA",
+            "Date,Open,High,Low,Close,Volume\n2026-09-01,100,101,99,100.5,900\n2026-09-02,101,103,100,102.5,950\n2026-09-03,103,105,102,104.5,980\n",
+        )
+        .unwrap();
+        w.with(|c| {
+            let tx = c.transaction()?;
+            let written = persist_stooq_bars(
+                &tx,
+                "NVDA",
+                &stooq_rows,
+                "2024-09-04",
+                "2026-09-05T00:00:00Z",
+            )?;
+            assert_eq!(written, 3);
+            tx.commit()
+        })
+        .unwrap();
+
+        // No dangling Yahoo tail bar remains and Yahoo's sync stamp is cleared so recovery fetches range=1y.
+        let (yahoo_last, total_rows): (Option<String>, i64) = w
+            .with(|c| {
+                let last = c.query_row(
+                    "SELECT MAX(trade_date) FROM stock_daily WHERE symbol='NVDA' AND source='yahoo'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let count = c.query_row(
+                    "SELECT COUNT(*) FROM stock_daily WHERE symbol='NVDA' AND source='stooq'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((last, count))
+            })
+            .unwrap();
+        assert_eq!(yahoo_last, None);
+        assert_eq!(total_rows, 3);
+        assert!(w.stamp("yahoo/NVDA").unwrap().observed.is_empty());
     }
 }
