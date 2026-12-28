@@ -59,8 +59,11 @@ pub(crate) async fn journal_quotes(
     sources: State<'_, Arc<sources::Sources>>,
     symbols: Vec<String>,
     epoch: u64,
+    cached_only: Option<bool>,
 ) -> Result<Value> {
-    sources.journal_quotes(symbols, epoch).await
+    sources
+        .journal_quotes(symbols, epoch, cached_only.unwrap_or(false))
+        .await
 }
 #[tauri::command]
 pub(crate) fn news_status(
@@ -92,6 +95,33 @@ pub(crate) async fn fetch_news(
 ) -> Result<news::NewsBatch> {
     let online = sources.access(input.epoch)?;
     news::fetch_batch(&db, &news_rt, &dir, online, input).await
+}
+#[tauri::command]
+pub(crate) async fn translate_news(
+    db: State<'_, store::Store>,
+    dir: State<'_, PathBuf>,
+    connections: State<'_, model::Connections>,
+    input: news::NewsTranslateInput,
+) -> Result<news::NewsTranslateOutput> {
+    let translator = if !input.cached_only && input.engine == "ai" {
+        match input.provider.as_deref() {
+            Some("http") => {
+                let endpoint = connections.select(&dir, input.http_id.as_deref())?;
+                Some(model::Translator {
+                    provider: "http".into(),
+                    endpoint: Some(endpoint),
+                })
+            }
+            Some(p @ ("codex" | "claude" | "antigravity")) => Some(model::Translator {
+                provider: p.into(),
+                endpoint: None,
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    news::translate_stories(&db, translator, input).await
 }
 #[tauri::command]
 pub(crate) fn save_news_item(

@@ -110,13 +110,17 @@ fn market() -> SourceTool {
             if !(2..=6).contains(&symbols.len()) || symbols.iter().collect::<BTreeSet<_>>().len()!=symbols.len(){
                 return Err("请提供 2 至 6 个不重复的有效代码".into())
             }
-            let mut histories=Vec::new();
-            for pair in symbols.chunks(2) {
-                if let [a,b]=pair {
-                    let (a,b)=tokio::try_join!(ctx.sources.history(a,ctx.epoch),ctx.sources.history(b,ctx.epoch))?;
-                    histories.extend([a,b]);
-                }else{histories.push(ctx.sources.history(&pair[0],ctx.epoch).await?)}
-            }
+            let futs = symbols
+                .iter()
+                .map(|sym| {
+                    let sources = ctx.sources;
+                    let epoch = ctx.epoch;
+                    let sym = sym.as_str();
+                    Box::pin(async move { sources.history(sym, epoch).await })
+                        as crate::warehouse::transport::BoxFuture<'_, Result<History>>
+                })
+                .collect();
+            let histories = crate::warehouse::transport::try_join_all(futs).await?;
             let providers: BTreeSet<&'static str> = symbols
                 .iter()
                 .map(|s| ctx.sources.provider_for_symbol(s))
@@ -224,8 +228,21 @@ pub struct Sources {
     pub(crate) warehouse: Arc<Warehouse>,
     pub(crate) connection_dir: std::path::PathBuf,
     pub(crate) news: crate::news::NewsRuntime,
+    pub(crate) http_yahoo: reqwest::Client,
+    pub(crate) http_app: reqwest::Client,
+    http_sec: Mutex<Option<(String, reqwest::Client)>>,
+    pub(crate) mcp_cache: mcp::McpCache,
     session: Mutex<Session>,
     pub scripts: crate::scripts::Cache,
+}
+fn build_pooled_client(user_agent: &str, timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(6)
+        .user_agent(user_agent)
+        .build()
+        .map_err(|_| "无法创建网络请求客户端".into())
 }
 #[cfg(test)]
 impl Default for Sources {
@@ -255,6 +272,10 @@ impl Sources {
             warehouse: Arc::new(warehouse),
             connection_dir: connection_dir.to_owned(),
             news: crate::news::NewsRuntime::default(),
+            http_yahoo: build_pooled_client("Mozilla/5.0 traday", 12)?,
+            http_app: build_pooled_client("traday-desktop/0.1", 15)?,
+            http_sec: Mutex::new(None),
+            mcp_cache: mcp::McpCache::default(),
             scripts: Default::default(),
             session: Mutex::new(Session {
                 registry,
@@ -265,6 +286,17 @@ impl Sources {
                 prices: HashMap::new(),
             }),
         })
+    }
+    pub(crate) fn sec_client(&self, user_agent: &str) -> Result<reqwest::Client> {
+        let mut guard = self.http_sec.lock().unwrap();
+        if let Some((cached_ua, client)) = guard.as_ref() {
+            if cached_ua == user_agent {
+                return Ok(client.clone());
+            }
+        }
+        let client = build_pooled_client(user_agent, 22).map_err(|_| "error.secClient")?;
+        *guard = Some((user_agent.to_owned(), client.clone()));
+        Ok(client)
     }
     pub fn with_news(mut self, news: crate::news::NewsRuntime) -> Self {
         self.news = news;
@@ -325,6 +357,7 @@ impl Sources {
         s.available = available;
         s.reset();
         self.scripts.clear();
+        self.mcp_cache.clear();
         drop(s);
         Ok(self.catalog())
     }
@@ -476,13 +509,25 @@ impl Sources {
             }
             found
         };
-        let result = source
-            .invoke(&self.connection_dir, remote_name, args, || {
-                self.access(epoch).map(|_| ())
+        let cache_key = json!([epoch, source_id, remote_name, &args]).to_string();
+        let cell = self.mcp_cache.result_cell(cache_key);
+        let (_, result) = cell
+            .get_or_try_init(|| async {
+                let value = source
+                    .invoke(
+                        &self.connection_dir,
+                        &self.mcp_cache,
+                        epoch,
+                        remote_name,
+                        args,
+                        || self.access(epoch).map(|_| ()),
+                    )
+                    .await?;
+                Ok::<_, String>((Instant::now(), value))
             })
             .await?;
         self.access(epoch)?;
-        Ok(result)
+        Ok(result.clone())
     }
 
     pub fn set_source(
@@ -627,6 +672,7 @@ impl Sources {
         s.online = allow;
         s.reset();
         self.scripts.clear();
+        self.mcp_cache.clear();
         drop(s);
         self.catalog()
     }
@@ -658,7 +704,7 @@ impl Sources {
                 return Err("行情未授权".into());
             }
             s.prices
-                .retain(|_, entry| entry.0.elapsed() < Duration::from_secs(900));
+                .retain(|_, entry| entry.0.elapsed() < Duration::from_secs(1800));
             s.prices
                 .entry(symbol.into())
                 .or_insert_with(|| (Instant::now(), Arc::default()))
@@ -682,7 +728,12 @@ impl Sources {
         value
     }
 
-    pub async fn journal_quotes(&self, symbols: Vec<String>, epoch: u64) -> Result<Value> {
+    pub async fn journal_quotes(
+        &self,
+        symbols: Vec<String>,
+        epoch: u64,
+        cached_only: bool,
+    ) -> Result<Value> {
         let online = self.access(epoch)?;
         let since = Utc::now().date_naive() - chrono::Months::new(6);
         let mut unique = Vec::new();
@@ -695,18 +746,28 @@ impl Sources {
         }
         let mut quotes = serde_json::Map::new();
         for chunk in unique.chunks(4) {
-            let mut results = Vec::new();
-            for sym in chunk {
-                let hist = if online {
-                    match self.history(sym, epoch).await {
-                        Ok(h) => Some(h),
-                        Err(_) => self.local_bars(sym, since).ok(),
-                    }
-                } else {
-                    self.local_bars(sym, since).ok()
-                };
-                results.push((sym.clone(), hist));
-            }
+            let results: Vec<(String, Option<History>)> = if online && !cached_only {
+                let futs = chunk
+                    .iter()
+                    .map(|sym| {
+                        let sym = sym.clone();
+                        Box::pin(async move {
+                            let hist = match self.history(&sym, epoch).await {
+                                Ok(h) => Some(h),
+                                Err(_) => self.local_bars(&sym, since).ok(),
+                            };
+                            (sym, hist)
+                        })
+                            as crate::warehouse::transport::BoxFuture<'_, (String, Option<History>)>
+                    })
+                    .collect();
+                crate::warehouse::transport::join_all(futs).await
+            } else {
+                chunk
+                    .iter()
+                    .map(|sym| (sym.clone(), self.local_bars(sym, since).ok()))
+                    .collect()
+            };
             for (sym, hist) in results {
                 let Some(h) = hist else { continue };
                 if h.is_empty() {

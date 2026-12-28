@@ -17,6 +17,7 @@ The desktop app uses `~/Library/Application Support/` with a directory for each 
 | Action | Recipient and possible data |
 | --- | --- |
 | Load a chart, refresh a feed or update journal quotes | Enabled services may receive tickers, issuer IDs, dates, feed URLs and ordinary request metadata. Public data starts enabled. |
+| Auto-translate news stories | When set to **AI Translation**, only external news headlines and summaries (no journals, boards, or private data) are sent to the selected AI runtime. When set to **macOS Native**, translation runs completely on-device via Apple's Translation framework and never leaves the Mac. Translations are cached locally in `traday.sqlite`. |
 | Ask the assistant | The chosen runtime can receive messages and previous turns, the current dashboard, selected records, research references, the focused journal entry or day and quoted news. Tool results can include other journal entries (`read_journal`), recent or saved news (`read_news`), enabled methods and data query results. |
 | Refresh SEC filings | SEC receives the requested public resource and client identification, including a contact email if configured. |
 | Configure a public JSON table with model assistance | The selected runtime can receive examples of the table contents for schema design. |

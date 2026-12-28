@@ -4,8 +4,9 @@ use chrono::{Days, NaiveDate};
 use rusqlite::{named_params, params};
 
 const HOST: &str = "finnhub.io";
-const METRICS_TTL: i64 = 21_600; // 6 hours
-const RATINGS_TTL: i64 = 43_200; // 12 hours
+const METRICS_TTL: i64 = 43_200; // 12 hours (valuation & profitability ratios)
+const CALENDAR_TTL: i64 = 21_600; // 6 hours (earnings calendar)
+const RATINGS_TTL: i64 = 86_400; // 24 hours (monthly analyst recommendation consensus)
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -37,15 +38,6 @@ fn finnhub_token(sources: &Sources) -> Result<String> {
         .resolve_finnhub_key(&sources.connection_dir)
         .map(|(key, _, _)| key)
         .ok_or_else(|| "finnhub.missingKey".into())
-}
-
-fn client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("traday-desktop/0.1")
-        .build()
-        .map_err(|_| "无法创建 Finnhub 连接".into())
 }
 
 pub fn source() -> ConnectionSource {
@@ -87,16 +79,27 @@ pub fn source() -> ConnectionSource {
                             return Err("请提供 1 至 6 个不重复的美股代码".into());
                         }
                         let token = finnhub_token(ctx.sources)?;
-                        let mut rows = Vec::with_capacity(tickers.len());
+                        let futs = tickers
+                            .iter()
+                            .map(|sym| {
+                                let sources = ctx.sources;
+                                let token = token.as_str();
+                                let epoch = ctx.epoch;
+                                let sym = sym.as_str();
+                                Box::pin(async move {
+                                    sync_metrics(sources, token, sym, epoch).await
+                                })
+                                    as crate::warehouse::transport::BoxFuture<'_, Result<Value>>
+                            })
+                            .collect();
+                        let rows = crate::warehouse::transport::try_join_all(futs).await?;
                         let mut as_of = String::new();
-                        for sym in &tickers {
-                            let row = sync_metrics(ctx.sources, &token, sym, ctx.epoch).await?;
+                        for row in &rows {
                             if let Some(t) = row["observed_at"].as_str() {
                                 if t > as_of.as_str() {
                                     as_of = t.to_owned();
                                 }
                             }
-                            rows.push(row);
                         }
                         Ok(json!({"asOf": as_of, "rows": rows}))
                     })
@@ -210,7 +213,7 @@ async fn sync_metrics(sources: &Sources, token: &str, symbol: &str, epoch: u64) 
     let stamp = w.stamp(&key)?;
     if !stamp.fresh() {
         let url = format!("https://{HOST}/api/v1/stock/metric?symbol={symbol}&metric=all");
-        let req = client()?.get(url).header("X-Finnhub-Token", token);
+        let req = sources.http_app.get(url).header("X-Finnhub-Token", token);
         let (body, updated) = sources
             .download(epoch, HOST, req, &stamp, METRICS_TTL, 2_000_000)
             .await
@@ -305,6 +308,52 @@ async fn sync_metrics(sources: &Sources, token: &str, symbol: &str, epoch: u64) 
     })
 }
 
+fn parse_range_tag(tag: Option<&str>) -> Option<(NaiveDate, NaiveDate)> {
+    let (a, b) = tag?.split_once("..")?;
+    let start = NaiveDate::parse_from_str(a, "%Y-%m-%d").ok()?;
+    let end = NaiveDate::parse_from_str(b, "%Y-%m-%d").ok()?;
+    (start <= end).then_some((start, end))
+}
+
+/// Computes the uncovered sub-intervals of `[req_from, req_to]` after subtracting
+/// all fresh locally-cached date intervals.
+pub(crate) fn missing_date_ranges(
+    req_from: NaiveDate,
+    req_to: NaiveDate,
+    covered: &[(NaiveDate, NaiveDate)],
+) -> Vec<(NaiveDate, NaiveDate)> {
+    if req_from > req_to {
+        return Vec::new();
+    }
+    let mut intervals: Vec<(NaiveDate, NaiveDate)> = covered
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s <= req_to && e >= req_from)
+        .collect();
+    intervals.sort_by_key(|&(s, e)| (s, e));
+    let mut missing = Vec::new();
+    let mut cursor = req_from;
+    for (s, e) in intervals {
+        if s > cursor {
+            if let Some(gap_end) = s.pred_opt() {
+                missing.push((cursor, gap_end.min(req_to)));
+            }
+        }
+        if e >= req_to {
+            return missing;
+        }
+        if let Some(next_day) = e.succ_opt() {
+            if next_day > cursor {
+                cursor = next_day;
+            }
+        }
+    }
+    if cursor <= req_to {
+        missing.push((cursor, req_to));
+    }
+    missing
+}
+
 async fn sync_calendar(
     sources: &Sources,
     token: &str,
@@ -314,71 +363,133 @@ async fn sync_calendar(
     epoch: u64,
 ) -> Result<Value> {
     let w = &sources.warehouse;
-    let key = format!("finnhub/calendar/{}:{}:{}", symbol.unwrap_or("*"), from, to);
-    let _guard = w.lock(&key).await;
-    let stamp = w.stamp(&key)?;
-    let mut as_of = stamp.observed.clone();
-    if !stamp.fresh() {
-        let mut url = format!("https://{HOST}/api/v1/calendar/earnings?from={from}&to={to}");
-        if let Some(sym) = symbol {
-            url.push_str("&symbol=");
-            url.push_str(sym);
+    let scope = symbol.unwrap_or("*");
+    let cov_key = format!("finnhub/calendar-cov/{scope}");
+    let _guard = w.lock(&cov_key).await;
+
+    // Collect fresh local coverage intervals (wildcard "*" covers every specific symbol too).
+    let mut covered = Vec::new();
+    let mut as_of = String::new();
+    let mut own_fresh_span: Option<(NaiveDate, NaiveDate)> = None;
+    let wild_stamp = w.stamp("finnhub/calendar-cov/*")?;
+    if wild_stamp.fresh() {
+        if let Some(span) = parse_range_tag(wild_stamp.etag.as_deref()) {
+            covered.push(span);
+            if scope == "*" {
+                own_fresh_span = Some(span);
+            }
+            as_of = wild_stamp.observed;
         }
-        let req = client()?.get(url).header("X-Finnhub-Token", token);
-        let (body, updated) = sources
-            .download(epoch, HOST, req, &stamp, METRICS_TTL, 4_000_000)
-            .await
-            .map_err(|e| format!("Finnhub 财报日历 · {e}"))?;
-        as_of = updated.observed.clone();
-        if let Some(data) = body {
-            let items = data["earningsCalendar"]
-                .as_array()
-                .ok_or("Finnhub 财报日历响应缺少 earningsCalendar")?;
-            sources.access(epoch)?;
-            w.with(|c| {
-                let tx = c.transaction()?;
-                {
-                    let mut stmt = tx.prepare(
-                        "INSERT INTO earnings_calendar(
-                           symbol,report_date,hour,quarter,year,
-                           eps_estimate,eps_actual,revenue_estimate,revenue_actual,observed_at
-                         ) VALUES(
-                           :symbol,:report_date,:hour,:quarter,:year,
-                           :eps_estimate,:eps_actual,:revenue_estimate,:revenue_actual,:observed_at
-                         )
-                         ON CONFLICT(symbol,report_date) DO UPDATE SET
-                           hour=excluded.hour, quarter=excluded.quarter, year=excluded.year,
-                           eps_estimate=excluded.eps_estimate, eps_actual=excluded.eps_actual,
-                           revenue_estimate=excluded.revenue_estimate, revenue_actual=excluded.revenue_actual,
-                           observed_at=excluded.observed_at",
-                    )?;
-                    for item in items.iter().take(500) {
-                        let Some(sym) = item["symbol"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                            continue;
-                        };
-                        let Some(date) = item["date"].as_str().filter(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()) else {
-                            continue;
-                        };
-                        let hour = item["hour"].as_str().unwrap_or("").trim();
-                        stmt.execute(named_params! {
-                            ":symbol": sym.to_ascii_uppercase(),
-                            ":report_date": date,
-                            ":hour": hour,
-                            ":quarter": item["quarter"].as_i64(),
-                            ":year": item["year"].as_i64(),
-                            ":eps_estimate": num(&item["epsEstimate"]),
-                            ":eps_actual": num(&item["epsActual"]),
-                            ":revenue_estimate": num(&item["revenueEstimate"]),
-                            ":revenue_actual": num(&item["revenueActual"]),
-                            ":observed_at": updated.observed,
-                        })?;
-                    }
+    }
+    if scope != "*" {
+        let own_stamp = w.stamp(&cov_key)?;
+        if own_stamp.fresh() {
+            if let Some(span) = parse_range_tag(own_stamp.etag.as_deref()) {
+                covered.push(span);
+                own_fresh_span = Some(span);
+                if own_stamp.observed > as_of {
+                    as_of = own_stamp.observed;
                 }
-                updated.save(&tx, &key)?;
-                tx.commit()
-            })?;
-        } else {
-            w.with(|c| updated.save(c, &key))?;
+            }
+        }
+    }
+
+    let missing = missing_date_ranges(from, to, &covered);
+    if !missing.is_empty() {
+        let mut last_updated: Option<crate::warehouse::Stamp> = None;
+        for (gap_from, gap_to) in missing {
+            let mut url =
+                format!("https://{HOST}/api/v1/calendar/earnings?from={gap_from}&to={gap_to}");
+            if let Some(sym) = symbol {
+                url.push_str("&symbol=");
+                url.push_str(sym);
+            }
+            let req = sources.http_app.get(url).header("X-Finnhub-Token", token);
+            let (body, updated) = sources
+                .download(
+                    epoch,
+                    HOST,
+                    req,
+                    &crate::warehouse::Stamp::default(),
+                    CALENDAR_TTL,
+                    4_000_000,
+                )
+                .await
+                .map_err(|e| format!("Finnhub 财报日历 · {e}"))?;
+            as_of = updated.observed.clone();
+            if let Some(data) = body {
+                let items = data["earningsCalendar"]
+                    .as_array()
+                    .ok_or("Finnhub 财报日历响应缺少 earningsCalendar")?
+                    .clone();
+                sources.access(epoch)?;
+                let observed = updated.observed.clone();
+                w.with_blocking(move |c| {
+                    let tx = c.transaction()?;
+                    {
+                        let mut stmt = tx.prepare(
+                            "INSERT INTO earnings_calendar(
+                               symbol,report_date,hour,quarter,year,
+                               eps_estimate,eps_actual,revenue_estimate,revenue_actual,observed_at
+                             ) VALUES(
+                               :symbol,:report_date,:hour,:quarter,:year,
+                               :eps_estimate,:eps_actual,:revenue_estimate,:revenue_actual,:observed_at
+                             )
+                             ON CONFLICT(symbol,report_date) DO UPDATE SET
+                               hour=excluded.hour, quarter=excluded.quarter, year=excluded.year,
+                               eps_estimate=excluded.eps_estimate, eps_actual=excluded.eps_actual,
+                               revenue_estimate=excluded.revenue_estimate, revenue_actual=excluded.revenue_actual,
+                               observed_at=excluded.observed_at",
+                        )?;
+                        for item in items.iter().take(500) {
+                            let Some(sym) = item["symbol"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let Some(date) = item["date"]
+                                .as_str()
+                                .filter(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+                            else {
+                                continue;
+                            };
+                            let hour = item["hour"].as_str().unwrap_or("").trim();
+                            stmt.execute(named_params! {
+                                ":symbol": sym.to_ascii_uppercase(),
+                                ":report_date": date,
+                                ":hour": hour,
+                                ":quarter": item["quarter"].as_i64(),
+                                ":year": item["year"].as_i64(),
+                                ":eps_estimate": num(&item["epsEstimate"]),
+                                ":eps_actual": num(&item["epsActual"]),
+                                ":revenue_estimate": num(&item["revenueEstimate"]),
+                                ":revenue_actual": num(&item["revenueActual"]),
+                                ":observed_at": &observed,
+                            })?;
+                        }
+                    }
+                    tx.commit()
+                })
+                .await?;
+            }
+            last_updated = Some(updated);
+        }
+        if let Some(mut cov_stamp) = last_updated {
+            // Merge contiguous/overlapping coverage bounds; replace if disjoint.
+            let (merged_from, merged_to) = match own_fresh_span {
+                Some((s, e))
+                    if s.pred_opt().is_none_or(|p| to >= p)
+                        && e.succ_opt().is_none_or(|n| from <= n) =>
+                {
+                    (s.min(from), e.max(to))
+                }
+                _ => (from, to),
+            };
+            cov_stamp.etag = Some(format!("{merged_from}..{merged_to}"));
+            cov_stamp.modified = None;
+            w.with(|c| cov_stamp.save(c, &cov_key))?;
         }
     }
     w.with(|c| {
@@ -428,7 +539,7 @@ async fn sync_ratings(sources: &Sources, token: &str, symbol: &str, epoch: u64) 
     let stamp = w.stamp(&key)?;
     if !stamp.fresh() {
         let url = format!("https://{HOST}/api/v1/stock/recommendation?symbol={symbol}");
-        let req = client()?.get(url).header("X-Finnhub-Token", token);
+        let req = sources.http_app.get(url).header("X-Finnhub-Token", token);
         let (body, updated) = sources
             .download(epoch, HOST, req, &stamp, RATINGS_TTL, 1_000_000)
             .await
@@ -553,5 +664,71 @@ mod tests {
             .set_session_key(Some("test_token_123456".into()))
             .unwrap();
         assert_eq!(finnhub_token(&sources).unwrap(), "test_token_123456");
+    }
+
+    #[test]
+    fn missing_date_ranges_subtracts_covered_windows_cleanly() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        // Fully covered
+        assert_eq!(
+            missing_date_ranges(d(1, 5), d(1, 20), &[(d(1, 1), d(1, 31))]),
+            vec![]
+        );
+        // Missing tail only
+        assert_eq!(
+            missing_date_ranges(d(1, 1), d(2, 10), &[(d(1, 1), d(1, 31))]),
+            vec![(d(2, 1), d(2, 10))]
+        );
+        // Missing head and tail around a covered middle
+        assert_eq!(
+            missing_date_ranges(d(1, 1), d(1, 31), &[(d(1, 10), d(1, 20))]),
+            vec![(d(1, 1), d(1, 9)), (d(1, 21), d(1, 31))]
+        );
+    }
+
+    #[tokio::test]
+    async fn calendar_reuses_fresh_wildcard_coverage_for_symbol_subqueries() {
+        let sources = Sources::default();
+        sources
+            .news
+            .set_session_key(Some("test_token_123456".into()))
+            .unwrap();
+        sources
+            .warehouse
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO earnings_calendar(symbol,report_date,hour,quarter,year,eps_estimate,eps_actual,revenue_estimate,revenue_actual,observed_at)
+                     VALUES('NVDA','2026-11-20','amc',3,2027,0.85,NULL,35000000000,NULL,'2026-11-10T00:00:00Z')",
+                    [],
+                )?;
+                crate::warehouse::Stamp {
+                    observed: "2026-11-10T00:00:00Z".into(),
+                    next_check: Utc::now().timestamp() + CALENDAR_TTL,
+                    etag: Some("2026-11-01..2026-12-31".into()),
+                    modified: None,
+                }
+                .save(c, "finnhub/calendar-cov/*")
+            })
+            .unwrap();
+
+        let res = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "earnings_calendar",
+                json!({"connection": "finnhub", "symbol": "NVDA", "from": "2026-11-10", "to": "2026-12-01"}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(res["rows"][0]["symbol"], "NVDA");
+        assert_eq!(
+            sources
+                .warehouse
+                .requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

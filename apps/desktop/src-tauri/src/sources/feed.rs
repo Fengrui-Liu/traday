@@ -120,7 +120,7 @@ impl Feed {
     pub fn source(&self) -> ConnectionSource {
         ConnectionSource {
             id:self.id.clone(),name:self.name.clone(),kind:"https_json",external:true,
-            summary:"公开 JSON 表 · 本地数据仓库，每分钟按需检查更新",
+            summary:"公开 JSON 表 · 本地数据仓库，每 5 分钟按需检查更新",
             probe:json!({"name":self.id,"arguments":{"limit":1}}),
             tools:vec![SourceTool::new(
                 &self.id,
@@ -182,7 +182,7 @@ async fn fetch(
     let client = pinned_client(&url, true, Duration::from_secs(15), "traday").await?;
     let req = client.get(url.clone()).header("Accept", "application/json");
     let (body, stamp) = sources
-        .download(epoch, host, req, old, 60, 2_000_000)
+        .download(epoch, host, req, old, 300, 2_000_000)
         .await?;
     let Some(mut root) = body else {
         return Ok((None, stamp));

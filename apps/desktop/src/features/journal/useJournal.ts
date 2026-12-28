@@ -29,7 +29,9 @@ export type JournalEntryEditorState = {
   after?: (entry: JournalEntry) => void
 }
 
-export function useJournal(epoch: number) {
+const JOURNAL_LIVE_REFRESH_MS = 5 * 60 * 1000
+
+export function useJournal(epoch: number, active = true) {
   const [bundle, setBundle] = useState<JournalBundle>({ entries: [], days: [], tickers: [] })
   const [quotes, setQuotes] = useState<Record<string, JournalQuote>>({})
   const [loading, setLoading] = useState(true)
@@ -49,6 +51,7 @@ export function useJournal(epoch: number) {
   const [tickerEditor, setTickerEditor] = useState<{ value: JournalTicker; isNew: boolean } | null>(null)
   const [dayEditor, setDayEditor] = useState<JournalDay | null>(null)
   const quoteRun = useRef(0)
+  const lastLiveFetch = useRef<{ key: string; at: number } | null>(null)
 
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -77,13 +80,25 @@ export function useJournal(epoch: number) {
   useEffect(() => {
     if (!symbolsKey) return
     const symbols = symbolsKey.split(",").filter(Boolean)
+    const liveKey = `${epoch}:${symbolsKey}`
+    // Avoid competing with dashboard queries on app startup: hydrate local cached
+    // bars immediately when Journal is inactive, and only sync over the network
+    // when the user opens Journal (throttled to at most once every 5 minutes).
+    const shouldFetchLive =
+      active &&
+      (!lastLiveFetch.current ||
+        lastLiveFetch.current.key !== liveKey ||
+        Date.now() - lastLiveFetch.current.at >= JOURNAL_LIVE_REFRESH_MS)
     const run = ++quoteRun.current
-    void fetchJournalQuotes(symbols, epoch)
+    if (shouldFetchLive) lastLiveFetch.current = { key: liveKey, at: Date.now() }
+    void fetchJournalQuotes(symbols, epoch, !shouldFetchLive)
       .then((next) => {
         if (quoteRun.current === run) setQuotes(next)
       })
-      .catch(() => {})
-  }, [symbolsKey, epoch])
+      .catch(() => {
+        if (shouldFetchLive && lastLiveFetch.current?.key === liveKey) lastLiveFetch.current = null
+      })
+  }, [symbolsKey, epoch, active])
 
   const matrix = useMemo(() => buildMatrixModel(bundle, filters), [bundle, filters])
 

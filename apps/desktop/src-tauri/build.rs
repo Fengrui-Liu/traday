@@ -35,6 +35,7 @@ fn main() {
                 "journal_quotes",
                 "news_status",
                 "fetch_news",
+                "translate_news",
                 "save_news_item",
                 "save_news_feeds",
                 "set_finnhub_key",
@@ -89,9 +90,72 @@ fn main() {
     )
     .unwrap();
     std::fs::write(out.join("commands.txt"), names.join("\n")).unwrap();
+    build_macos_translate(&out);
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(names.leak())),
     )
     .expect("tauri build")
+}
+
+fn build_macos_translate(out: &Path) {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let swift_src = Path::new("swift/macos_translate.swift");
+    println!("cargo:rerun-if-changed={}", swift_src.display());
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "x86_64",
+        other => panic!("Unsupported macOS arch for Swift bridge: {other:?}"),
+    };
+    let target = format!("{arch}-apple-macosx15.0");
+    let module_cache = out.join("swift-module-cache");
+    std::fs::create_dir_all(&module_cache).expect("create swift module cache dir");
+    let obj_path = out.join("macos_translate.o");
+    let lib_path = out.join("libmacos_translate.a");
+
+    let status = std::process::Command::new("swiftc")
+        .args(["-parse-as-library", "-emit-object", "-O"])
+        .args(["-target", &target])
+        .arg("-module-cache-path")
+        .arg(&module_cache)
+        .arg(swift_src)
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .expect("invoke swiftc for macos_translate.swift");
+    assert!(
+        status.success(),
+        "swiftc failed compiling macos_translate.swift"
+    );
+
+    let ar_status = std::process::Command::new("ar")
+        .arg("rcs")
+        .arg(&lib_path)
+        .arg(&obj_path)
+        .status()
+        .expect("invoke ar for libmacos_translate.a");
+    assert!(
+        ar_status.success(),
+        "ar failed archiving libmacos_translate.a"
+    );
+
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=macos_translate");
+    println!("cargo:rustc-link-lib=framework=Translation");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    if let Ok(sdk_out) = std::process::Command::new("xcrun")
+        .arg("--show-sdk-path")
+        .output()
+    {
+        if sdk_out.status.success() {
+            let sdk = String::from_utf8_lossy(&sdk_out.stdout).trim().to_owned();
+            if !sdk.is_empty() {
+                println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
+            }
+        }
+    }
+    println!("cargo:rustc-link-search=native=/usr/lib/swift");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }

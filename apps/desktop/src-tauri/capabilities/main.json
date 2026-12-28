@@ -25,6 +25,7 @@
     "allow-journal-quotes",
     "allow-news-status",
     "allow-fetch-news",
+    "allow-translate-news",
     "allow-save-news-item",
     "allow-save-news-feeds",
     "allow-set-finnhub-key",

@@ -3,9 +3,11 @@ import { connections, type ProvidersSnapshot } from "../../lib/ipc"
 import { syncAppLocale, tr, type LocalePref } from "../../lib/i18n"
 
 export type Page = "boards" | "journal" | "news" | "methods" | "settings"
+export type NewsTranslateMode = "off" | "macos" | "ai"
 export type Preferences = {
   start: "last" | "boards" | "journal" | "news" | "methods"
   locale: LocalePref
+  newsTranslate: NewsTranslateMode
   provider: string
   suggest: boolean
   useMethods: boolean
@@ -13,6 +15,7 @@ export type Preferences = {
 const defaults: Preferences = {
   start: "last",
   locale: "system",
+  newsTranslate: "ai",
   provider: "",
   suggest: true,
   useMethods: true,
@@ -25,6 +28,10 @@ function readPreferences(): Preferences {
     return {
       start: ["boards", "journal", "news", "methods"].includes(raw.start) ? raw.start : "last",
       locale: raw.locale === "zh-CN" || raw.locale === "en" ? raw.locale : "system",
+      newsTranslate:
+        raw.newsTranslate === "off" || raw.newsTranslate === "macos" || raw.newsTranslate === "ai"
+          ? raw.newsTranslate
+          : "ai",
       provider:
         raw.provider === "codex" ||
         raw.provider === "claude" ||

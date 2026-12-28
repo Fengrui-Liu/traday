@@ -14,5 +14,5 @@ export const saveJournalEntry = (item: JournalEntry, remove = false) =>
 export const saveJournalDay = (day: JournalDay) => invoke<JournalDay>("save_journal_day", { day })
 export const saveJournalTicker = (ticker: JournalTicker, remove = false) =>
   invoke<JournalTicker | null>("save_journal_ticker", { ticker, remove })
-export const fetchJournalQuotes = (symbols: string[], epoch: number) =>
-  invoke<Record<string, JournalQuote>>("journal_quotes", { symbols, epoch })
+export const fetchJournalQuotes = (symbols: string[], epoch: number, cachedOnly = false) =>
+  invoke<Record<string, JournalQuote>>("journal_quotes", { symbols, epoch, cachedOnly })

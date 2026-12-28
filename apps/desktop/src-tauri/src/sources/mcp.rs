@@ -19,6 +19,62 @@ const MAX_MCP_TOOLS: usize = 24;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 2500;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const MCP_CACHE_TTL: Duration = Duration::from_secs(300);
+const MCP_MAX_CACHED_RESULTS: usize = 64;
+
+type McpResultCell = Arc<OnceCell<(Instant, Value)>>;
+type VerifiedToolsMap = HashMap<(u64, String), (Instant, Vec<McpToolSpec>)>;
+
+/// Session-scoped in-memory cache for read-only MCP query results and recent tool
+/// verification, cleared immediately on any epoch/authorization change.
+#[derive(Default)]
+pub(crate) struct McpCache {
+    results: Mutex<HashMap<String, McpResultCell>>,
+    verified: Mutex<VerifiedToolsMap>,
+}
+
+impl McpCache {
+    pub(crate) fn clear(&self) {
+        self.results.lock().unwrap().clear();
+        self.verified.lock().unwrap().clear();
+    }
+
+    pub(crate) fn result_cell(&self, key: String) -> McpResultCell {
+        let mut map = self.results.lock().unwrap();
+        map.retain(|_, c| match c.get() {
+            Some((time, _)) => time.elapsed() < MCP_CACHE_TTL,
+            None => Arc::strong_count(c) > 1,
+        });
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+        if map.len() >= MCP_MAX_CACHED_RESULTS {
+            if let Some((_, oldest)) = map
+                .iter()
+                .filter_map(|(k, c)| c.get().map(|(t, _)| (*t, k.clone())))
+                .min()
+            {
+                map.remove(&oldest);
+            }
+        }
+        let cell = McpResultCell::default();
+        map.insert(key, cell.clone());
+        cell
+    }
+
+    fn verified_tools(&self, epoch: u64, source_id: &str) -> Option<Vec<McpToolSpec>> {
+        let mut map = self.verified.lock().unwrap();
+        map.retain(|_, (t, _)| t.elapsed() < MCP_CACHE_TTL);
+        map.get(&(epoch, source_id.to_owned()))
+            .map(|(_, tools)| tools.clone())
+    }
+
+    fn save_verified_tools(&self, epoch: u64, source_id: &str, tools: Vec<McpToolSpec>) {
+        let mut map = self.verified.lock().unwrap();
+        map.retain(|_, (t, _)| t.elapsed() < MCP_CACHE_TTL);
+        map.insert((epoch, source_id.to_owned()), (Instant::now(), tools));
+    }
+}
 
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -562,6 +618,8 @@ impl McpSource {
     pub async fn invoke(
         &self,
         dir: &Path,
+        cache: &McpCache,
+        epoch: u64,
         remote_name: &str,
         args: Value,
         check_access: impl FnOnce() -> Result<()>,
@@ -583,10 +641,18 @@ impl McpSource {
                 spec.remote_name == remote_name && self.approved.contains(&spec.local_name)
             })
             .ok_or("mcp.changed")?;
-        if !session.discover(&self.id).await?.contains(approved) {
+        let verified = match cache.verified_tools(epoch, &self.id) {
+            Some(tools) => tools,
+            None => {
+                let discovered = session.discover(&self.id).await?;
+                cache.save_verified_tools(epoch, &self.id, discovered.clone());
+                discovered
+            }
+        };
+        if !verified.contains(approved) {
             return Err("mcp.changed".into());
         }
-        // Discovery involves network I/O. Access may have been revoked meanwhile.
+        // Discovery/handshake involves network I/O. Access may have been revoked meanwhile.
         check_access()?;
         let result = session
             .rpc(
@@ -778,11 +844,17 @@ mod tests {
             Err(_) => return,
         };
         let addr = listener.local_addr().unwrap();
+        let list_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let list_counter = list_calls.clone();
+        let tool_counter = tool_calls.clone();
         let server = tokio::spawn(async move {
-            for _ in 0..16 {
+            for _ in 0..24 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                let list_counter = list_counter.clone();
+                let tool_counter = tool_counter.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 16384];
                     let Ok(n) = stream.read(&mut buf).await else {
@@ -818,50 +890,59 @@ mod tests {
                                 .await;
                             return;
                         }
-                        Some("tools/list") => (
-                            "text/event-stream",
-                            format!(
-                                "event: message\ndata: {}\n\n",
+                        Some("tools/list") => {
+                            list_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            (
+                                "text/event-stream",
+                                format!(
+                                    "event: message\ndata: {}\n\n",
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "tools": [
+                                                {
+                                                    "name": "get_ohlc",
+                                                    "description": "Fetch OHLC bars",
+                                                    "annotations": {"readOnlyHint": true},
+                                                    "inputSchema": {
+                                                        "type": "object",
+                                                        "properties": {"symbol": {"type": "string"}}
+                                                    }
+                                                },
+                                                {
+                                                    "name": "place_order",
+                                                    "description": "Dangerous trade",
+                                                    "annotations": {"destructiveHint": true},
+                                                    "inputSchema": {"type": "object"}
+                                                }
+                                            ]
+                                        }
+                                    })
+                                ),
+                            )
+                        }
+                        Some("tools/call") => {
+                            tool_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            (
+                                "application/json",
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
-                                        "tools": [
-                                            {
-                                                "name": "get_ohlc",
-                                                "description": "Fetch OHLC bars",
-                                                "annotations": {"readOnlyHint": true},
-                                                "inputSchema": {
-                                                    "type": "object",
-                                                    "properties": {"symbol": {"type": "string"}}
-                                                }
-                                            },
-                                            {
-                                                "name": "place_order",
-                                                "description": "Dangerous trade",
-                                                "annotations": {"destructiveHint": true},
-                                                "inputSchema": {"type": "object"}
-                                            }
-                                        ]
+                                        "content": [{
+                                            "type": "text",
+                                            "text": "[{\"date\":\"2026-12-24\",\"open\":135.0,\"high\":141.0,\"low\":134.5,\"close\":140.2,\"volume\":1200000}]"
+                                        }]
                                     }
                                 })
-                            ),
-                        ),
-                        Some("tools/call") => (
+                                .to_string(),
+                            )
+                        }
+                        _ => (
                             "application/json",
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "content": [{
-                                        "type": "text",
-                                        "text": "[{\"date\":\"2026-12-24\",\"open\":135.0,\"high\":141.0,\"low\":134.5,\"close\":140.2,\"volume\":1200000}]"
-                                    }]
-                                }
-                            })
-                            .to_string(),
+                            json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string(),
                         ),
-                        _ => ("application/json", json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string()),
                     };
                     let raw = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -940,6 +1021,44 @@ mod tests {
         assert_eq!(res["provider"], "本地行情 MCP");
         assert_eq!(res["rows"][0]["close"], 140.2);
         assert_eq!(res["rows"][0]["volume"], 1200000);
+        assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let lists_after_first = list_calls.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Identical query within cache TTL serves cached result with zero MCP network calls.
+        let cached = sources
+            .run(
+                Caller::Dashboard,
+                local_tool,
+                json!({"connection": conn_id, "symbol": "NVDA"}),
+                "",
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cached, res);
+        assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            list_calls.load(std::sync::atomic::Ordering::SeqCst),
+            lists_after_first
+        );
+
+        // Different arguments hit tools/call but reuse the verified tools/list within TTL.
+        let other = sources
+            .run(
+                Caller::Dashboard,
+                local_tool,
+                json!({"connection": conn_id, "symbol": "AAPL"}),
+                "",
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(other["rows"][0]["close"], 140.2);
+        assert_eq!(tool_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            list_calls.load(std::sync::atomic::Ordering::SeqCst),
+            lists_after_first
+        );
 
         sources
             .set_source(&db, 2, conn_id.to_owned(), None)

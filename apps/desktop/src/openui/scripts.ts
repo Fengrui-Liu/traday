@@ -39,8 +39,15 @@ export function sameProgram(a: Program, b: Program) {
 
 // Register named calculations in the same OpenUI interpreter as ordinary
 // tools. Scope them to this renderer, never another board or conversation.
+// Memoize per base catalog + script signature so switching boards reuses
+// dashboardInterpreter's WeakMap entry instead of recompiling library prompts.
+const catalogCache = new WeakMap<Catalog, Map<string, Catalog>>()
 export function scriptCatalog(catalog: Catalog, scripts?: Script[]): Catalog {
   if (!scripts?.length) return catalog
+  const key = scriptKey(scripts)
+  let byScripts = catalogCache.get(catalog)
+  const hit = byScripts?.get(key)
+  if (hit) return hit
   const tools = [...catalog.tools]
   const connections = [...catalog.connections]
   for (const script of scripts) {
@@ -62,7 +69,17 @@ export function scriptCatalog(catalog: Catalog, scripts?: Script[]): Catalog {
       parameters: { type: "object" },
     })
   }
-  return { ...catalog, tools, connections }
+  const built: Catalog = { ...catalog, tools, connections }
+  if (!byScripts) {
+    byScripts = new Map()
+    catalogCache.set(catalog, byScripts)
+  }
+  if (byScripts.size >= 32) {
+    const oldest = byScripts.keys().next().value
+    if (oldest !== undefined) byScripts.delete(oldest)
+  }
+  byScripts.set(key, built)
+  return built
 }
 
 // OpenUI substitutes an Each template for every row. Check named expressions

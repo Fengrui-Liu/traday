@@ -108,13 +108,13 @@ impl Cache {
     fn cell(&self, key: String) -> Result<Cell> {
         let mut map = self.results.lock().unwrap();
         map.retain(|_, c| match c.get() {
-            Some((time, _)) => time.elapsed() < Duration::from_secs(30),
+            Some((time, _)) => time.elapsed() < Duration::from_secs(300),
             None => Arc::strong_count(c) > 1,
         });
         if let Some(hit) = map.get(&key) {
             return Ok(hit.clone());
         }
-        if map.len() >= 32 {
+        if map.len() >= 64 {
             let oldest = map
                 .iter()
                 .filter_map(|(k, c)| c.get().map(|(t, _)| (*t, k.clone())))
@@ -192,7 +192,7 @@ async fn execute(
     if !args.is_object() || args.to_string().len() > 16384 {
         return Err("计算参数无效或过长".into());
     }
-    static SLOTS: Semaphore = Semaphore::const_new(3);
+    static SLOTS: Semaphore = Semaphore::const_new(6);
     timeout(Duration::from_secs(30), async {
         let _permit = SLOTS.acquire().await.map_err(|_| "计算队列已关闭")?;
         let descriptors = sources.descriptors(Caller::Dashboard, epoch)?;

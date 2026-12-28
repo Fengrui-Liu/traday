@@ -3,7 +3,8 @@ import { workspaceNavigation, useWorkspacePage } from "./navigation"
 import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { MessageCircle } from "lucide-react"
-import { Button, ThemeProvider, useSystemThemeMode } from "@openuidev/react-ui"
+import { ThemeProvider, useSystemThemeMode } from "@openuidev/react-ui"
+import { tradayDarkTheme, tradayLightTheme } from "../styles/theme"
 import type { TableInput } from "../lib/ipc"
 import { apply, type Setup } from "./workspaceSession"
 import { AppModals, type Overlay } from "./AppModals"
@@ -13,7 +14,7 @@ import { BoardView } from "../features/boards/BoardView"
 import { Chat } from "../features/assistant/Chat"
 import { asBoard, cardsOf, prefixFor, type CardInfo } from "../features/boards/layout"
 import { JournalPage } from "../features/journal/JournalPage"
-import { freshEntry, proposalToEntry, todayIso } from "../features/journal"
+import { freshEntry, proposalToEntry, todayIso, type JournalEntry } from "../features/journal"
 import { useJournal } from "../features/journal/useJournal"
 import { useMethods, reviewDraft } from "../features/methods/methods"
 import { MethodsPage } from "../features/methods/MethodsPage"
@@ -32,15 +33,54 @@ const SettingsPage = lazy(() =>
 )
 
 export function App({ setup }: { setup: Setup }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const settings = usePreferences(setup.providers)
   const methods = useMethods()
   const [catalog, configure] = useState(setup.catalog)
-  const journal = useJournal(catalog.epoch)
-  const journalSymbols = useMemo(() => journal.matrix.columns.map((c) => c.symbol), [journal.matrix.columns])
-  const news = useNews(catalog.epoch, journalSymbols)
-  const startThread = useRef<() => void>(null)
   const [page, setPage] = useWorkspacePage(settings.prefs.start)
+  const journal = useJournal(catalog.epoch, page === "journal")
+  const journalGroups = useMemo(() => {
+    const latestBySym = new Map<string, JournalEntry>()
+    for (const e of journal.bundle.entries) {
+      const prev = latestBySym.get(e.symbol)
+      if (
+        !prev ||
+        e.sessionDate > prev.sessionDate ||
+        (e.sessionDate === prev.sessionDate && e.revision > prev.revision)
+      ) {
+        latestBySym.set(e.symbol, e)
+      }
+    }
+    const tickerBySym = new Map(journal.bundle.tickers.map((tk) => [tk.symbol, tk]))
+    const allSyms = new Set<string>()
+    for (const tk of journal.bundle.tickers) allSyms.add(tk.symbol)
+    for (const e of journal.bundle.entries) allSyms.add(e.symbol)
+
+    const holdings: string[] = []
+    const watchlist: string[] = []
+    for (const sym of allSyms) {
+      const stance = latestBySym.get(sym)?.stance ?? "watching"
+      if (stance === "abandoned") continue
+      const weight = tickerBySym.get(sym)?.weightPct ?? null
+      if (stance === "holding" || (weight !== null && weight > 0)) {
+        holdings.push(sym)
+      } else {
+        watchlist.push(sym)
+      }
+    }
+    holdings.sort()
+    watchlist.sort()
+    return { holdings, watchlist }
+  }, [journal.bundle])
+  const resolvedLocale = i18n.language === "en" ? "en" : "zh-CN"
+  const news = useNews(catalog.epoch, journalGroups, {
+    active: page === "news",
+    mode: settings.prefs.newsTranslate,
+    locale: resolvedLocale,
+    provider: settings.provider,
+    httpId: settings.providers.http?.id,
+  })
+  const startThread = useRef<() => void>(null)
   const onBoard = page === "boards"
   const [snapshot, save] = useState(setup.snapshot)
   const [drafts, setDrafts] = useState<Workspace[]>([])
@@ -288,7 +328,7 @@ export function App({ setup }: { setup: Setup }) {
     newBoard: nav.newBoard,
     openSearch: nav.search,
     openQuickJournal,
-    refreshNews: () => void news.refreshFeed(),
+    refreshNews: () => void news.refreshFeed({ force: true }),
     saveBoard: () => void commit(doc),
     startEditing: start,
     cancelEditing: cancel,
@@ -298,9 +338,22 @@ export function App({ setup }: { setup: Setup }) {
   const undoDisabled = editing ? drafts.length <= 1 : !(canBoardUndo || snapshot.canUndo)
   return (
     <DataContext.Provider value={{ mode, date, catalog, filters }}>
-      <ThemeProvider mode={mode}>
+      <ThemeProvider mode={mode} lightTheme={tradayLightTheme} darkTheme={tradayDarkTheme}>
         <div className={"app " + mode}>
-          <WindowToolbar chrome={chrome} search={nav.search} />
+          <WindowToolbar
+            chrome={chrome}
+            search={nav.search}
+            update={
+              updated
+                ? {
+                    label: t("nav.restartApp"),
+                    title: editing ? t("nav.updateEditingBanner") : t("nav.updateReadyBanner"),
+                    disabled: editing || busy,
+                    onClick: () => open("restart"),
+                  }
+                : undefined
+            }
+          />
           <div className="work-area" style={{ "--rail-width": railWidth + "px" } as React.CSSProperties}>
             <WorkspaceNav nav={nav} chrome={chrome} />
             <main
@@ -308,19 +361,6 @@ export function App({ setup }: { setup: Setup }) {
               inert={chrome.floating}
               onPointerDownCapture={() => chrome.sidebar(false)}
             >
-              {updated && (
-                <div className="update-banner" role="status">
-                  <span>{editing ? t("nav.updateEditingBanner") : t("nav.updateReadyBanner")}</span>
-                  <Button
-                    size="small"
-                    variant="tertiary"
-                    disabled={editing || busy}
-                    onClick={() => open("restart")}
-                  >
-                    {t("nav.restartApp")}
-                  </Button>
-                </div>
-              )}
               {page === "journal" ? (
                 <JournalPage
                   journal={journal}
@@ -332,8 +372,9 @@ export function App({ setup }: { setup: Setup }) {
               ) : page === "news" ? (
                 <NewsPage
                   news={news}
-                  journalSymbols={journalSymbols}
                   publicAccess={catalog.online}
+                  translateMode={settings.prefs.newsTranslate}
+                  onChangeTranslateMode={(newsTranslate) => settings.patch({ newsTranslate })}
                   openSettings={nav.settings}
                   askWithStory={(story) => {
                     news.quoteStory(story)
@@ -402,7 +443,7 @@ export function App({ setup }: { setup: Setup }) {
                 </div>
               )}
             </main>
-            <AssistantPane chrome={chrome} board={onBoard} editing={onBoard && editing}>
+            <AssistantPane chrome={chrome}>
               <Chat
                 workspace={doc}
                 savedWorkspace={snapshot.document}
@@ -445,6 +486,7 @@ export function App({ setup }: { setup: Setup }) {
                 }}
                 methodKind={page === "methods" ? methods.kind : undefined}
                 startThread={startThread}
+                newChat={nav.newChat}
                 reference={methods.reference}
                 review={(value, after) => {
                   if (methods.loading || methods.error) {
@@ -502,7 +544,7 @@ export function App({ setup }: { setup: Setup }) {
             nav={nav}
             methods={methods}
             entries={journal.bundle.entries}
-            stories={news.batch?.stories ?? news.status.saved}
+            stories={news.batch ? news.filteredStories : news.status.saved}
             settings={settings}
             proposal={proposal}
             clearProposal={() => suggest(undefined)}

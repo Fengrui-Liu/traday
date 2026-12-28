@@ -41,6 +41,7 @@ export type ChatProps = {
   choose: (id: string) => void
   config: PreferencesState
   startThread: React.Ref<() => void>
+  newChat: () => void
   reference?: Method
   review: (value: Review, done: (m: Method) => void) => void
   journalFocus?: JournalFocus

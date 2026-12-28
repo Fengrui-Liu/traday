@@ -651,18 +651,21 @@ pub(super) async fn reply(
     }
 }
 
-/// Design a SQLite table schema using Antigravity ACP with a single strictly-typed
-/// MCP tool (`submit_table_schema`) whose `inputSchema` is `Plan`'s JSON schema.
-pub async fn design_table_schema(
+/// Isolated single-turn structured tool call via Antigravity ACP with a
+/// single strictly-typed MCP tool whose `inputSchema` enforces `T`.
+pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
+    tool_name: &str,
+    tool_desc: &str,
     system: &str,
     prompt: &str,
     output_schema: Value,
     stop: &mut watch::Receiver<bool>,
-) -> Result<Plan> {
+    invalid_msg: &str,
+) -> Result<T> {
     let temp_dir = tempfile::tempdir().map_err(|_| "无法创建独立会话目录")?;
     let tool_defs = json!([{
-        "name": SCHEMA_TOOL,
-        "description": "提交设计好的本机 SQLite 表结构方案。所有字段必须严格符合参数 schema。",
+        "name": tool_name,
+        "description": tool_desc,
         "inputSchema": output_schema
     }]);
     let bridge = McpBridge::start(tool_defs.clone()).await?;
@@ -673,7 +676,7 @@ pub async fn design_table_schema(
         res = AcpRpc::open(temp_dir.path()) => res?,
     };
     let tool_system = format!(
-        "{system}\n请直接调用 MCP 工具 `{SCHEMA_TOOL}` 提交最终表结构方案（参数必须严格符合 schema），提交成功后再简短确认。"
+        "{system}\n请直接调用 MCP 工具 `{tool_name}` 提交结果（参数必须严格符合 schema），提交成功后再简短确认。"
     );
     let created = tokio::select! {
         biased;
@@ -708,26 +711,26 @@ pub async fn design_table_schema(
     )
     .await?;
 
-    let mut submitted: Option<Plan> = None;
+    let mut submitted: Option<T> = None;
     let mut body = String::new();
-    let mut deadline = Instant::now() + Duration::from_secs(75);
+    let mut deadline = Instant::now() + Duration::from_secs(85);
 
     loop {
         tokio::select! {
             biased;
             _ = stop.changed() => return Err("已停止".into()),
-            _ = sleep_until(deadline) => return Err("AI 设计超时，可取消勾选后按字段类型接入".into()),
+            _ = sleep_until(deadline) => return Err("AI 响应超时".into()),
             maybe_call = mcp_rx.recv() => {
                 if let Some(call) = maybe_call {
-                    let outcome = if call.name == SCHEMA_TOOL {
-                        match serde_json::from_value::<Plan>(call.args) {
-                            Ok(plan) => {
-                                submitted = Some(plan);
+                    let outcome = if call.name == tool_name {
+                        match serde_json::from_value::<T>(call.args) {
+                            Ok(val) => {
+                                submitted = Some(val);
                                 Outcome { success: true, data: json!({"accepted": true}) }
                             }
                             Err(err) => Outcome {
                                 success: false,
-                                data: json!({"error": format!("表结构参数不符合 schema: {err}")}),
+                                data: json!({"error": format!("参数不符合 schema: {err}")}),
                             },
                         }
                     } else {
@@ -737,7 +740,7 @@ pub async fn design_table_schema(
                         }
                     };
                     let _ = call.reply.send(outcome);
-                    deadline = Instant::now() + Duration::from_secs(75);
+                    deadline = Instant::now() + Duration::from_secs(85);
                 }
             }
             line = rpc.lines.next_line() => {
@@ -749,18 +752,18 @@ pub async fn design_table_schema(
                 };
                 if v["id"] == prompt_id && (v.get("result").is_some() || v.get("error").is_some()) {
                     rpc.finish().await;
-                    if let Some(plan) = submitted {
-                        return Ok(plan);
+                    if let Some(val) = submitted {
+                        return Ok(val);
                     }
                     if !v["error"].is_null() {
-                        return Err("模型设计表结构失败，未接入数据".into());
+                        return Err(invalid_msg.into());
                     }
                     return serde_json::from_str(strip_fences(&body))
-                        .map_err(|_| "模型返回的表结构无效，未接入数据".into());
+                        .map_err(|_| invalid_msg.into());
                 }
                 if v.get("id").is_some() && v.get("method").is_some() {
                     write_line(&mut rpc.stdin, permission_response(&v)).await?;
-                    deadline = Instant::now() + Duration::from_secs(75);
+                    deadline = Instant::now() + Duration::from_secs(85);
                     continue;
                 }
                 if v["method"] == "session/update" && v["params"]["sessionId"] == session_id {
@@ -776,6 +779,26 @@ pub async fn design_table_schema(
             }
         }
     }
+}
+
+/// Design a SQLite table schema using Antigravity ACP with a single strictly-typed
+/// MCP tool (`submit_table_schema`) whose `inputSchema` is `Plan`'s JSON schema.
+pub async fn design_table_schema(
+    system: &str,
+    prompt: &str,
+    output_schema: Value,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Plan> {
+    structured_tool(
+        SCHEMA_TOOL,
+        "提交设计好的本机 SQLite 表结构方案。所有字段必须严格符合参数 schema。",
+        system,
+        prompt,
+        output_schema,
+        stop,
+        "模型返回的表结构无效，未接入数据",
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ mod connection_env;
 mod financials;
 mod installation;
 mod journal;
+mod macos_translate;
 mod menu;
 mod methods;
 mod model;
@@ -113,7 +114,7 @@ fn main() {
                             println!("{}", title);
                             // Only the isolated test window can request the two layout sizes.
                             let size = match title.as_str() {
-                                "TEST window compact" => Some((580.0, 490.0)),
+                                "TEST window compact" => Some((800.0, 490.0)),
                                 "TEST window desktop" => Some((1320.0, 800.0)),
                                 _ => None,
                             };

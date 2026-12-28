@@ -2,7 +2,7 @@
 //! reusing the in-process loopback Streamable HTTP MCP bridge from `antigravity`
 //! and unified persistent chat links in `provider_chats`.
 use super::{
-    agent_tools::AgentTools,
+    agent_tools::{AgentTools, Outcome},
     antigravity::turn_context,
     cli::{self, CliChat},
     codex::links_for,
@@ -628,21 +628,31 @@ pub(super) async fn reply(
     Ok(text)
 }
 
-/// Isolated single-turn table schema design via Claude Code's native `--json-schema`
-/// with all tools, slash commands, hooks, and external MCP servers disabled.
-pub(super) async fn design_table_schema(
+/// Isolated single-turn structured tool call via Claude Code + local MCP bridge
+/// with all built-in tools, slash commands, hooks, and external MCP servers disabled.
+pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
+    tool_name: &str,
+    tool_desc: &str,
     system: &str,
     prompt: &str,
     schema: Value,
     stop: &mut watch::Receiver<bool>,
-) -> Result<Plan> {
+    invalid_msg: &str,
+) -> Result<T> {
     let exe = executable().ok_or("未检测到 Claude Code CLI，请先安装并登录")?;
-    let temp_dir = tempfile::tempdir().map_err(|_| "无法创建独立建表目录")?;
-    let empty_mcp = write_secure_json(
-        temp_dir.path(),
-        "empty-mcp.json",
-        &json!({"mcpServers": {}}),
-    )?;
+    let temp_dir = tempfile::tempdir().map_err(|_| "无法创建独立会话目录")?;
+    let tool_defs = json!([{
+        "name": tool_name,
+        "description": tool_desc,
+        "inputSchema": schema
+    }]);
+    let bridge = McpBridge::start(tool_defs.clone()).await?;
+    let (mut mcp_rx, _turn_guard) = bridge.activate(tool_defs.clone());
+    let mcp_config = write_secure_json(temp_dir.path(), "mcp.json", &bridge.claude_config())?;
+    let allowed = allowed_tools_arg(&tool_defs, false);
+    let tool_system = format!(
+        "{system}\n请直接调用 MCP 工具 `{tool_name}` 提交最终结构化结果（参数必须严格符合 schema），提交成功后再简短确认。"
+    );
 
     let mut cmd = Command::new(&exe);
     configure_env(&mut cmd, temp_dir.path());
@@ -656,12 +666,12 @@ pub(super) async fn design_table_schema(
         .arg("--disable-slash-commands")
         .arg("--strict-mcp-config")
         .arg("--mcp-config")
-        .arg(&empty_mcp)
+        .arg(&mcp_config)
+        .arg("--allowedTools")
+        .arg(&allowed)
         .arg("--no-chrome")
         .arg("--append-system-prompt")
-        .arg(system)
-        .arg("--json-schema")
-        .arg(schema.to_string());
+        .arg(&tool_system);
 
     let mut child = cmd.spawn().map_err(|_| "无法启动本机 Claude Code CLI")?;
     let mut stdin = child.stdin.take().ok_or("无法写入 Claude Code 输入")?;
@@ -669,43 +679,83 @@ pub(super) async fn design_table_schema(
     stdin
         .write_all(prompt.as_bytes())
         .await
-        .map_err(|_| "写入表结构设计提示失败")?;
+        .map_err(|_| "写入模型提示失败")?;
     stdin.write_all(b"\n").await.ok();
     drop(stdin);
 
     let mut lines = BufReader::new(stdout).lines();
     let mut state = StreamState::default();
+    let mut submitted: Option<T> = None;
     loop {
         tokio::select! {
             biased;
             _ = stop.changed() => return Err("已停止".into()),
+            maybe_call = mcp_rx.recv() => {
+                if let Some(call) = maybe_call {
+                    let outcome = if call.name == tool_name {
+                        match serde_json::from_value::<T>(call.args) {
+                            Ok(val) => {
+                                submitted = Some(val);
+                                Outcome { success: true, data: json!({"accepted": true}) }
+                            }
+                            Err(err) => Outcome {
+                                success: false,
+                                data: json!({"error": format!("参数校验失败，请修正后重新调用 {tool_name}：{err}")}),
+                            },
+                        }
+                    } else {
+                        Outcome {
+                            success: false,
+                            data: json!({"error": format!("只允许调用 {tool_name} 工具")}),
+                        }
+                    };
+                    let _ = call.reply.send(outcome);
+                }
+            }
             line = lines.next_line() => {
                 match line.map_err(|_| "Claude Code 读取失败")? {
                     Some(raw) => {
                         let Ok(event) = serde_json::from_str::<Value>(&raw) else {
                             continue;
                         };
-                        state.handle_event(&event, "schema", &mut |_, _| {}, &mut |_, _| {});
+                        state.handle_event(&event, "structured", &mut |_, _| {}, &mut |_, _| {});
                     }
                     None => break,
                 }
             }
         }
     }
+    drop(_turn_guard);
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    if let Some(val) = submitted {
+        return Ok(val);
+    }
     if let Some(err) = state.error_message {
         if requires_login(&err) {
             return Err("请先在终端运行 claude 登录账号后重试".into());
         }
-        return Err(format!("Claude Code 表结构设计失败：{err}"));
-    }
-    if let Some(structured) = state.structured_output {
-        return serde_json::from_value::<Plan>(structured)
-            .map_err(|_| "模型返回的表结构无效，未接入数据".into());
+        return Err(format!("Claude Code 执行失败：{err}"));
     }
     let text = state.final_result.unwrap_or_default();
-    serde_json::from_str::<Plan>(strip_fences(&text))
-        .map_err(|_| "模型返回的表结构无效，未接入数据".into())
+    serde_json::from_str::<T>(strip_fences(&text)).map_err(|_| invalid_msg.into())
+}
+
+pub(super) async fn design_table_schema(
+    system: &str,
+    prompt: &str,
+    schema: Value,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Plan> {
+    structured_tool(
+        "submit_table_schema",
+        "提交设计好的本机 SQLite 表结构方案。所有字段必须严格符合参数 schema。",
+        system,
+        prompt,
+        schema,
+        stop,
+        "模型返回的表结构无效，未接入数据",
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -626,3 +626,37 @@ fn mcp_config_ignores_old_secrets_and_reloads_only_matching_env_tokens() {
         assert!(!stored.contains(marker));
     }
 }
+
+#[tokio::test]
+async fn journal_quotes_cached_only_never_hits_network() {
+    let s = Sources::default();
+    let d1 = (Utc::now().date_naive() - chrono::Days::new(2)).to_string();
+    let d2 = (Utc::now().date_naive() - chrono::Days::new(1)).to_string();
+    s.warehouse
+        .with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source)
+                 VALUES('NVDA',?1,120.0,'2026-10-01T00:00:00Z','yahoo'),
+                       ('NVDA',?2,126.0,'2026-10-02T00:00:00Z','yahoo')",
+                rusqlite::params![d1, d2],
+            )?;
+            // Explicitly stale _sync cursor — cached_only must still not hit the network.
+            c.execute(
+                "INSERT INTO _sync(resource,observed,next_check) VALUES('yahoo/NVDA','2026-10-02T00:00:00Z',0)",
+                [],
+            )
+        })
+        .unwrap();
+    let quotes = s
+        .journal_quotes(vec!["NVDA".into()], 0, true)
+        .await
+        .unwrap();
+    assert_eq!(quotes["NVDA"]["close"], 126.0);
+    assert_eq!(quotes["NVDA"]["changePct"], 5.0);
+    assert_eq!(
+        s.warehouse
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}

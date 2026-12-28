@@ -30,6 +30,12 @@ impl TreasuryDataset {
             }
         }
     }
+    fn incremental_url(self, last_local: Option<chrono::NaiveDate>) -> String {
+        match last_local {
+            Some(date) => format!("{}&filter=record_date:gt:{date}", self.url()),
+            None => self.url().to_owned(),
+        }
+    }
 }
 
 fn default_limit() -> usize {
@@ -85,6 +91,7 @@ pub fn source() -> ConnectionSource {
 pub(crate) fn parse_treasury_rows(
     dataset: &str,
     payload: &Value,
+    allow_empty: bool,
 ) -> Result<Vec<(String, String, f64, String)>> {
     let arr = payload["data"]
         .as_array()
@@ -139,7 +146,7 @@ pub(crate) fn parse_treasury_rows(
             _ => {}
         }
     }
-    if rows.is_empty() {
+    if rows.is_empty() && !allow_empty {
         return Err(format!("US Treasury ({dataset}) 未返回有效记录"));
     }
     Ok(rows)
@@ -153,29 +160,55 @@ async fn sync_dataset(sources: &Sources, dataset: TreasuryDataset, epoch: u64) -
     if stamp.fresh() {
         return Ok(());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("traday-desktop/0.1")
-        .build()
-        .map_err(|_| "无法创建 US Treasury 连接")?;
+    let now = Utc::now();
+    let today = now.date_naive();
+    let last_local: Option<chrono::NaiveDate> = w.with(|c| {
+        c.query_row(
+            "SELECT MAX(record_date) FROM treasury_data WHERE dataset=?1",
+            [dataset.key()],
+            |r| r.get(0),
+        )
+    })?;
+    // Already have today's record locally: skip HTTP and advance next_check.
+    if last_local.is_some_and(|d| d >= today) {
+        let renewed = crate::warehouse::Stamp {
+            observed: if stamp.observed.is_empty() {
+                now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            } else {
+                stamp.observed
+            },
+            next_check: now.timestamp() + CACHE_TTL,
+            ..stamp
+        };
+        w.with(|c| renewed.save(c, &key))?;
+        return Ok(());
+    }
+    let incremental = last_local.is_some();
+    let url = dataset.incremental_url(last_local);
+    let cond_stamp = if incremental {
+        crate::warehouse::Stamp::default()
+    } else {
+        stamp.clone()
+    };
     let (data, updated) = sources
         .download(
             epoch,
             HOST,
-            client.get(dataset.url()),
-            &stamp,
+            sources.http_app.get(url),
+            &cond_stamp,
             CACHE_TTL,
             4_000_000,
         )
         .await
         .map_err(|e| format!("US Treasury · {e}"))?;
     if let Some(payload) = data {
-        let parsed = parse_treasury_rows(dataset.key(), &payload)?;
+        let parsed = parse_treasury_rows(dataset.key(), &payload, incremental)?;
         sources.access(epoch)?;
-        w.with(|c| {
+        let dataset_key = dataset.key().to_owned();
+        let key_owned = key.clone();
+        w.with_blocking(move |c| {
             let tx = c.transaction()?;
-            {
+            if !parsed.is_empty() {
                 let mut stmt = tx.prepare(
                     "INSERT INTO treasury_data(dataset,record_date,label,value,unit,observed_at)
                      VALUES(?1,?2,?3,?4,?5,?6)
@@ -185,18 +218,19 @@ async fn sync_dataset(sources: &Sources, dataset: TreasuryDataset, epoch: u64) -
                 )?;
                 for (record_date, label, value, unit) in parsed {
                     stmt.execute(params![
-                        dataset.key(),
+                        &dataset_key,
                         record_date,
                         label,
                         value,
                         unit,
-                        updated.observed
+                        &updated.observed
                     ])?;
                 }
             }
-            updated.save(&tx, &key)?;
+            updated.save(&tx, &key_owned)?;
             tx.commit()
-        })?;
+        })
+        .await?;
     } else {
         w.with(|c| updated.save(c, &key))?;
     }
@@ -249,7 +283,7 @@ mod tests {
                 {"record_date": "2026-09-30", "security_desc": "Treasury Bills", "avg_interest_rate_amt": "4.812"}
             ]
         });
-        let parsed = parse_treasury_rows("avg_interest_rates", &rates).unwrap();
+        let parsed = parse_treasury_rows("avg_interest_rates", &rates, false).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].2, 3.421);
 
@@ -258,9 +292,21 @@ mod tests {
                 {"record_date": "2026-09-30", "account_type": "Treasury General Account (TGA) Closing Balance", "close_today_bal": "785120", "open_today_bal": "null"}
             ]
         });
-        let parsed_tga = parse_treasury_rows("tga_cash_balance", &tga).unwrap();
+        let parsed_tga = parse_treasury_rows("tga_cash_balance", &tga, false).unwrap();
         assert_eq!(parsed_tga.len(), 1);
         assert_eq!(parsed_tga[0].2, 785_120.0);
         assert_eq!(parsed_tga[0].3, "millions USD");
+
+        // Incremental sync appends record_date:gt filter and treats empty data as up-to-date.
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        assert!(TreasuryDataset::TgaCashBalance
+            .incremental_url(Some(d))
+            .ends_with("&filter=record_date:gt:2026-09-30"));
+        assert!(parse_treasury_rows("tga_cash_balance", &json!({"data": []}), false).is_err());
+        assert!(
+            parse_treasury_rows("tga_cash_balance", &json!({"data": []}), true)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

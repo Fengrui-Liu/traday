@@ -38,6 +38,7 @@ pub struct Warehouse {
     path: PathBuf,
     writer: Mutex<Connection>,
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    host_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     downloads: Semaphore,
     queries: Arc<Semaphore>,
     #[cfg(test)]
@@ -62,8 +63,9 @@ impl Warehouse {
             path: path.into(),
             writer: Mutex::new(c),
             locks: Mutex::default(),
-            downloads: Semaphore::new(4),
-            queries: Arc::new(Semaphore::new(3)),
+            host_slots: Mutex::default(),
+            downloads: Semaphore::new(8),
+            queries: Arc::new(Semaphore::new(6)),
             #[cfg(test)]
             _dir: None,
             #[cfg(test)]
@@ -87,6 +89,34 @@ impl Warehouse {
     ) -> Result<T> {
         let mut c = self.writer.lock().map_err(|_| "数据仓库不可用")?;
         action(&mut c).map_err(db)
+    }
+    pub async fn with_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        action: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let warehouse = self.clone();
+        tokio::task::spawn_blocking(move || warehouse.with(action))
+            .await
+            .map_err(|_| "数据仓库写入已中断".to_owned())?
+    }
+    pub(crate) fn host_semaphore(&self, host: &str, max_concurrent: usize) -> Arc<Semaphore> {
+        let mut slots = self.host_slots.lock().unwrap();
+        slots
+            .entry(host.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(max_concurrent.max(1))))
+            .clone()
+    }
+    pub(crate) fn in_backoff(&self, host: &str) -> bool {
+        let now = Utc::now().timestamp_millis();
+        self.with(|c| {
+            let retry: Option<i64> = c
+                .query_row("SELECT retry_ms FROM _limits WHERE host=?1", [host], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(retry.is_some_and(|ms| ms > now))
+        })
+        .unwrap_or(false)
     }
     pub fn stamp(&self, id: &str) -> Result<Stamp> {
         self.with(|c| {

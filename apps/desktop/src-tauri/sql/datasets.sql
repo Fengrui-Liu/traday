@@ -1,6 +1,7 @@
 -- The application database is never attached to this connection.
 PRAGMA journal_mode=WAL;
-PRAGMA synchronous=FULL;
+PRAGMA synchronous=NORMAL;
+PRAGMA busy_timeout=5000;
 PRAGMA trusted_schema=OFF;
 
 CREATE TABLE IF NOT EXISTS _sync (

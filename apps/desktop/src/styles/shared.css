@@ -84,53 +84,49 @@
   font-size: 9.5px;
 }
 
-/* Pine Green Primary Action Button */
-.jm-primary-btn {
-  background: var(--accent) !important;
-  border-color: var(--accent) !important;
-  color: #ffffff !important;
+/* =========================================================================
+   Unified Button System (layered on OpenUI <Button> + tradayLight/DarkTheme)
+   - Primary   (<Button>):                   pine-green brand CTA
+   - Secondary (<Button variant="secondary">): hairline paper button (+ .is-active tint)
+   - Tertiary  (<Button variant="tertiary">):  quiet ghost button
+   - Destructive (<Button buttonType="destructive">): flat crimson CTA
+   ========================================================================= */
+.openui-button-base {
+  font-weight: 500;
+  white-space: nowrap;
 }
-.app.dark .jm-primary-btn {
-  color: #12201b !important;
+.openui-button-base:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.openui-button-base-primary {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.app.dark .openui-button-base-primary {
   font-weight: 600;
 }
-.jm-primary-btn:hover:not(:disabled) {
-  filter: brightness(0.95);
-}
-
-/* Toolbar Search Input & Compact Select */
-.jm-search {
-  flex: 1 1 130px;
-  min-width: 120px;
-  height: 30px;
-  padding: 0 9px;
-  border-radius: 8px;
-  border: 1px solid var(--hair);
-  background: var(--page);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--muted);
-}
-.jm-search input {
-  border: 0;
-  background: transparent;
-  outline: none;
-  width: 100%;
-  font: inherit;
-  font-size: 12px;
+.openui-button-base-secondary {
+  background-color: var(--panel);
+  border-color: var(--hair);
   color: var(--ink);
+  box-shadow: none;
 }
-.jm-select {
-  height: 30px;
-  padding: 0 9px;
-  border-radius: 8px;
-  border: 1px solid var(--hair);
-  background: var(--panel);
-  color: var(--ink);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
+.openui-button-base-secondary:not(:disabled):hover {
+  background-color: var(--hover);
+  border-color: color-mix(in srgb, var(--muted) 42%, var(--hair));
+  box-shadow: none;
+}
+.openui-button-base-secondary.is-active {
+  background-color: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--hair));
+  color: var(--accent);
+  font-weight: 600;
+}
+.openui-button-base-secondary.is-active:not(:disabled):hover {
+  background-color: color-mix(in srgb, var(--accent) 18%, var(--panel));
+}
+.openui-button-base-destructive-primary {
+  box-shadow: none;
 }
 
 /* Inline Error Banner */
@@ -145,9 +141,10 @@
   font-size: 12px;
 }
 
-/* Empty State Card */
+/* Empty State Card (shared across Boards, Journal, News, and Methods) */
 .jm-empty-card {
   flex: 1;
+  min-height: 260px;
   background: var(--panel);
   border: 1px solid var(--hair);
   border-radius: 14px;
@@ -200,4 +197,364 @@
 .jf-del-icon:hover {
   background: var(--j-down-bg);
   color: var(--j-down);
+}
+
+/* =========================================================================
+   Unified Workspace Page Header & Flush Filter Bar (Journal, News, Methods)
+   ========================================================================= */
+.wp-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 24px 16px;
+  gap: 10px;
+  overflow: hidden;
+}
+.wp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex: none;
+  min-height: 30px;
+}
+.wp-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.wp-title-group h1 {
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  margin: 0;
+}
+.wp-subtitle {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.wp-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wp-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hair);
+  flex: none;
+}
+.wp-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.wp-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+.wp-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.wp-tab.is-active {
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.wp-tab span {
+  font-size: 11px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.wp-bar-sep {
+  width: 1px;
+  height: 15px;
+  background: var(--hair);
+  margin: 0 3px;
+  flex: none;
+}
+.wp-bar-tools {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.wp-search {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 220px;
+  transition: border-color 120ms ease;
+}
+.wp-search:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--hair));
+}
+.wp-search input {
+  border: 0;
+  background: transparent;
+  outline: none;
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.wp-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink);
+  transition: border-color 120ms ease;
+}
+.wp-select-wrap.is-md {
+  height: 32px;
+  border-radius: 8px;
+}
+.wp-select-wrap.is-full {
+  display: flex;
+  width: 100%;
+}
+.wp-select-wrap:hover {
+  border-color: color-mix(in srgb, var(--muted) 50%, var(--hair));
+}
+.wp-select-wrap:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--hair));
+}
+.wp-select-wrap > select {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 100%;
+  padding: 0 24px 0 9px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  outline: none;
+  cursor: pointer;
+}
+.wp-select-wrap.is-md > select {
+  padding: 0 28px 0 10px;
+  font-size: 13px;
+}
+.wp-select-wrap > select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.wp-select-caret {
+  position: absolute;
+  right: 7px;
+  pointer-events: none;
+  color: var(--muted);
+}
+.wp-select-wrap.is-md .wp-select-caret {
+  right: 9px;
+}
+
+/* Unified Custom Checkbox (works for both controlled & uncontrolled inputs) */
+.wp-check {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+.wp-check > input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+.wp-check:has(> input:focus-visible) .wp-checkbox {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.wp-check:has(> input:disabled) {
+  opacity: 0.55;
+  cursor: default;
+}
+.wp-checkbox {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1.5px solid color-mix(in srgb, var(--muted) 45%, var(--hair));
+  background: var(--panel);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+}
+.app.dark .wp-checkbox {
+  color: #12201b;
+}
+.wp-checkbox svg {
+  opacity: 0;
+  transform: scale(0.7);
+  transition:
+    opacity 100ms ease,
+    transform 100ms ease;
+}
+.wp-check:has(> input:checked) .wp-checkbox {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.wp-check:has(> input:checked) .wp-checkbox svg {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* Unified Segmented Switch Pill (News translation, per-row toggle, Settings local preset) */
+.wp-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--hair);
+  background: color-mix(in srgb, var(--hover) 72%, var(--panel));
+  color: var(--ink);
+  font-size: 12px;
+  width: fit-content;
+}
+.wp-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+.wp-seg-btn:hover {
+  color: var(--ink);
+}
+.wp-seg-btn.is-active {
+  background: var(--tint);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.wp-seg-btn.is-surface {
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow:
+    0 1px 2px rgba(24, 24, 24, 0.06),
+    inset 0 0 0 1px var(--hair);
+}
+.wp-seg.is-mini {
+  height: 23px;
+  padding: 2px;
+  border-radius: 7px;
+  font-size: 11px;
+}
+.wp-seg.is-mini .wp-seg-btn {
+  height: 17px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+}
+.wp-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: var(--ink);
+  font-size: 12px;
+  flex: none;
+}
+.wp-banner.is-warn {
+  background: var(--control-tint);
+  color: var(--control-ink);
+}
+.wp-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+  padding-bottom: 16px;
+}
+
+@container (max-width: 640px) {
+  .wp-page {
+    padding: 14px;
+  }
+  .wp-title-group h1 {
+    font-size: 19px;
+  }
+  .wp-bar-tools {
+    width: 100%;
+    margin-left: 0;
+  }
+  .wp-search {
+    flex: 1 1 160px;
+    width: auto;
+  }
 }

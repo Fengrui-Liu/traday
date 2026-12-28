@@ -4,15 +4,16 @@ use rusqlite::{params, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, String>;
 
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FEEDS: usize = 12;
+const NEWS_CACHE_TTL: Duration = Duration::from_secs(300);
 const YAHOO_MARKET_RSS_URL: &str =
     "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC,%5EDJI&region=US&lang=en-US";
 
@@ -84,24 +85,104 @@ pub struct NewsFetchInput {
     #[serde(default = "default_days")]
     pub days: u8,
     pub epoch: u64,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NewsTranslateStoryInput {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NewsTranslateInput {
+    pub locale: String,
+    pub engine: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub http_id: Option<String>,
+    #[serde(default)]
+    pub cached_only: bool,
+    #[serde(default)]
+    pub stories: Vec<NewsTranslateStoryInput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsTranslationEntry {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsTranslateOutput {
+    pub locale: String,
+    pub engine: String,
+    pub translations: Vec<NewsTranslationEntry>,
+    pub warning: Option<String>,
 }
 
 fn default_days() -> u8 {
-    3
+    14
 }
 
-/// In-memory session state for optional Finnhub key and latest fetched stories.
+type SourceCacheMap = HashMap<String, (Instant, Vec<NewsStory>)>;
+
+/// In-memory session state for optional Finnhub key, cached news batch, per-feed
+/// story cache (to fetch only missing tickers/feeds), and latest stories.
 #[derive(Clone, Default)]
 pub struct NewsRuntime {
-    session_key: std::sync::Arc<Mutex<Option<String>>>,
-    latest: std::sync::Arc<Mutex<Vec<NewsStory>>>,
+    session_key: Arc<Mutex<Option<String>>>,
+    latest: Arc<Mutex<Vec<NewsStory>>>,
+    cached_batch: Arc<Mutex<Option<(Instant, String, NewsBatch)>>>,
+    source_cache: Arc<Mutex<SourceCacheMap>>,
 }
 
 impl NewsRuntime {
     pub fn set_session_key(&self, key: Option<String>) -> Result<()> {
         let mut guard = self.session_key.lock().map_err(|_| "资讯状态繁忙")?;
         *guard = key;
+        if let Ok(mut batch) = self.cached_batch.lock() {
+            *batch = None;
+        }
+        if let Ok(mut map) = self.source_cache.lock() {
+            map.clear();
+        }
         Ok(())
+    }
+
+    fn cached_source(&self, epoch: u64, key: &str, force: bool) -> Option<Vec<NewsStory>> {
+        if force {
+            return None;
+        }
+        let mut map = self.source_cache.lock().ok()?;
+        map.retain(|_, (at, _)| at.elapsed() < NEWS_CACHE_TTL);
+        map.get(&format!("{epoch}:{key}"))
+            .map(|(_, stories)| stories.clone())
+    }
+
+    fn put_source(&self, epoch: u64, key: &str, stories: Vec<NewsStory>) {
+        if let Ok(mut map) = self.source_cache.lock() {
+            map.retain(|_, (at, _)| at.elapsed() < NEWS_CACHE_TTL);
+            if map.len() >= 128 {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
+            map.insert(format!("{epoch}:{key}"), (Instant::now(), stories));
+        }
     }
 
     pub fn session_key(&self) -> Option<String> {
@@ -299,6 +380,88 @@ impl Store {
         .map_err(db)?;
         Ok(Some(item))
     }
+
+    pub fn get_news_translations(
+        &self,
+        ids: &[String],
+        locale: &str,
+        engine: &str,
+    ) -> Result<HashMap<String, NewsTranslationEntry>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT title, summary FROM news_translations
+                 WHERE story_id=?1 AND locale=?2 AND engine=?3",
+            )
+            .map_err(db)?;
+        let mut out = HashMap::new();
+        for id in ids {
+            if let Some((title, summary)) = stmt
+                .query_row(params![id, locale, engine], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()
+                .map_err(db)?
+            {
+                out.insert(
+                    id.clone(),
+                    NewsTranslationEntry {
+                        id: id.clone(),
+                        title,
+                        summary,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_news_translations(
+        &self,
+        locale: &str,
+        engine: &str,
+        entries: &[NewsTranslationEntry],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO news_translations(story_id, locale, engine, title, summary, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(story_id, locale, engine) DO UPDATE SET
+                   title=excluded.title,
+                   summary=excluded.summary,
+                   updated_at=excluded.updated_at",
+            )
+            .map_err(db)?;
+        for entry in entries {
+            stmt.execute(params![
+                &entry.id,
+                locale,
+                engine,
+                &entry.title,
+                &entry.summary,
+                now
+            ])
+            .map_err(db)?;
+        }
+        // Keep the local translation cache bounded.
+        conn.execute(
+            "DELETE FROM news_translations
+             WHERE rowid NOT IN (
+               SELECT rowid FROM news_translations ORDER BY updated_at DESC LIMIT 1200
+             )",
+            [],
+        )
+        .map_err(db)?;
+        Ok(())
+    }
 }
 
 // =========================================================================
@@ -352,52 +515,67 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
 
 async fn fetch_finnhub(
     client: &reqwest::Client,
+    runtime: &NewsRuntime,
     key: &str,
     symbols: &[String],
-    include_market: bool,
-    days: u8,
+    input: &NewsFetchInput,
 ) -> (Vec<NewsStory>, Vec<String>) {
     let mut stories = Vec::new();
     let mut warnings = Vec::new();
     let now = Utc::now().date_naive();
 
-    if include_market {
-        match client
-            .get("https://finnhub.io/api/v1/news?category=general")
-            .header("X-Finnhub-Token", key)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(items) = resp.json::<Vec<Value>>().await {
-                    for v in items.into_iter().take(40) {
-                        if let Some(story) = parse_finnhub_item(&v, "宏观") {
-                            stories.push(story);
-                        }
+    if input.include_market {
+        if let Some(hit) = runtime.cached_source(input.epoch, "finnhub:market", input.force) {
+            stories.extend(hit);
+        } else {
+            match client
+                .get("https://finnhub.io/api/v1/news?category=general")
+                .header("X-Finnhub-Token", key)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(items) = resp.json::<Vec<Value>>().await {
+                        let parsed: Vec<NewsStory> = items
+                            .into_iter()
+                            .take(40)
+                            .filter_map(|v| parse_finnhub_item(&v, "宏观"))
+                            .collect();
+                        runtime.put_source(input.epoch, "finnhub:market", parsed.clone());
+                        stories.extend(parsed);
                     }
                 }
+                Ok(resp) => {
+                    warnings.push(format!("Finnhub 综合资讯 HTTP {}", resp.status().as_u16()))
+                }
+                Err(_) => warnings.push("Finnhub 综合资讯连接失败".into()),
             }
-            Ok(resp) => warnings.push(format!("Finnhub 综合资讯 HTTP {}", resp.status().as_u16())),
-            Err(_) => warnings.push("Finnhub 综合资讯连接失败".into()),
         }
     }
 
-    let lookback = i64::from(days.clamp(1, 5));
+    let lookback = i64::from(input.days.clamp(1, 30));
     let from = (now - ChronoDuration::days(lookback))
         .format("%Y-%m-%d")
         .to_string();
     let to = now.format("%Y-%m-%d").to_string();
     for sym in symbols.iter().take(10) {
+        let cache_key = format!("finnhub:sym:{sym}:{lookback}");
+        if let Some(hit) = runtime.cached_source(input.epoch, &cache_key, input.force) {
+            stories.extend(hit);
+            continue;
+        }
         let url =
             format!("https://finnhub.io/api/v1/company-news?symbol={sym}&from={from}&to={to}");
         match client.get(&url).header("X-Finnhub-Token", key).send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(items) = resp.json::<Vec<Value>>().await {
-                    for v in items.into_iter().take(20) {
-                        if let Some(story) = parse_finnhub_item(&v, sym) {
-                            stories.push(story);
-                        }
-                    }
+                    let parsed: Vec<NewsStory> = items
+                        .into_iter()
+                        .take(40)
+                        .filter_map(|v| parse_finnhub_item(&v, sym))
+                        .collect();
+                    runtime.put_source(input.epoch, &cache_key, parsed.clone());
+                    stories.extend(parsed);
                 }
             }
             Ok(resp) if resp.status().as_u16() == 429 => {
@@ -422,7 +600,7 @@ fn parse_finnhub_item(v: &Value, tag: &str) -> Option<NewsStory> {
     let published_at = v["datetime"]
         .as_i64()
         .and_then(|ts| DateTime::from_timestamp(ts, 0))
-        .map(|dt| dt.to_rfc3339())
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .unwrap_or_default();
     Some(NewsStory {
         id: link.clone(),
@@ -455,8 +633,8 @@ pub async fn fetch_batch(
     }
     let symbols: Vec<String> = input
         .symbols
-        .into_iter()
-        .filter_map(|s| normalize_symbol(&s))
+        .iter()
+        .filter_map(|s| normalize_symbol(s))
         .fold(Vec::new(), |mut acc, s| {
             if !acc.contains(&s) && acc.len() < 16 {
                 acc.push(s);
@@ -465,15 +643,43 @@ pub async fn fetch_batch(
         });
 
     let cfg = store.news_config()?;
+    let finnhub_key = runtime.resolve_finnhub_key(app_dir);
+    let enabled_feed_urls: Vec<&str> = cfg
+        .feeds
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| f.url.as_str())
+        .collect();
+    let cache_key = json!([
+        input.epoch,
+        &symbols,
+        input.include_market,
+        input.days,
+        finnhub_key.is_some(),
+        enabled_feed_urls
+    ])
+    .to_string();
+    if !input.force {
+        let cached = runtime.cached_batch.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|(at, key, batch)| {
+                (at.elapsed() < NEWS_CACHE_TTL && key == &cache_key).then(|| batch.clone())
+            })
+        });
+        if let Some(mut batch) = cached {
+            for s in &mut batch.stories {
+                s.saved = saved_ids.contains(&s.id);
+            }
+            return Ok(batch);
+        }
+    }
     let client = http_client()?;
     let mut raw = Vec::new();
     let mut sources_used = Vec::new();
     let mut warnings = Vec::new();
 
-    // 1. Optional Finnhub source
-    if let Some((key, _, _)) = runtime.resolve_finnhub_key(app_dir) {
-        let (fh, fh_warn) =
-            fetch_finnhub(&client, &key, &symbols, input.include_market, input.days).await;
+    // 1. Optional Finnhub source (fetches only missing tickers/market)
+    if let Some((key, _, _)) = finnhub_key {
+        let (fh, fh_warn) = fetch_finnhub(&client, runtime, &key, &symbols, &input).await;
         if !fh.is_empty() {
             sources_used.push("Finnhub".into());
             raw.extend(fh);
@@ -481,9 +687,20 @@ pub async fn fetch_batch(
         warnings.extend(fh_warn);
     }
 
-    // 2. Built-in free Yahoo Finance RSS for tracked tickers (bounded parallel JoinSet)
+    // 2. Built-in free Yahoo Finance RSS for tracked tickers (fetch only missing symbols)
     let mut yahoo_hits = 0usize;
-    for chunk in symbols.chunks(4) {
+    let mut missing_yahoo = Vec::new();
+    for sym in &symbols {
+        if let Some(hit) =
+            runtime.cached_source(input.epoch, &format!("yahoo:sym:{sym}"), input.force)
+        {
+            yahoo_hits += hit.len();
+            raw.extend(hit);
+        } else {
+            missing_yahoo.push(sym.clone());
+        }
+    }
+    for chunk in missing_yahoo.chunks(4) {
         let mut set = tokio::task::JoinSet::new();
         for sym in chunk {
             let url = format!(
@@ -496,6 +713,7 @@ pub async fn fetch_batch(
         while let Some(joined) = set.join_next().await {
             if let Ok((sym, Ok(xml))) = joined {
                 let parsed = parse_rss(&xml, &sym, "Yahoo Finance");
+                runtime.put_source(input.epoch, &format!("yahoo:sym:{sym}"), parsed.clone());
                 yahoo_hits += parsed.len();
                 raw.extend(parsed);
             }
@@ -504,21 +722,38 @@ pub async fn fetch_batch(
 
     // 3. Built-in free Market RSS when include_market is on
     if input.include_market {
-        match fetch_text(&client, YAHOO_MARKET_RSS_URL).await {
-            Ok(xml) => {
-                let parsed = parse_rss(&xml, "宏观", "Yahoo Finance");
-                yahoo_hits += parsed.len();
-                raw.extend(parsed.into_iter().take(25));
+        if let Some(hit) = runtime.cached_source(input.epoch, "yahoo:market", input.force) {
+            yahoo_hits += hit.len();
+            raw.extend(hit);
+        } else {
+            match fetch_text(&client, YAHOO_MARKET_RSS_URL).await {
+                Ok(xml) => {
+                    let parsed: Vec<NewsStory> = parse_rss(&xml, "宏观", "Yahoo Finance")
+                        .into_iter()
+                        .take(40)
+                        .collect();
+                    runtime.put_source(input.epoch, "yahoo:market", parsed.clone());
+                    yahoo_hits += parsed.len();
+                    raw.extend(parsed);
+                }
+                Err(e) => warnings.push(format!("Yahoo 宏观资讯源暂不可用（{e}）")),
             }
-            Err(e) => warnings.push(format!("Yahoo 宏观资讯源暂不可用（{e}）")),
         }
     }
     if yahoo_hits > 0 {
         sources_used.push("Yahoo Finance RSS".into());
     }
 
-    // 4. User custom HTTPS RSS/Atom/JSON feeds (with DNS-pinned SSRF protection)
+    // 4. User custom HTTPS RSS/Atom/JSON feeds (fetch only missing feeds)
     for feed in cfg.feeds.into_iter().filter(|f| f.enabled) {
+        let feed_key = format!("custom:{}", feed.url);
+        if let Some(hit) = runtime.cached_source(input.epoch, &feed_key, input.force) {
+            if !hit.is_empty() {
+                sources_used.push(feed.name.clone());
+                raw.extend(hit);
+            }
+            continue;
+        }
         let fetched = async {
             let (url, external) =
                 crate::net::validate_url(&feed.url, crate::net::UrlPolicy::PUBLIC_HTTPS_FEED)?;
@@ -534,10 +769,14 @@ pub async fn fetch_batch(
         .await;
         match fetched {
             Ok(xml) => {
-                let parsed = parse_rss(&xml, "自定义源", &feed.name);
+                let parsed: Vec<NewsStory> = parse_rss(&xml, "自定义源", &feed.name)
+                    .into_iter()
+                    .take(40)
+                    .collect();
+                runtime.put_source(input.epoch, &feed_key, parsed.clone());
                 if !parsed.is_empty() {
                     sources_used.push(feed.name.clone());
-                    raw.extend(parsed.into_iter().take(25));
+                    raw.extend(parsed);
                 }
             }
             Err(e) => warnings.push(format!("{} 拉取失败（{e}）", feed.name)),
@@ -553,12 +792,16 @@ pub async fn fetch_batch(
     }
 
     runtime.set_latest(stories.clone());
-    Ok(NewsBatch {
+    let batch = NewsBatch {
         stories,
         fetched_at: Utc::now().to_rfc3339(),
         sources_used,
         warning: (!warnings.is_empty()).then(|| warnings.join("；")),
-    })
+    };
+    if let Ok(mut guard) = runtime.cached_batch.lock() {
+        *guard = Some((Instant::now(), cache_key, batch.clone()));
+    }
+    Ok(batch)
 }
 
 pub fn group_stories(items: Vec<NewsStory>) -> Vec<NewsStory> {
@@ -593,7 +836,7 @@ pub fn group_stories(items: Vec<NewsStory>) -> Vec<NewsStory> {
             .cmp(&a.published_at)
             .then(a.title.cmp(&b.title))
     });
-    out.truncate(120);
+    out.truncate(200);
     out
 }
 
@@ -714,6 +957,207 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 // =========================================================================
+// News Auto-Translation (macOS Native Framework or Active AI Runtime)
+// =========================================================================
+
+pub fn normalize_locale(raw: &str) -> &'static str {
+    if raw.to_ascii_lowercase().starts_with("en") {
+        "en"
+    } else {
+        "zh-CN"
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+/// Decides whether a story's headline/summary is in a different language from `target_locale`.
+/// Mixed Chinese headlines with English tickers/product names (e.g. "NVIDIA Blackwell 芯片出货超预期")
+/// are recognized as Chinese so they are skipped in `zh-CN` mode and translated in `en` mode.
+pub fn needs_translation(title: &str, summary: &str, target_locale: &str) -> bool {
+    let mut cjk = 0usize;
+    let mut latin = 0usize;
+    for ch in title.chars() {
+        if is_cjk(ch) {
+            cjk += 1;
+        } else if ch.is_ascii_alphabetic() {
+            latin += 1;
+        }
+    }
+    if cjk == 0 && latin < 4 {
+        for ch in summary.chars() {
+            if is_cjk(ch) {
+                cjk += 1;
+            } else if ch.is_ascii_alphabetic() {
+                latin += 1;
+            }
+        }
+    }
+    if normalize_locale(target_locale) == "en" {
+        cjk >= 2
+    } else {
+        if latin < 4 {
+            return false;
+        }
+        !(cjk >= 4 && cjk * 4 >= latin)
+    }
+}
+
+pub async fn translate_stories(
+    store: &Store,
+    translator: Option<crate::model::Translator>,
+    input: NewsTranslateInput,
+) -> Result<NewsTranslateOutput> {
+    let locale = normalize_locale(&input.locale);
+    let engine = match input.engine.as_str() {
+        "macos" => "macos",
+        "ai" => "ai",
+        _ => return Err("不支持的资讯翻译引擎".into()),
+    };
+
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for s in input.stories.into_iter().take(40) {
+        let id = s.id.trim().to_owned();
+        let title = truncate_chars(s.title.trim(), 320);
+        let summary = truncate_chars(s.summary.trim(), 320);
+        if id.is_empty() || title.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        if needs_translation(&title, &summary, locale) {
+            candidates.push((id, title, summary));
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(NewsTranslateOutput {
+            locale: locale.into(),
+            engine: engine.into(),
+            translations: Vec::new(),
+            warning: None,
+        });
+    }
+
+    let ids: Vec<String> = candidates.iter().map(|(id, _, _)| id.clone()).collect();
+    let mut cached = store.get_news_translations(&ids, locale, engine)?;
+    let mut translations: Vec<NewsTranslationEntry> = Vec::with_capacity(candidates.len());
+    let mut misses: Vec<(String, String, String)> = Vec::new();
+    for (id, title, summary) in candidates {
+        if let Some(hit) = cached.remove(&id) {
+            translations.push(hit);
+        } else {
+            misses.push((id, title, summary));
+        }
+    }
+
+    if input.cached_only || misses.is_empty() {
+        return Ok(NewsTranslateOutput {
+            locale: locale.into(),
+            engine: engine.into(),
+            translations,
+            warning: None,
+        });
+    }
+
+    let (fresh, warning) = match engine {
+        "macos" => {
+            let (src_lang, dst_lang) = if locale == "en" {
+                ("zh-Hans-CN", "en-US")
+            } else {
+                ("en-US", "zh-Hans-CN")
+            };
+            let mut batch_items: Vec<(String, String)> = Vec::with_capacity(misses.len() * 2);
+            for (idx, (_, title, summary)) in misses.iter().enumerate() {
+                batch_items.push((format!("t:{idx}"), title.clone()));
+                if !summary.is_empty() {
+                    batch_items.push((format!("s:{idx}"), summary.clone()));
+                }
+            }
+            let src = src_lang.to_owned();
+            let dst = dst_lang.to_owned();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::macos_translate::translate_batch(&src, &dst, &batch_items)
+            })
+            .await;
+            match res {
+                Ok(Ok(mut map)) => {
+                    let mut out = Vec::with_capacity(misses.len());
+                    for (idx, (id, _, orig_summary)) in misses.iter().enumerate() {
+                        if let Some(t) = map.remove(&format!("t:{idx}")) {
+                            let title = t.trim().to_owned();
+                            if title.is_empty() {
+                                continue;
+                            }
+                            let summary = if orig_summary.is_empty() {
+                                String::new()
+                            } else {
+                                map.remove(&format!("s:{idx}"))
+                                    .map(|s| s.trim().to_owned())
+                                    .unwrap_or_default()
+                            };
+                            out.push(NewsTranslationEntry {
+                                id: id.clone(),
+                                title,
+                                summary,
+                            });
+                        }
+                    }
+                    (out, None)
+                }
+                Ok(Err(err)) => (Vec::new(), Some(err.localized_message(locale))),
+                Err(_) => (
+                    Vec::new(),
+                    Some(if locale == "en" {
+                        "macOS native translation worker failed.".into()
+                    } else {
+                        "macOS 原生翻译任务异常中断。".into()
+                    }),
+                ),
+            }
+        }
+        "ai" => match translator {
+            Some(tr) => {
+                let capped: Vec<(String, String, String)> = misses.into_iter().take(16).collect();
+                match tr.translate(locale, &capped).await {
+                    Ok(items) => (
+                        items
+                            .into_iter()
+                            .map(|(id, title, summary)| NewsTranslationEntry { id, title, summary })
+                            .collect(),
+                        None,
+                    ),
+                    Err(err) => (Vec::new(), Some(err)),
+                }
+            }
+            None => (
+                Vec::new(),
+                Some(if locale == "en" {
+                    "No AI runtime configured for news translation. Configure one in Settings or switch to macOS native translation."
+                        .into()
+                } else {
+                    "尚未配置 AI 运行时，当前显示原文。可在「基础设置」配置 AI 模型或切换为 macOS 原生翻译。"
+                        .into()
+                }),
+            ),
+        },
+        _ => (Vec::new(), None),
+    };
+
+    if !fresh.is_empty() {
+        let _ = store.save_news_translations(locale, engine, &fresh);
+        translations.extend(fresh);
+    }
+
+    Ok(NewsTranslateOutput {
+        locale: locale.into(),
+        engine: engine.into(),
+        translations,
+        warning,
+    })
+}
+
+// =========================================================================
 // AI Assistant News Context & read_news Tool
 // =========================================================================
 
@@ -830,10 +1274,60 @@ mod tests {
             a[0].link,
             "https://finance.yahoo.com/news/nvda-tsmc-123.html"
         );
+        assert_eq!(a[0].published_at, "2026-12-23T14:30:00Z");
 
         let grouped = group_stories(a.into_iter().chain(b).collect());
         assert_eq!(grouped.len(), 1);
         assert_eq!(grouped[0].symbols, vec!["NVDA", "TSM"]);
+    }
+
+    #[test]
+    fn detects_story_language_and_caches_translations_by_engine_and_locale() {
+        assert!(needs_translation(
+            "NVIDIA beats Q4 estimates on Blackwell ramp",
+            "",
+            "zh-CN"
+        ));
+        assert!(!needs_translation(
+            "NVIDIA beats Q4 estimates on Blackwell ramp",
+            "",
+            "en"
+        ));
+        assert!(!needs_translation(
+            "NVIDIA Blackwell 芯片出货量超市场预期",
+            "",
+            "zh-CN"
+        ));
+        assert!(needs_translation(
+            "NVIDIA Blackwell 芯片出货量超市场预期",
+            "",
+            "en"
+        ));
+        assert!(!needs_translation("12345", "", "zh-CN"));
+
+        let db = store::open(Path::new(":memory:")).unwrap();
+        let entry_ai = NewsTranslationEntry {
+            id: "https://finance.yahoo.com/news/nvda-1.html".into(),
+            title: "英伟达四季度业绩超预期".into(),
+            summary: "Blackwell 机柜良率提升。".into(),
+        };
+        let entry_macos = NewsTranslationEntry {
+            id: "https://finance.yahoo.com/news/nvda-1.html".into(),
+            title: "NVIDIA 超过第四季度预期".into(),
+            summary: "Blackwell 机架收益率提升。".into(),
+        };
+        db.save_news_translations("zh-CN", "ai", std::slice::from_ref(&entry_ai))
+            .unwrap();
+        db.save_news_translations("zh-CN", "macos", std::slice::from_ref(&entry_macos))
+            .unwrap();
+
+        let ids = vec![entry_ai.id.clone()];
+        let hit_ai = db.get_news_translations(&ids, "zh-CN", "ai").unwrap();
+        let hit_macos = db.get_news_translations(&ids, "zh-CN", "macos").unwrap();
+        let hit_en = db.get_news_translations(&ids, "en", "ai").unwrap();
+        assert_eq!(hit_ai.get(&entry_ai.id), Some(&entry_ai));
+        assert_eq!(hit_macos.get(&entry_macos.id), Some(&entry_macos));
+        assert!(hit_en.is_empty());
     }
 
     #[test]

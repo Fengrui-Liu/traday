@@ -105,13 +105,17 @@ export function BoardView({
       />
       <div className="scroller" ref={boardScroller} key={board.id}>
         {cards.length === 0 ? (
-          <div className="empty">
-            <LayoutDashboard size={16} />
+          <div className="jm-empty-card empty">
+            <div className="jm-empty-icon">
+              <LayoutDashboard size={20} />
+            </div>
             <h2>{t("board.emptyTitle")}</h2>
             <p>{t("board.emptyDesc")}</p>
-            <Button size="small" onClick={focus} iconLeft={<MessageCircle size={16} />}>
-              {t("board.openAssistant")}
-            </Button>
+            <div className="jm-empty-actions">
+              <Button size="small" onClick={focus} iconLeft={<MessageCircle size={15} />}>
+                {t("board.openAssistant")}
+              </Button>
+            </div>
           </div>
         ) : (
           <CanvasGrid board={board} editing={editing} change={update} ask={ask} edit={edit} expand={expand} />

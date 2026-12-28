@@ -1,12 +1,15 @@
-import { useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { Button, Input, SwitchItem } from "@openuidev/react-ui"
-import { Database, LockKeyhole, Monitor, SlidersHorizontal, Sparkles } from "lucide-react"
+import { Database, LockKeyhole, Monitor, Plus, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react"
+import { Checkbox, Select } from "../../components/Controls"
 import { AIRuntimePicker } from "./AIRuntimePicker"
 import { ConnectionsPanel } from "./Connections"
 import { activeRuntimeId, runtimeCopy } from "./runtime"
+import { getNewsStatus, saveNewsFeeds } from "../../lib/ipc/news"
+import type { CustomFeed } from "../news/types"
 import type { LocalePref, TranslationKey } from "../../lib/i18n"
-import type { Preferences, PreferencesState } from "./preferences"
+import type { NewsTranslateMode, Preferences, PreferencesState } from "./preferences"
 import type { Catalog } from "../../lib/workspace"
 
 type SectionId = "ai" | "assistant" | "general" | "sources"
@@ -23,6 +26,12 @@ const LOCALE_LABEL_KEYS: Record<LocalePref, TranslationKey> = {
   system: "settings.languageSystem",
   "zh-CN": "settings.languageZh",
   en: "settings.languageEn",
+}
+
+const NEWS_TRANSLATE_LABEL_KEYS: Record<NewsTranslateMode, TranslationKey> = {
+  ai: "settings.newsTranslateAiShort",
+  macos: "settings.newsTranslateMacosShort",
+  off: "settings.newsTranslateOffShort",
 }
 
 function SettingsSection({
@@ -62,6 +71,136 @@ function SettingsSection({
         <span className="settings-card-status">{status}</span>
       </summary>
       <div className="settings-card-body">{children}</div>
+    </details>
+  )
+}
+
+function CustomRssSection({
+  onChanged,
+  notify,
+}: {
+  onChanged?: () => void
+  notify: (message: string) => void
+}) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  const [feeds, setFeeds] = useState<CustomFeed[]>([])
+  const [newName, setNewName] = useState("")
+  const [newUrl, setNewUrl] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+
+  useEffect(() => {
+    let active = true
+    void getNewsStatus()
+      .then((res) => {
+        if (active) setFeeds(res.feeds)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const enabledCount = feeds.filter((f) => f.enabled).length
+
+  async function persist(next: CustomFeed[], toast?: string) {
+    setBusy(true)
+    setError("")
+    try {
+      const saved = await saveNewsFeeds(next)
+      setFeeds(saved)
+      onChanged?.()
+      if (toast) notify(toast)
+      return true
+    } catch (e) {
+      setError(String(e))
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function addFeed() {
+    if (!newName.trim() || !newUrl.trim()) return
+    const ok = await persist(
+      [...feeds, { id: crypto.randomUUID(), name: newName.trim(), url: newUrl.trim(), enabled: true }],
+      t("news.modal.feedAdded"),
+    )
+    if (ok) {
+      setNewName("")
+      setNewUrl("")
+    }
+  }
+
+  return (
+    <details
+      className="settings-advanced-details"
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="settings-advanced-summary">
+        <span>{t("news.modal.customRssTitle")}</span>
+        {enabledCount > 0 && (
+          <span className="settings-status-pill is-ready">
+            {t("settings.rssEnabledCount", { count: enabledCount })}
+          </span>
+        )}
+      </summary>
+      <div className="settings-rss-body">
+        <p className="secondary">{t("news.modal.customRssDesc")}</p>
+        <div className="settings-rss-add">
+          <Input
+            size="small"
+            placeholder={t("news.modal.feedNamePlaceholder")}
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+          />
+          <Input
+            size="small"
+            placeholder="https://example.com/rss.xml"
+            value={newUrl}
+            onChange={(e) => setNewUrl(e.target.value)}
+          />
+          <Button
+            size="small"
+            iconLeft={<Plus size={13} />}
+            disabled={busy || !newName.trim() || !newUrl.trim()}
+            onClick={() => void addFeed()}
+          >
+            {t("common.add")}
+          </Button>
+        </div>
+        {error && <p className="danger">{error}</p>}
+        {feeds.length > 0 && (
+          <div className="settings-rss-list">
+            {feeds.map((f) => (
+              <div key={f.id} className="settings-rss-item">
+                <Checkbox
+                  className="settings-rss-toggle"
+                  checked={f.enabled}
+                  disabled={busy}
+                  onChange={() =>
+                    void persist(feeds.map((x) => (x.id === f.id ? { ...x, enabled: !x.enabled } : x)))
+                  }
+                >
+                  <b>{f.name}</b>
+                </Checkbox>
+                <span className="settings-rss-url">{f.url}</span>
+                <button
+                  type="button"
+                  className="jf-del-icon"
+                  disabled={busy}
+                  aria-label={t("news.modal.deleteFeedAria", { name: f.name })}
+                  onClick={() => void persist(feeds.filter((x) => x.id !== f.id))}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </details>
   )
 }
@@ -110,13 +249,17 @@ export function SettingsPage({
   const assistantEnabledCount = Number(prefs.suggest) + Number(prefs.useMethods)
   const startLabel = t(START_LABEL_KEYS[prefs.start])
   const localeLabel = t(LOCALE_LABEL_KEYS[prefs.locale])
+  const newsTranslateLabel = t(NEWS_TRANSLATE_LABEL_KEYS[prefs.newsTranslate])
 
   return (
-    <>
-      <header className="dashboard-title work-title">
-        <h1>{t("settings.title")}</h1>
+    <div className="wp-page settings-root">
+      <header className="wp-header work-title settings-header-row">
+        <div className="wp-title-group">
+          <h1>{t("settings.title")}</h1>
+          <span className="wp-subtitle">{t("settings.subtitle")}</span>
+        </div>
       </header>
-      <div className="work-scroll">
+      <div className="wp-scroll">
         <div className="settings-page">
           <div className="settings-accordion" aria-label={t("settings.title")}>
             <SettingsSection
@@ -184,14 +327,15 @@ export function SettingsPage({
               subtitle={t("settings.generalSubtitle")}
               status={
                 <span className="settings-status-pill">
-                  {startLabel} · {localeLabel}
+                  {startLabel} · {localeLabel} · {newsTranslateLabel}
                 </span>
               }
             >
               <div className="settings-group">
                 <label>
                   {t("settings.startPageLabel")}
-                  <select
+                  <Select
+                    size="md"
                     aria-label={t("settings.startPageLabel")}
                     value={prefs.start}
                     onChange={(e) => patch({ start: e.target.value as Preferences["start"] })}
@@ -201,11 +345,12 @@ export function SettingsPage({
                     <option value="journal">{t("settings.startJournal")}</option>
                     <option value="news">{t("settings.startNews")}</option>
                     <option value="methods">{t("settings.startMethods")}</option>
-                  </select>
+                  </Select>
                 </label>
                 <label>
                   {t("settings.languageLabel")}
-                  <select
+                  <Select
+                    size="md"
                     aria-label={t("settings.languageLabel")}
                     value={prefs.locale}
                     onChange={(e) => patch({ locale: e.target.value as LocalePref })}
@@ -213,8 +358,31 @@ export function SettingsPage({
                     <option value="system">{t("settings.languageSystem")}</option>
                     <option value="zh-CN">{t("settings.languageZh")}</option>
                     <option value="en">{t("settings.languageEn")}</option>
-                  </select>
+                  </Select>
                 </label>
+                <div>
+                  <div>
+                    <label htmlFor="news-translate-mode">{t("settings.newsTranslateLabel")}</label>
+                    <p>
+                      {prefs.newsTranslate === "ai"
+                        ? t("settings.newsTranslateAiHint")
+                        : prefs.newsTranslate === "macos"
+                          ? t("settings.newsTranslateMacosHint")
+                          : t("settings.newsTranslateOffHint")}
+                    </p>
+                  </div>
+                  <Select
+                    size="md"
+                    id="news-translate-mode"
+                    aria-label={t("settings.newsTranslateLabel")}
+                    value={prefs.newsTranslate}
+                    onChange={(e) => patch({ newsTranslate: e.target.value as NewsTranslateMode })}
+                  >
+                    <option value="ai">{t("settings.newsTranslateAiOption")}</option>
+                    <option value="macos">{t("settings.newsTranslateMacosOption")}</option>
+                    <option value="off">{t("settings.newsTranslateOffOption")}</option>
+                  </Select>
+                </div>
               </div>
             </SettingsSection>
 
@@ -255,45 +423,48 @@ export function SettingsPage({
                   httpId={providers.http?.id}
                   onKeysChanged={onKeysChanged}
                   footerSlot={
-                    (date || catalog.tools.some((tool) => tool.name === "reports")) && (
-                      <details
-                        className="settings-advanced-details"
-                        open={sourcesAdvancedOpen || Boolean(date)}
-                        onToggle={(event) => setSourcesAdvancedOpen(event.currentTarget.open)}
-                      >
-                        <summary className="settings-advanced-summary">
-                          <span>{t("settings.sourcesAdvanced")}</span>
-                          {date && (
-                            <span className="settings-status-pill is-warn">
-                              {t("settings.filingsCutoffBadge", { date })}
-                            </span>
-                          )}
-                        </summary>
-                        <div className="settings-group settings-filings-bar">
-                          <div>
+                    <>
+                      <CustomRssSection onChanged={onKeysChanged} notify={notify} />
+                      {(date || catalog.tools.some((tool) => tool.name === "reports")) && (
+                        <details
+                          className="settings-advanced-details"
+                          open={sourcesAdvancedOpen || Boolean(date)}
+                          onToggle={(event) => setSourcesAdvancedOpen(event.currentTarget.open)}
+                        >
+                          <summary className="settings-advanced-summary">
+                            <span>{t("settings.sourcesAdvanced")}</span>
+                            {date && (
+                              <span className="settings-status-pill is-warn">
+                                {t("settings.filingsCutoffBadge", { date })}
+                              </span>
+                            )}
+                          </summary>
+                          <div className="settings-group settings-filings-bar">
                             <div>
-                              <label htmlFor="filings-date">{t("settings.filingsDateLabel")}</label>
-                              <p>{t("settings.filingsDateDesc")}</p>
-                            </div>
-                            <div className="filings-date">
-                              <Input
-                                id="filings-date"
-                                size="small"
-                                type="date"
-                                max={today}
-                                value={date || today}
-                                onChange={(event) => setDate(event.target.value)}
-                              />
-                              {date && (
-                                <Button size="small" variant="tertiary" onClick={() => setDate("")}>
-                                  {t("common.latest")}
-                                </Button>
-                              )}
+                              <div>
+                                <label htmlFor="filings-date">{t("settings.filingsDateLabel")}</label>
+                                <p>{t("settings.filingsDateDesc")}</p>
+                              </div>
+                              <div className="filings-date">
+                                <Input
+                                  id="filings-date"
+                                  size="small"
+                                  type="date"
+                                  max={today}
+                                  value={date || today}
+                                  onChange={(event) => setDate(event.target.value)}
+                                />
+                                {date && (
+                                  <Button size="small" variant="tertiary" onClick={() => setDate("")}>
+                                    {t("common.latest")}
+                                  </Button>
+                                )}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      </details>
-                    )
+                        </details>
+                      )}
+                    </>
                   }
                 />
               </div>
@@ -310,6 +481,6 @@ export function SettingsPage({
           </details>
         </div>
       </div>
-    </>
+    </div>
   )
 }

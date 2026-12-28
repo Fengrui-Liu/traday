@@ -12,6 +12,7 @@ import {
   NotebookPen,
   Pin,
   Sparkles,
+  SquarePen,
   X,
 } from "lucide-react"
 import brandMark from "../../../../../assets/brand/brand-mark-small.svg"
@@ -46,6 +47,39 @@ function ModelLabel({ name }: { name: string }) {
     <>
       <span hidden ref={anchor} />
       {title ? createPortal(label, title) : label}
+    </>
+  )
+}
+
+function NewChatAction({ onClick }: { onClick: () => void }) {
+  const { t } = useTranslation()
+  const { layout } = useLayoutContext()
+  const anchor = useRef<HTMLSpanElement>(null)
+  const [actions, setActions] = useState<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    const panel = anchor.current?.closest(".openui-agent-thread-chat-panel")
+    setActions(
+      layout === "mobile"
+        ? (panel?.querySelector<HTMLElement>(".openui-agent-mobile-header-actions") ?? null)
+        : null,
+    )
+  }, [layout])
+  const button = (
+    <IconButton
+      size="small"
+      variant="tertiary"
+      className="assistant-new-chat"
+      icon={<SquarePen size={16} />}
+      aria-label={t("nav.newChat")}
+      aria-keyshortcuts="Shift+Meta+N"
+      title={t("nav.newChatTitle")}
+      onClick={onClick}
+    />
+  )
+  return (
+    <>
+      <span hidden ref={anchor} />
+      {actions ? createPortal(button, actions) : button}
     </>
   )
 }
@@ -327,6 +361,7 @@ export function Chat(props: ChatProps) {
               <AgentInterface.ThreadHeader
                 showChatTitle={false}
                 start={model && <ModelLabel name={model.name} />}
+                end={<NewChatAction onClick={props.newChat} />}
               />
               <AgentInterface.Welcome
                 title={t("chat.welcomeTitle")}

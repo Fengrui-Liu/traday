@@ -184,7 +184,7 @@ fn next_poll(data: &Value, last: NaiveDate, now: chrono::DateTime<Utc>) -> i64 {
         return close_at(today);
     }
     // No new bars on a holiday, delayed release or trading halt.
-    now.timestamp() + 3600
+    now.timestamp() + 7200
 }
 
 fn url_encode_symbol(symbol: &str) -> String {
@@ -219,17 +219,11 @@ impl Sources {
         let encoded = url_encode_symbol(symbol);
         let url =
             format!("https://{HOST}/v8/finance/chart/{encoded}?{range}&interval=1d&events=splits");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Mozilla/5.0 traday")
-            .build()
-            .map_err(|_| "无法创建行情连接")?;
         let (data, stamp) = self
             .download(
                 epoch,
                 HOST,
-                client.get(url),
+                self.http_yahoo.get(url),
                 &Stamp::default(),
                 3600,
                 2_000_000,
@@ -258,6 +252,28 @@ impl Sources {
                 let yahoo_enabled = self.source_enabled("yahoo", epoch)?;
                 let stooq_enabled = self.source_enabled("stooq", epoch)?;
                 if yahoo_enabled {
+                    // If Yahoo is cooling down after a failure/429 and Stooq already has a fresh
+                    // fallback copy, serve Stooq directly instead of waiting on Yahoo again.
+                    if stooq_enabled && self.warehouse.in_backoff(HOST) {
+                        if let Some(fallback_sym) = stooq::fallback_symbol(&canonical) {
+                            let stooq_fresh = self
+                                .warehouse
+                                .stamp(&format!("stooq/{canonical}"))
+                                .is_ok_and(|s| s.fresh());
+                            if stooq_fresh {
+                                if let Ok(hist) = stooq::sync_into_stock_daily(
+                                    self,
+                                    &canonical,
+                                    &fallback_sym,
+                                    epoch,
+                                )
+                                .await
+                                {
+                                    return Ok(hist);
+                                }
+                            }
+                        }
+                    }
                     match self.sync_yahoo_history(&canonical, epoch).await {
                         Ok(hist) => Ok(hist),
                         Err(yahoo_err) => {
@@ -320,9 +336,24 @@ impl Sources {
             } else {
                 last.map(|d| next_weekday(d + Days::new(1)))
             };
-            // A manual clock change or an expired cursor cannot produce an
-            // inverted date range during a weekend or before a session closes.
-            if start.is_some_and(|day| day > now.date_naive()) {
+            // A manual clock change or an expired cursor cannot produce an inverted
+            // range during a weekend or before the current US session could close
+            // (even an early close is at 1pm ET = ~3h before normal close_at).
+            if let Some(day) = start.filter(|&day| {
+                day > now.date_naive()
+                    || (day == now.date_naive() && now.timestamp() < close_at(day) - 4 * 3600)
+            }) {
+                let next_due = if day > now.date_naive() {
+                    close_at(day)
+                } else {
+                    (close_at(day) - 3 * 3600).max(now.timestamp() + 600)
+                };
+                let mut current_stamp = w.stamp(&key)?;
+                if current_stamp.observed.is_empty() {
+                    current_stamp.observed = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                }
+                current_stamp.next_check = next_due;
+                w.with(|c| current_stamp.save(c, &key))?;
                 return self.local_bars_for_source(symbol, since, Some("yahoo"));
             }
             let (mut data, mut stamp) = self.bars(symbol, start, epoch).await?;
@@ -347,7 +378,11 @@ impl Sources {
                 .ok_or("缺少已收盘日线")?;
             stamp.next_check = next_poll(&data, newest, now);
             self.access(epoch)?;
-            w.with(|c| {
+            let sym_owned = symbol.to_owned();
+            let key_owned = key.clone();
+            let backfill_owned = backfill_key.clone();
+            let mark_backfill = needs_backfill || start.is_none();
+            w.with_blocking(move |c| {
                 let tx = c.transaction()?;
                 {
                     let mut insert = tx.prepare(
@@ -365,10 +400,10 @@ impl Sources {
                     )?;
                     for (date, bar) in bars {
                         insert.execute(params![
-                            symbol,
+                            &sym_owned,
                             date,
                             bar.close,
-                            stamp.observed,
+                            &stamp.observed,
                             bar.open,
                             bar.high,
                             bar.low,
@@ -376,17 +411,18 @@ impl Sources {
                         ])?;
                     }
                 }
-                stamp.save(&tx, &key)?;
-                if needs_backfill || start.is_none() {
+                stamp.save(&tx, &key_owned)?;
+                if mark_backfill {
                     let marker = Stamp {
                         observed: stamp.observed.clone(),
                         next_check: i64::MAX / 2,
                         ..Default::default()
                     };
-                    marker.save(&tx, &backfill_key)?;
+                    marker.save(&tx, &backfill_owned)?;
                 }
                 tx.commit()
-            })?;
+            })
+            .await?;
         }
         self.local_bars_for_source(symbol, since, Some("yahoo"))
     }

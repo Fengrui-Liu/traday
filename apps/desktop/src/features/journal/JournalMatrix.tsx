@@ -12,6 +12,7 @@ import {
   Search,
   Sparkles,
 } from "lucide-react"
+import { Select } from "../../components/Controls"
 import {
   cellKey,
   formatDateSlash,
@@ -199,72 +200,30 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
   }
 
   return (
-    <div className="jm-root">
-      {/* Unified Filter Bar (matching finalized Stitch QuantMatrix) */}
-      <header className="jm-toolbar" aria-label={t("journal.matrix.toolbarAria")}>
-        <label className="jm-search">
-          <Search size={14} />
-          <input
-            type="search"
-            value={filters.query}
-            onChange={(e) => setFilters((f) => ({ ...f, query: e.target.value }))}
-            placeholder={t("journal.matrix.searchPlaceholder")}
-            aria-label={t("journal.matrix.searchAria")}
-          />
-        </label>
-
-        <div className="jm-date-range" title={t("journal.matrix.dateRangeTitle")}>
-          <Calendar size={13} />
-          <input
-            type="date"
-            aria-label={t("journal.matrix.fromDate")}
-            value={filters.fromDate}
-            onChange={(e) => setFilters((f) => ({ ...f, fromDate: e.target.value }))}
-          />
-          <span className="jm-range-sep">~</span>
-          <input
-            type="date"
-            aria-label={t("journal.matrix.toDate")}
-            value={filters.toDate}
-            onChange={(e) => setFilters((f) => ({ ...f, toDate: e.target.value }))}
-          />
+    <div className="wp-page jm-root">
+      {/* Row 1: Unified Workspace Title & Primary Actions */}
+      <header className="wp-header">
+        <div className="wp-title-group">
+          <h1>{t("nav.journal")}</h1>
+          {!isEmpty && (
+            <span className="wp-subtitle">
+              {t("journal.matrix.countsDate")} {matrix.dates.length}/{matrix.totalDates} ·{" "}
+              {t("journal.matrix.countsSymbol")} {matrix.columns.length}/{matrix.totalSymbols}
+            </span>
+          )}
         </div>
 
-        <select
-          className="jm-select"
-          aria-label={t("journal.matrix.sortAria")}
-          value={filters.sort}
-          onChange={(e) => setFilters((f) => ({ ...f, sort: e.target.value as typeof f.sort }))}
-        >
-          <option value="stance">{t("journal.matrix.sortStance")}</option>
-          <option value="recent">{t("journal.matrix.sortRecent")}</option>
-          <option value="symbol">{t("journal.matrix.sortSymbol")}</option>
-        </select>
-
-        <div className="jm-meta-counts">
-          {t("journal.matrix.countsDate")} <b>{matrix.dates.length}</b>/{matrix.totalDates} ·{" "}
-          {t("journal.matrix.countsSymbol")} <b>{matrix.columns.length}</b>/{matrix.totalSymbols}
-        </div>
-
-        <div className="jm-toolbar-actions">
-          <button
-            type="button"
-            className={"jm-chip-btn" + (filters.onlyReview ? " is-bronze" : "")}
-            onClick={() => setFilters((f) => ({ ...f, onlyReview: !f.onlyReview }))}
-          >
-            {t("journal.matrix.dueFilter")}
-            {matrix.dueCount > 0 ? ` · ${matrix.dueCount}` : ""}
-          </button>
-
-          <button
-            type="button"
-            className={"jm-chip-btn" + (hideWeight ? " is-bronze" : "")}
-            onClick={() => setHideWeight(!hideWeight)}
+        <div className="wp-actions">
+          <Button
+            size="small"
+            variant="secondary"
+            className={hideWeight ? "is-active" : undefined}
+            iconLeft={hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
             title={t("journal.matrix.hideWeightTitle")}
+            onClick={() => setHideWeight(!hideWeight)}
           >
-            {hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
-            <span>{hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeight")}</span>
-          </button>
+            {hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeight")}
+          </Button>
 
           <Button
             size="small"
@@ -277,7 +236,6 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
 
           <Button
             size="small"
-            className="jm-primary-btn"
             iconLeft={<Plus size={14} />}
             onClick={() => openNewEntry(selectedCell?.symbol ?? "")}
           >
@@ -285,6 +243,74 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
           </Button>
         </div>
       </header>
+
+      {/* Row 2: Unified Flush Scope, Date Range, Sort & Search Bar */}
+      <div className="wp-bar" aria-label={t("journal.matrix.toolbarAria")}>
+        <div className="wp-bar-left">
+          <div className="wp-bar-left" role="tablist" aria-label={t("journal.matrix.toolbarAria")}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!filters.onlyReview}
+              className={"wp-tab" + (!filters.onlyReview ? " is-active" : "")}
+              onClick={() => setFilters((f) => ({ ...f, onlyReview: false }))}
+            >
+              {t("common.all")} <span>{journal.bundle.entries.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={filters.onlyReview}
+              className={"wp-tab" + (filters.onlyReview ? " is-active" : "")}
+              onClick={() => setFilters((f) => ({ ...f, onlyReview: true }))}
+            >
+              {t("journal.matrix.dueFilter")} <span>{matrix.dueCount}</span>
+            </button>
+          </div>
+
+          <span className="wp-bar-sep" aria-hidden="true" />
+
+          <div className="jm-date-range" title={t("journal.matrix.dateRangeTitle")}>
+            <Calendar size={12.5} aria-hidden="true" />
+            <input
+              type="date"
+              aria-label={t("journal.matrix.fromDate")}
+              value={filters.fromDate}
+              onChange={(e) => setFilters((f) => ({ ...f, fromDate: e.target.value }))}
+            />
+            <span className="jm-range-sep">~</span>
+            <input
+              type="date"
+              aria-label={t("journal.matrix.toDate")}
+              value={filters.toDate}
+              onChange={(e) => setFilters((f) => ({ ...f, toDate: e.target.value }))}
+            />
+          </div>
+        </div>
+
+        <div className="wp-bar-tools">
+          <Select
+            aria-label={t("journal.matrix.sortAria")}
+            value={filters.sort}
+            onChange={(e) => setFilters((f) => ({ ...f, sort: e.target.value as typeof f.sort }))}
+          >
+            <option value="stance">{t("journal.matrix.sortStance")}</option>
+            <option value="recent">{t("journal.matrix.sortRecent")}</option>
+            <option value="symbol">{t("journal.matrix.sortSymbol")}</option>
+          </Select>
+
+          <label className="wp-search">
+            <Search size={12.5} aria-hidden="true" />
+            <input
+              type="search"
+              value={filters.query}
+              onChange={(e) => setFilters((f) => ({ ...f, query: e.target.value }))}
+              placeholder={t("journal.matrix.searchPlaceholder")}
+              aria-label={t("journal.matrix.searchAria")}
+            />
+          </label>
+        </div>
+      </div>
 
       {journal.error && (
         <div className="jm-inline-error" role="alert">

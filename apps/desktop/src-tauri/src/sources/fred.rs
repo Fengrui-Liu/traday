@@ -4,7 +4,7 @@ use chrono::{Months, NaiveDate};
 use rusqlite::params;
 
 const HOST: &str = "fred.stlouisfed.org";
-const CACHE_TTL: i64 = 21_600; // 6 hours
+const CACHE_TTL: i64 = 43_200; // 12 hours (daily/monthly/quarterly macro releases)
 
 #[derive(Clone, Copy)]
 struct SeriesMeta {
@@ -193,11 +193,23 @@ pub fn source() -> ConnectionSource {
                 |ctx, args: SeriesArgs| {
                     Box::pin(async move {
                         let ids = dedup_ids(args.series, 6)?;
-                        let mut data = Vec::with_capacity(ids.len());
-                        for id in &ids {
-                            let obs = sync_series(ctx.sources, id, ctx.epoch).await?;
-                            data.push((id.clone(), obs));
-                        }
+                        let futs = ids
+                            .iter()
+                            .map(|id| {
+                                let sources = ctx.sources;
+                                let epoch = ctx.epoch;
+                                let id = id.clone();
+                                Box::pin(async move {
+                                    let obs = sync_series(sources, &id, epoch).await?;
+                                    Ok((id, obs))
+                                })
+                                    as crate::warehouse::transport::BoxFuture<
+                                        '_,
+                                        Result<(String, BTreeMap<String, f64>)>,
+                                    >
+                            })
+                            .collect();
+                        let data = crate::warehouse::transport::try_join_all(futs).await?;
                         let cutoff = parse_cutoff(ctx.date)?;
                         let since = args.range.since(cutoff);
                         Ok(build_aligned(&data, since, cutoff))
@@ -216,13 +228,30 @@ pub fn source() -> ConnectionSource {
                     Box::pin(async move {
                         let ids = dedup_ids(args.series, 10)?;
                         let cutoff = parse_cutoff(ctx.date)?;
-                        let mut rows = Vec::with_capacity(ids.len());
+                        let futs = ids
+                            .iter()
+                            .map(|id| {
+                                let sources = ctx.sources;
+                                let epoch = ctx.epoch;
+                                let id = id.clone();
+                                Box::pin(async move {
+                                    let obs = sync_series(sources, &id, epoch).await?;
+                                    Ok((id, obs))
+                                })
+                                    as crate::warehouse::transport::BoxFuture<
+                                        '_,
+                                        Result<(String, BTreeMap<String, f64>)>,
+                                    >
+                            })
+                            .collect();
+                        let fetched = crate::warehouse::transport::try_join_all(futs).await?;
+                        let cutoff_s = cutoff.to_string();
+                        let mut rows = Vec::with_capacity(fetched.len());
                         let mut as_of = String::new();
-                        for id in &ids {
-                            let obs = sync_series(ctx.sources, id, ctx.epoch).await?;
+                        for (id, obs) in &fetched {
                             let filtered: Vec<(&String, &f64)> = obs
                                 .iter()
-                                .filter(|(d, _)| d.as_str() <= cutoff.to_string().as_str())
+                                .filter(|(d, _)| d.as_str() <= cutoff_s.as_str())
                                 .collect();
                             let Some(&(date, value)) = filtered.last() else {
                                 continue;
@@ -328,21 +357,61 @@ pub(crate) async fn sync_series(
     let _guard = w.lock(&key).await;
     let stamp = w.stamp(&key)?;
     if !stamp.fresh() {
-        let url = format!("https://{HOST}/graph/fredgraph.csv?id={series_id}");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("traday-desktop/0.1")
-            .build()
-            .map_err(|_| "无法创建 FRED 连接")?;
+        let now = Utc::now();
+        let today = now.date_naive();
+        let last_local: Option<NaiveDate> = w.with(|c| {
+            c.query_row(
+                "SELECT MAX(obs_date) FROM macro_series WHERE series_id=?1",
+                [series_id],
+                |r| r.get(0),
+            )
+        })?;
+        // Already have today's observation locally: skip HTTP and renew next_check.
+        if last_local.is_some_and(|d| d >= today) {
+            let renewed = crate::warehouse::Stamp {
+                observed: if stamp.observed.is_empty() {
+                    now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                } else {
+                    stamp.observed
+                },
+                next_check: now.timestamp() + CACHE_TTL,
+                ..stamp
+            };
+            w.with(|c| renewed.save(c, &key))?;
+            return read_local(w, series_id);
+        }
+        // Once full history is stored locally, fetch only the trailing 180-day overlap
+        // (capturing macro revisions) instead of re-downloading decades of daily CSV rows.
+        let (url, cond_stamp) = match last_local {
+            Some(latest) => {
+                let cosd = latest - chrono::Days::new(180);
+                (
+                    format!("https://{HOST}/graph/fredgraph.csv?id={series_id}&cosd={cosd}"),
+                    crate::warehouse::Stamp::default(),
+                )
+            }
+            None => (
+                format!("https://{HOST}/graph/fredgraph.csv?id={series_id}"),
+                stamp.clone(),
+            ),
+        };
         let (text, updated) = sources
-            .download_text(epoch, HOST, client.get(url), &stamp, CACHE_TTL, 8_000_000)
+            .download_text(
+                epoch,
+                HOST,
+                sources.http_app.get(url),
+                &cond_stamp,
+                CACHE_TTL,
+                8_000_000,
+            )
             .await
             .map_err(|e| format!("FRED · {series_id} · {e}"))?;
         if let Some(csv) = text {
             let parsed = parse_fred_csv(series_id, &csv)?;
             sources.access(epoch)?;
-            w.with(|c| {
+            let id_owned = series_id.to_owned();
+            let key_owned = key.clone();
+            w.with_blocking(move |c| {
                 let tx = c.transaction()?;
                 {
                     let mut stmt = tx.prepare(
@@ -353,12 +422,13 @@ pub(crate) async fn sync_series(
                          WHERE value!=excluded.value",
                     )?;
                     for (obs_date, val) in &parsed {
-                        stmt.execute(params![series_id, obs_date, val, updated.observed])?;
+                        stmt.execute(params![&id_owned, obs_date, val, &updated.observed])?;
                     }
                 }
-                updated.save(&tx, &key)?;
+                updated.save(&tx, &key_owned)?;
                 tx.commit()
-            })?;
+            })
+            .await?;
         } else {
             w.with(|c| updated.save(c, &key))?;
         }
@@ -447,5 +517,35 @@ mod tests {
         assert_eq!(validate_series_id("BAMLH0A0HYM2").unwrap(), "BAMLH0A0HYM2");
         assert!(validate_series_id("DGS10&foo=1").is_err());
         assert!(validate_series_id("../etc").is_err());
+    }
+
+    #[tokio::test]
+    async fn fred_skips_http_when_today_is_already_stored() {
+        let sources = Sources::default();
+        let today = Utc::now().date_naive().to_string();
+        sources
+            .warehouse
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO macro_series(series_id,obs_date,value,observed_at)
+                     VALUES('DGS10',?1,4.25,'2026-12-28T00:00:00Z')",
+                    [&today],
+                )?;
+                c.execute(
+                    "INSERT INTO _sync(resource,observed,next_check) VALUES('fred/DGS10','2026-12-27T00:00:00Z',0)",
+                    [],
+                )
+            })
+            .unwrap();
+        let map = sync_series(&sources, "DGS10", 0).await.unwrap();
+        assert_eq!(map[&today], 4.25);
+        assert!(sources.warehouse.stamp("fred/DGS10").unwrap().fresh());
+        assert_eq!(
+            sources
+                .warehouse
+                .requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

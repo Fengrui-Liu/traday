@@ -3,10 +3,103 @@ use super::*;
 use crate::sources::Sources;
 use reqwest::{header, RequestBuilder, StatusCode};
 use serde_json::Value;
-use std::time::Duration;
+use std::{
+    future::{poll_fn, Future},
+    pin::Pin,
+    task::Poll,
+    time::Duration,
+};
+
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Run borrowed async tasks concurrently while preserving result order and dropping
+/// completed tasks immediately so locks and permits are released as soon as possible.
+pub(crate) async fn try_join_all<'a, T, E>(
+    futures: Vec<BoxFuture<'a, std::result::Result<T, E>>>,
+) -> std::result::Result<Vec<T>, E> {
+    let mut active: Vec<_> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<T>> = (0..active.len()).map(|_| None).collect();
+    poll_fn(|cx| {
+        let mut pending = false;
+        for i in 0..active.len() {
+            if let Some(fut) = active[i].as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(Ok(val)) => {
+                        active[i] = None;
+                        results[i] = Some(val);
+                    }
+                    Poll::Ready(Err(err)) => {
+                        active.clear();
+                        return Poll::Ready(Err(err));
+                    }
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(std::mem::take(&mut results)
+                .into_iter()
+                .map(Option::unwrap)
+                .collect()))
+        }
+    })
+    .await
+}
+
+/// Run borrowed async tasks concurrently to completion while preserving result order.
+pub(crate) async fn join_all<'a, T>(futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
+    let mut active: Vec<_> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<T>> = (0..active.len()).map(|_| None).collect();
+    poll_fn(|cx| {
+        let mut pending = false;
+        for i in 0..active.len() {
+            if let Some(fut) = active[i].as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(val) => {
+                        active[i] = None;
+                        results[i] = Some(val);
+                    }
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(
+                std::mem::take(&mut results)
+                    .into_iter()
+                    .map(Option::unwrap)
+                    .collect(),
+            )
+        }
+    })
+    .await
+}
 
 fn sec_host(host: &str) -> bool {
     matches!(host, "www.sec.gov" | "data.sec.gov")
+}
+
+fn host_concurrency(host: &str) -> usize {
+    match host {
+        "data.sec.gov" | "www.sec.gov" | "finnhub.io" => 2,
+        _ => 3,
+    }
+}
+
+fn host_interval_ms(host: &str) -> i64 {
+    match host {
+        "data.sec.gov" => 200,
+        "www.sec.gov" => 250,
+        "query1.finance.yahoo.com" | "api.fiscaldata.treasury.gov" => 250,
+        "fred.stlouisfed.org" => 350,
+        "stooq.com" => 400,
+        "finnhub.io" => 1050,
+        _ => 500,
+    }
 }
 
 // Inspect only the beginning of an error page. Never surface or persist raw HTML.
@@ -112,15 +205,13 @@ impl Sources {
         max: usize,
     ) -> Result<(Option<Vec<u8>>, Stamp)> {
         let w = &self.warehouse;
-        let _gate = w.lock(&format!("http:{host}")).await;
+        let host_sem = w.host_semaphore(host, host_concurrency(host));
+        let _host_slot = host_sem
+            .acquire_owned()
+            .await
+            .map_err(|_| "主机下载队列已关闭")?;
         let _slot = w.downloads.acquire().await.map_err(|_| "下载队列已关闭")?;
-        let interval = match host {
-            "data.sec.gov" => 200,
-            "query1.finance.yahoo.com" | "api.fiscaldata.treasury.gov" => 300,
-            "fred.stlouisfed.org" => 500,
-            "finnhub.io" => 1100,
-            _ => 1000,
-        };
+        let interval = host_interval_ms(host);
         // A deployment may configure a lower per-host daily allowance.
         let key = format!(
             "TRADAY_DAILY_LIMIT_{}",
@@ -130,15 +221,19 @@ impl Sources {
             .ok()
             .and_then(|n| n.parse::<i64>().ok())
             .filter(|n| *n >= 0);
-        loop {
-            if !self.access(epoch)? {
-                return Err("公开数据访问已关闭".into());
+        // Pace request starts per host without serializing full HTTP downloads.
+        {
+            let _pace = w.lock(&format!("http:{host}")).await;
+            loop {
+                if !self.access(epoch)? {
+                    return Err("公开数据访问已关闭".into());
+                }
+                let delay = w.reserve(host, Utc::now().timestamp_millis(), interval, quota)?;
+                if delay == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay.min(1500))).await;
             }
-            let delay = w.reserve(host, Utc::now().timestamp_millis(), interval, quota)?;
-            if delay == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(delay.min(1500))).await;
         }
         if let Some(etag) = &old.etag {
             req = req.header(header::IF_NONE_MATCH, etag)
@@ -467,5 +562,39 @@ mod tests {
             retry_seconds(Some("Wed, 21 Oct 2015 07:28:00 GMT"), 1445412470),
             Some(10)
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_join_helpers_preserve_order_and_short_circuit_errors() {
+        let futs: Vec<BoxFuture<'_, std::result::Result<usize, &'static str>>> = vec![
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(1)
+            }),
+            Box::pin(async { Ok(2) }),
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(3)
+            }),
+        ];
+        assert_eq!(try_join_all(futs).await.unwrap(), vec![1, 2, 3]);
+
+        let failing: Vec<BoxFuture<'_, std::result::Result<usize, &'static str>>> = vec![
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(1)
+            }),
+            Box::pin(async { Err("boom") }),
+        ];
+        assert_eq!(try_join_all(failing).await, Err("boom"));
+
+        let all: Vec<BoxFuture<'_, usize>> = vec![
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                10
+            }),
+            Box::pin(async { 20 }),
+        ];
+        assert_eq!(join_all(all).await, vec![10, 20]);
     }
 }

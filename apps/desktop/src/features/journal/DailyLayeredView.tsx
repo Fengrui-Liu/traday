@@ -43,79 +43,72 @@ export function DailyLayeredView({
   const reviewCount = entries.filter((e) => hasPendingReview(e, today)).length
 
   return (
-    <div className="jd-root">
-      <header className="jday-header">
-        <div className="jday-top-row">
-          <div className="jday-top-left">
-            <Button
-              size="small"
-              variant="secondary"
-              iconLeft={<ArrowLeft size={14} />}
-              onClick={journal.backToMatrix}
-            >
-              {t("journal.day.backMatrix")}
-            </Button>
-            <div className="jday-counters">
-              <span>
-                {t("journal.day.cntEvents")} <b>{day.sharedEvents.length}</b>
-              </span>
-              <span>
-                {t("journal.day.cntMacro")} <b>{day.macroJudgments.length}</b>
-              </span>
-              <span>
-                {t("journal.day.cntChanges")} <b>{entries.length}</b>
-              </span>
-              <span>
-                {t("journal.day.cntReview")} <b className="jday-bronze">{reviewCount}</b>
-              </span>
-            </div>
-          </div>
-
-          <div className="jday-top-right">
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={!olderDate}
-              iconLeft={<ChevronLeft size={13} />}
-              onClick={() => olderDate && journal.openDay(olderDate)}
-            >
-              {olderDate ? formatShortMonthDay(olderDate) : t("journal.day.older")}
-            </Button>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={!newerDate}
-              iconRight={<ChevronRight size={13} />}
-              onClick={() => newerDate && journal.openDay(newerDate)}
-            >
-              {newerDate ? formatShortMonthDay(newerDate) : t("common.latest")}
-            </Button>
-            <Button
-              size="small"
-              variant="secondary"
-              iconLeft={<Pencil size={13} />}
-              onClick={() => journal.setDayEditor({ ...day })}
-            >
-              {t("journal.day.editLayered")}
-            </Button>
-            <Button
-              size="small"
-              className="jm-primary-btn"
-              iconLeft={<MessageSquareText size={13} />}
-              onClick={askAssistant}
-            >
-              {t("journal.day.aiReviewToday")}
-            </Button>
-          </div>
+    <div className="wp-page jd-root">
+      <header className="wp-header">
+        <div className="wp-title-group jday-title-group">
+          <Button
+            size="small"
+            variant="secondary"
+            iconLeft={<ArrowLeft size={14} />}
+            onClick={journal.backToMatrix}
+          >
+            {t("journal.day.backMatrix")}
+          </Button>
+          <h1>{t("journal.day.title", { date: sessionDate })}</h1>
         </div>
 
-        <div className="jday-title-block">
-          <h1>{t("journal.day.title", { date: sessionDate })}</h1>
-          <p className="secondary">
-            {day.marketNote || day.headline || t("journal.day.fallbackNote", { count: entries.length })}
-          </p>
+        <div className="wp-actions">
+          <Button
+            size="small"
+            variant="secondary"
+            disabled={!olderDate}
+            iconLeft={<ChevronLeft size={13} />}
+            onClick={() => olderDate && journal.openDay(olderDate)}
+          >
+            {olderDate ? formatShortMonthDay(olderDate) : t("journal.day.older")}
+          </Button>
+          <Button
+            size="small"
+            variant="secondary"
+            disabled={!newerDate}
+            iconRight={<ChevronRight size={13} />}
+            onClick={() => newerDate && journal.openDay(newerDate)}
+          >
+            {newerDate ? formatShortMonthDay(newerDate) : t("common.latest")}
+          </Button>
+          <Button
+            size="small"
+            variant="secondary"
+            iconLeft={<Pencil size={13} />}
+            onClick={() => journal.setDayEditor({ ...day })}
+          >
+            {t("journal.day.editLayered")}
+          </Button>
+          <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
+            {t("journal.day.aiReviewToday")}
+          </Button>
         </div>
       </header>
+
+      <div className="wp-bar">
+        <p className="jday-note secondary">
+          {day.marketNote || day.headline || t("journal.day.fallbackNote", { count: entries.length })}
+        </p>
+        <div className="jday-counters">
+          <span>
+            {t("journal.day.cntEvents")} <b>{day.sharedEvents.length}</b>
+          </span>
+          <span>
+            {t("journal.day.cntMacro")} <b>{day.macroJudgments.length}</b>
+          </span>
+          <span>
+            {t("journal.day.cntChanges")} <b>{entries.length}</b>
+          </span>
+          <span>
+            {t("journal.day.cntReview")} <b className="jday-bronze">{reviewCount}</b>
+          </span>
+        </div>
+      </div>
 
       <div className="jd-scroll">
         {/* Section 1: Shared Upcoming Events */}

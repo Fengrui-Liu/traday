@@ -7,6 +7,7 @@ mod dashboards;
 mod design;
 mod http;
 mod mcp_bridge;
+mod translate;
 use crate::sources::Sources;
 use agent_tools::AgentTools;
 use codex::{Chat, Rpc};
@@ -25,6 +26,7 @@ use tokio::{
     sync::watch,
     time::{sleep_until, Instant},
 };
+pub use translate::Translator;
 
 pub type Result<T> = std::result::Result<T, String>;
 const CODEX_IDLE: Duration = Duration::from_secs(180);
@@ -185,11 +187,26 @@ pub async fn test_cli(provider: &str) -> Result<Value> {
     }))
 }
 fn strip_fences(text: &str) -> &str {
-    text.trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim()
+    let trimmed = text.trim();
+    if let Some(start) = trimmed.find("```json") {
+        let rest = &trimmed[start + 7..];
+        if let Some(end) = rest.find("```") {
+            return rest[..end].trim();
+        }
+    }
+    if let Some(start) = trimmed.find("```") {
+        let rest = &trimmed[start + 3..];
+        let body = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
+        if let Some(end) = body.find("```") {
+            return body[..end].trim();
+        }
+    }
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if open < close {
+            return trimmed[open..=close].trim();
+        }
+    }
+    trimmed
 }
 async fn write(stdin: &mut ChildStdin, msg: Value) -> Result<()> {
     tokio::time::timeout(CODEX_IDLE, stdin.write_all(format!("{msg}\n").as_bytes()))
@@ -278,6 +295,172 @@ fn codex_progress(event: &Value, thread: &str, turn: &str) -> bool {
         && event["method"]
             .as_str()
             .is_some_and(|m| m.starts_with("item/") || m == "thread/tokenUsage/updated")
+}
+
+fn codex_turn_error(turn: &Value) -> String {
+    let status = turn["status"].as_str().unwrap_or("unknown");
+    let detail = turn["error"]["message"]
+        .as_str()
+        .or_else(|| turn["error"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match detail {
+        Some(msg) => format!("Codex 未完成本轮请求（{status}）：{msg}"),
+        None => format!("Codex 未完成本轮请求 · {status}"),
+    }
+}
+
+async fn codex_structured_tool<T: serde::de::DeserializeOwned>(
+    tool_name: &str,
+    tool_desc: &str,
+    system: &str,
+    prompt: &str,
+    schema: Value,
+    stop: &mut watch::Receiver<bool>,
+    invalid_msg: &str,
+) -> Result<T> {
+    let mut rpc = tokio::select! {
+        biased;
+        _ = stop.changed() => return Err("已停止".into()),
+        rpc = Rpc::open() => rpc?,
+    };
+    let tool_system = format!(
+        "{system}\n请直接调用 `{tool_name}` 工具提交最终结构化结果（参数必须严格符合 schema），不要调用其他工具，提交成功后再简短确认。"
+    );
+    let dynamic_tools = json!([{
+        "type": "function",
+        "name": tool_name,
+        "description": tool_desc,
+        "inputSchema": schema,
+        "deferLoading": false
+    }]);
+    let open = async {
+        let params = CodexSession::Isolated.params(&tool_system, dynamic_tools, None);
+        let result = rpc.request("thread/start", params).await?;
+        let thread = result["thread"]["id"]
+            .as_str()
+            .ok_or("无法打开 Codex 会话")?
+            .to_owned();
+        if result["thread"]["status"]["type"] == "active" {
+            return Err("此对话正在生成回复，请稍后再试".into());
+        }
+        let turn_params = json!({"threadId": thread, "input": [{"type": "text", "text": prompt}]});
+        let result = rpc.request("turn/start", turn_params).await?;
+        let turn = result["turn"]["id"]
+            .as_str()
+            .ok_or("Codex 未确认本轮请求")?
+            .to_owned();
+        Ok::<_, String>((thread, turn))
+    };
+    let (thread, turn) = tokio::select! {
+        biased;
+        _ = stop.changed() => return Err("已停止".into()),
+        result = open => result?,
+    };
+    let (stdin, lines) = (&mut rpc.stdin, &mut rpc.lines);
+    let mut submitted: Option<T> = None;
+    let mut body = String::new();
+    let mut commentary = String::new();
+    let mut deadline = Instant::now() + CODEX_IDLE;
+    loop {
+        let line = tokio::select! {
+            biased;
+            _ = stop.changed() => {
+                if !turn.is_empty() {
+                    let _ = write(stdin, json!({"method":"turn/interrupt","id":99,"params":{"threadId":thread,"turnId":turn}})).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), lines.next_line()).await;
+                }
+                return Err("已停止".into());
+            }
+            _ = sleep_until(deadline) => return Err("Codex 响应超时".into()),
+            line = lines.next_line() => line.map_err(|_| "Codex 读取失败")?.ok_or("Codex 意外退出，请检查版本和登录状态")?
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if codex_progress(&v, &thread, &turn) {
+            deadline = Instant::now() + CODEX_IDLE;
+        }
+        if v.get("id").is_some() && v.get("method").is_some() {
+            let p = &v["params"];
+            if v["method"] == "item/tool/call"
+                && p["threadId"] == thread
+                && p["turnId"] == turn
+                && p["namespace"].is_null()
+            {
+                let called = p["tool"].as_str().unwrap_or_default();
+                let outcome = if called == tool_name {
+                    let args = match &p["arguments"] {
+                        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                        value => value.clone(),
+                    };
+                    match serde_json::from_value::<T>(args) {
+                        Ok(val) => {
+                            submitted = Some(val);
+                            agent_tools::Outcome {
+                                success: true,
+                                data: json!({"accepted": true}),
+                            }
+                        }
+                        Err(err) => agent_tools::Outcome {
+                            success: false,
+                            data: json!({"error": format!("参数校验失败，请修正后重新调用 {tool_name}：{err}")}),
+                        },
+                    }
+                } else {
+                    agent_tools::Outcome {
+                        success: false,
+                        data: json!({"error": format!("只允许调用 {tool_name} 工具")}),
+                    }
+                };
+                write(
+                    stdin,
+                    json!({
+                        "id": v["id"],
+                        "result": outcome.codex(p["supportedResultFormat"] == "structuredContent")
+                    }),
+                )
+                .await?;
+                deadline = Instant::now() + CODEX_IDLE;
+            } else {
+                write(stdin, unavailable_request(&v)).await?;
+            }
+            continue;
+        }
+        let p = &v["params"];
+        if p["threadId"] != thread {
+            continue;
+        }
+        match v["method"].as_str() {
+            Some("item/started")
+                if p["turnId"] == turn
+                    && p["item"]["type"] == "agentMessage"
+                    && p["item"]["phase"] == "commentary" =>
+            {
+                commentary = p["item"]["id"].as_str().unwrap_or_default().to_owned();
+            }
+            Some("item/completed")
+                if p["turnId"] == turn
+                    && p["item"]["type"] == "agentMessage"
+                    && p["item"]["phase"] != "commentary"
+                    && p["item"]["id"].as_str() != Some(commentary.as_str()) =>
+            {
+                body = p["item"]["text"].as_str().unwrap_or_default().into();
+            }
+            Some("turn/completed") if p["turn"]["id"] == turn => {
+                rpc.finish().await;
+                if let Some(val) = submitted {
+                    return Ok(val);
+                }
+                if p["turn"]["status"] != "completed" {
+                    return Err(codex_turn_error(&p["turn"]));
+                }
+                return serde_json::from_str::<T>(strip_fences(&body))
+                    .map_err(|_| invalid_msg.into());
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn codex(
@@ -436,7 +619,7 @@ async fn codex(
                     rpc.finish().await;
                     return Ok(body);
                 }
-                return Err(format!("Codex 未完成本轮请求 · {}", p["turn"]["status"]));
+                return Err(codex_turn_error(&p["turn"]));
             }
             _ => {}
         }

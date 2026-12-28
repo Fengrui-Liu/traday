@@ -1,216 +1,93 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef } from "react"
 import { useTranslation } from "react-i18next"
-import { Button, Input } from "@openuidev/react-ui"
+import { Button } from "@openuidev/react-ui"
 import {
   Bookmark,
   BookmarkCheck,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
+  Loader2,
   MessageSquarePlus,
   Newspaper,
   NotebookPen,
-  Plus,
   RefreshCw,
   Search,
-  Settings2,
-  Trash2,
 } from "lucide-react"
-import { Modal } from "../../components/Modal"
-import { filterStories, formatNewsTime, parseSymbolsInput, type CustomFeed, type NewsStory } from "./types"
+import { Checkbox } from "../../components/Controls"
+import {
+  buildPageList,
+  formatNewsClock,
+  formatNewsSource,
+  formatNewsTime,
+  storyNeedsTranslation,
+  type NewsStory,
+} from "./types"
 import { openExternalUrl } from "../../lib/ipc"
+import type { NewsTranslateMode } from "../settings/preferences"
 import type { NewsStore } from "./useNews"
-
-function NewsSourcesModal({
-  news,
-  openSettings,
-  close,
-  notify,
-}: {
-  news: NewsStore
-  openSettings: () => void
-  close: () => void
-  notify: (msg: string) => void
-}) {
-  const { t } = useTranslation()
-
-  const [feeds, setFeeds] = useState<CustomFeed[]>(news.status.feeds)
-  const [newName, setNewName] = useState("")
-  const [newUrl, setNewUrl] = useState("")
-  const [feedBusy, setFeedBusy] = useState(false)
-  const [feedErr, setFeedErr] = useState("")
-
-  useEffect(() => {
-    void news.refreshStatus()
-  }, [news.refreshStatus])
-
-  async function addFeed() {
-    if (!newName.trim() || !newUrl.trim()) return
-    setFeedBusy(true)
-    setFeedErr("")
-    try {
-      const next = [
-        ...feeds,
-        { id: crypto.randomUUID(), name: newName.trim(), url: newUrl.trim(), enabled: true },
-      ]
-      const saved = await news.updateFeeds(next)
-      setFeeds(saved)
-      setNewName("")
-      setNewUrl("")
-      notify(t("news.modal.feedAdded"))
-    } catch (e) {
-      setFeedErr(String(e))
-    } finally {
-      setFeedBusy(false)
-    }
-  }
-
-  async function persistFeeds(next: CustomFeed[]) {
-    setFeedBusy(true)
-    setFeedErr("")
-    try {
-      const saved = await news.updateFeeds(next)
-      setFeeds(saved)
-    } catch (e) {
-      setFeedErr(String(e))
-    } finally {
-      setFeedBusy(false)
-    }
-  }
-
-  return (
-    <Modal title={t("news.modal.title")} close={close} large>
-      <div className="nf-modal">
-        <section className="nf-sec">
-          <h3>{t("news.modal.builtinTitle")}</h3>
-          <p className="secondary">{t("news.modal.builtinDesc")}</p>
-        </section>
-
-        <section className="nf-sec">
-          <div className="nf-sec-head">
-            <h3>{t("news.modal.finnhubTitle")}</h3>
-            <span className={"jm-pill " + (news.status.finnhubConfigured ? "is-pine" : "is-neutral")}>
-              {news.status.finnhubConfigured ? news.status.finnhubHint : t("ai.notConfigured")}
-            </span>
-          </div>
-          <p className="secondary">{t("news.modal.finnhubDesc")}</p>
-          <div>
-            <Button
-              size="small"
-              variant="secondary"
-              onClick={() => {
-                close()
-                openSettings()
-              }}
-            >
-              {news.status.finnhubConfigured
-                ? t("news.modal.manageInSettings")
-                : t("news.modal.configureInSettings")}
-            </Button>
-          </div>
-        </section>
-
-        <section className="nf-sec">
-          <h3>{t("news.modal.customRssTitle")}</h3>
-          <p className="secondary">{t("news.modal.customRssDesc")}</p>
-          <div className="nf-add-row">
-            <Input
-              placeholder={t("news.modal.feedNamePlaceholder")}
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-            />
-            <Input
-              placeholder="https://example.com/rss.xml"
-              value={newUrl}
-              onChange={(e) => setNewUrl(e.target.value)}
-            />
-            <Button
-              size="small"
-              iconLeft={<Plus size={13} />}
-              disabled={feedBusy || !newName.trim() || !newUrl.trim()}
-              onClick={() => void addFeed()}
-            >
-              {t("common.add")}
-            </Button>
-          </div>
-          {feedErr && <p className="danger">{feedErr}</p>}
-
-          {feeds.length > 0 && (
-            <div className="nf-feed-list">
-              {feeds.map((f) => (
-                <div key={f.id} className="nf-feed-item">
-                  <label className="nf-feed-toggle">
-                    <input
-                      type="checkbox"
-                      checked={f.enabled}
-                      onChange={() =>
-                        void persistFeeds(
-                          feeds.map((x) => (x.id === f.id ? { ...x, enabled: !x.enabled } : x)),
-                        )
-                      }
-                    />
-                    <b>{f.name}</b>
-                  </label>
-                  <span className="nf-feed-url">{f.url}</span>
-                  <button
-                    type="button"
-                    className="jf-del-icon"
-                    aria-label={t("news.modal.deleteFeedAria", { name: f.name })}
-                    onClick={() => void persistFeeds(feeds.filter((x) => x.id !== f.id))}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <div className="actions">
-          <Button size="small" onClick={close}>
-            {t("common.done")}
-          </Button>
-        </div>
-      </div>
-    </Modal>
-  )
-}
 
 export function NewsPage({
   news,
-  journalSymbols,
   publicAccess,
+  translateMode,
+  onChangeTranslateMode,
   openSettings,
   askWithStory,
   addToJournal,
   notify,
 }: {
   news: NewsStore
-  journalSymbols: string[]
   publicAccess: boolean
+  translateMode: NewsTranslateMode
+  onChangeTranslateMode: (mode: NewsTranslateMode) => void
   openSettings: () => void
   askWithStory: (story: NewsStory) => void
   addToJournal: (story: NewsStory) => void
   notify: (msg: string) => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const resolvedLocale = i18n.language === "en" ? "en" : "zh-CN"
   const autoFetched = useRef(false)
+  const scrollRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (autoFetched.current || !publicAccess || news.batch || news.loading) return
     autoFetched.current = true
-    const initSyms = news.symbolsInput.trim() || journalSymbols.slice(0, 8).join(", ")
-    void news.refreshFeed(initSyms)
-  }, [publicAccess, news, journalSymbols])
+    void news.refreshFeed()
+  }, [publicAccess, news])
 
-  const stories = news.batch?.stories ?? []
+  const stories = news.filteredStories
   const saved = news.status.saved
-  const visible = useMemo(
-    () => filterStories(stories, saved, news.scope, news.query),
-    [stories, saved, news.scope, news.query],
+  const visible = news.visibleStories
+  const paged = news.pagedStories
+  const foreignOnPage = useMemo(
+    () => paged.filter((s) => storyNeedsTranslation(s, resolvedLocale)),
+    [paged, resolvedLocale],
   )
+  const untranslatedVisibleCount = useMemo(
+    () => foreignOnPage.filter((s) => !news.translations[s.id]).length,
+    [foreignOnPage, news.translations],
+  )
+  const pageTokens = useMemo(() => buildPageList(news.page, news.totalPages), [news.page, news.totalPages])
+
+  function goToPage(next: number) {
+    const clamped = Math.max(1, Math.min(next, news.totalPages))
+    if (clamped === news.page) return
+    news.setPage(clamped)
+    scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" })
+  }
 
   const tagTabs = useMemo(() => {
+    const allowedHoldings = new Set(news.includeHoldings ? news.holdingSymbols : [])
+    const allowedWatchlist = new Set(news.includeWatchlist ? news.watchlistSymbols : [])
     const counts = new Map<string, number>()
     for (const s of stories) {
       for (const sym of s.symbols) {
+        if (sym === "宏观") {
+          if (!news.includeMarket) continue
+        } else if (!allowedHoldings.has(sym) && !allowedWatchlist.has(sym)) {
+          continue
+        }
         counts.set(sym, (counts.get(sym) ?? 0) + 1)
       }
     }
@@ -219,7 +96,14 @@ export function NewsPage({
       if (b[0] === "宏观") return 1
       return b[1] - a[1]
     })
-  }, [stories])
+  }, [
+    stories,
+    news.includeMarket,
+    news.includeHoldings,
+    news.includeWatchlist,
+    news.holdingSymbols,
+    news.watchlistSymbols,
+  ])
 
   async function handleBookmark(story: NewsStory) {
     try {
@@ -239,12 +123,12 @@ export function NewsPage({
   }
 
   return (
-    <div className="nf-root">
-      {/* Header */}
-      <header className="nf-header">
-        <div className="nf-title-group">
+    <div className="wp-page nf-root">
+      {/* Row 1: Title + Translation & Refresh Controls */}
+      <header className="wp-header">
+        <div className="wp-title-group">
           <h1>{t("news.title")}</h1>
-          <span className="secondary">
+          <span className="wp-subtitle">
             {news.batch
               ? t("news.headerUpdated", {
                   sources: news.batch.sourcesUsed.join(" + ") || t("news.publicFeed"),
@@ -257,118 +141,142 @@ export function NewsPage({
           </span>
         </div>
 
-        <div className="nf-header-actions">
+        <div className="wp-actions">
+          <div className="wp-seg" role="group" aria-label={t("settings.newsTranslateLabel")}>
+            <button
+              type="button"
+              className={"wp-seg-btn" + (translateMode !== "off" && !news.allOriginal ? " is-active" : "")}
+              title={
+                translateMode === "off"
+                  ? t("settings.newsTranslateAiOption")
+                  : untranslatedVisibleCount > 0
+                    ? t("news.translateBtn")
+                    : t("settings.newsTranslateLabel")
+              }
+              onClick={() => {
+                if (translateMode === "off") {
+                  onChangeTranslateMode("ai")
+                  news.showAllOriginal(false)
+                } else if (news.allOriginal) {
+                  news.showAllOriginal(false)
+                  if (untranslatedVisibleCount > 0) news.translateNow()
+                } else if (untranslatedVisibleCount > 0 && !news.translating) {
+                  news.translateNow()
+                }
+              }}
+            >
+              {news.translating && <Loader2 size={11} className="nf-spin" aria-hidden="true" />}
+              <span>
+                {translateMode === "macos"
+                  ? t("news.translateEngineMacosShort")
+                  : t("settings.newsTranslateAiShort")}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={"wp-seg-btn" + (translateMode === "off" || news.allOriginal ? " is-surface" : "")}
+              onClick={() => news.showAllOriginal(true)}
+            >
+              {t("news.origLabel")}
+            </button>
+          </div>
           <Button
             size="small"
-            variant="secondary"
-            iconLeft={<Settings2 size={14} />}
-            onClick={() => news.setConfigOpen(true)}
-          >
-            {t("news.sourcesBtn")}
-            {news.status.finnhubConfigured ? " · Finnhub" : ""}
-          </Button>
-          <Button
-            size="small"
-            className="jm-primary-btn"
             disabled={news.loading || !publicAccess}
             iconLeft={<RefreshCw size={13} className={news.loading ? "nf-spin" : ""} />}
-            onClick={() => void news.refreshFeed()}
+            onClick={() => void news.refreshFeed({ force: true })}
           >
             {news.loading ? t("news.refreshing") : t("news.refreshBtn")}
           </Button>
         </div>
       </header>
 
-      {/* Query & Scope Bar */}
-      <div className="nf-toolbar">
-        <label className="nf-symbols-box" title={t("news.symbolsTitle")}>
-          <span className="nf-field-k">{t("news.symbolsLabel")}</span>
-          <input
-            type="text"
-            value={news.symbolsInput}
-            onChange={(e) => news.setSymbolsInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void news.refreshFeed()
-            }}
-            placeholder="NVDA, MU, LITE, TSM…"
-          />
-          {journalSymbols.length > 0 && (
-            <button
-              type="button"
-              className="nf-sync-btn"
-              title={t("news.syncJournalTitle")}
-              onClick={() => {
-                const next = journalSymbols.slice(0, 10).join(", ")
-                news.setSymbolsInput(next)
-                void news.refreshFeed(next)
-              }}
-            >
-              {t("news.syncJournal")}
-            </button>
-          )}
-        </label>
-
-        <label className="nf-check">
-          <input
-            type="checkbox"
-            checked={news.includeMarket}
-            onChange={(e) => news.setIncludeMarket(e.target.checked)}
-          />
-          <span>{t("news.macroMarket")}</span>
-        </label>
-
-        <select
-          className="jm-select"
-          aria-label={t("news.rangeAria")}
-          value={news.days}
-          onChange={(e) => news.setDays(Number(e.target.value))}
-        >
-          <option value={1}>{t("news.range1d")}</option>
-          <option value={3}>{t("news.range3d")}</option>
-          <option value={5}>{t("news.range5d")}</option>
-        </select>
-
-        <label className="jm-search nf-filter-search">
-          <Search size={13} />
-          <input
-            type="search"
-            value={news.query}
-            onChange={(e) => news.setQuery(e.target.value)}
-            placeholder={t("news.filterPlaceholder")}
-          />
-        </label>
-      </div>
-
-      {/* Category Pills */}
-      <div className="nf-pills" role="tablist" aria-label={t("news.scopeAria")}>
-        <button
-          type="button"
-          className={"nf-pill-tab" + (news.scope === "__all__" ? " is-active" : "")}
-          onClick={() => news.setScope("__all__")}
-        >
-          {t("common.all")} <span>{stories.length}</span>
-        </button>
-        <button
-          type="button"
-          className={"nf-pill-tab" + (news.scope === "__saved__" ? " is-active" : "")}
-          onClick={() => news.setScope("__saved__")}
-        >
-          {t("news.scopeSaved")} <span>{saved.length}</span>
-        </button>
-        {tagTabs.map(([tag, count]) => (
+      {/* Row 2: Unified Compact Scope + Dimension Filter + Search Strip */}
+      <div className="wp-bar">
+        <div className="wp-bar-left" role="tablist" aria-label={t("news.scopeAria")}>
           <button
-            key={tag}
             type="button"
-            className={"nf-pill-tab" + (news.scope === tag ? " is-active" : "")}
-            onClick={() => news.setScope(tag)}
+            className={"wp-tab" + (news.scope === "__all__" ? " is-active" : "")}
+            onClick={() => news.setScope("__all__")}
           >
-            {displayTag(tag)} <span>{count}</span>
+            {t("common.all")} <span>{stories.length}</span>
           </button>
-        ))}
+          <button
+            type="button"
+            className={"wp-tab" + (news.scope === "__saved__" ? " is-active" : "")}
+            onClick={() => news.setScope("__saved__")}
+          >
+            {t("news.scopeSaved")} <span>{saved.length}</span>
+          </button>
+          {tagTabs.map(([tag, count]) => (
+            <button
+              key={tag}
+              type="button"
+              className={"wp-tab" + (news.scope === tag ? " is-active" : "")}
+              onClick={() => news.setScope(tag)}
+            >
+              {displayTag(tag)} <span>{count}</span>
+            </button>
+          ))}
+
+          <span className="wp-bar-sep" aria-hidden="true" />
+
+          <Checkbox
+            className="nf-check-item"
+            checked={news.includeMarket}
+            onChange={(e) => news.toggleIncludeMarket(e.target.checked, publicAccess)}
+          >
+            <span>{t("news.macroMarket")}</span>
+          </Checkbox>
+
+          <Checkbox
+            className="nf-check-item"
+            title={
+              news.holdingSymbols.length > 0
+                ? t("news.holdingsTitle", { symbols: news.holdingSymbols.join(", ") })
+                : t("news.holdingsEmptyTitle")
+            }
+            checked={news.includeHoldings}
+            onChange={(e) => news.toggleIncludeHoldings(e.target.checked, publicAccess)}
+          >
+            <span>
+              {t("news.holdingsFilter")}
+              {news.holdingSymbols.length > 0 && <small>({news.holdingSymbols.length})</small>}
+            </span>
+          </Checkbox>
+
+          <Checkbox
+            className="nf-check-item"
+            title={
+              news.watchlistSymbols.length > 0
+                ? t("news.watchlistTitle", { symbols: news.watchlistSymbols.join(", ") })
+                : t("news.watchlistEmptyTitle")
+            }
+            checked={news.includeWatchlist}
+            onChange={(e) => news.toggleIncludeWatchlist(e.target.checked, publicAccess)}
+          >
+            <span>
+              {t("news.watchlistFilter")}
+              {news.watchlistSymbols.length > 0 && <small>({news.watchlistSymbols.length})</small>}
+            </span>
+          </Checkbox>
+        </div>
+
+        <div className="wp-bar-tools">
+          <label className="wp-search">
+            <Search size={12.5} aria-hidden="true" />
+            <input
+              type="search"
+              value={news.query}
+              onChange={(e) => news.setQuery(e.target.value)}
+              placeholder={t("news.filterPlaceholder")}
+            />
+          </label>
+        </div>
       </div>
 
       {!publicAccess && (
-        <div className="nf-banner">
+        <div className="wp-banner">
           <span>{t("news.publicOffBanner")}</span>
           <Button size="small" variant="secondary" onClick={openSettings}>
             {t("news.openSettings")}
@@ -377,28 +285,43 @@ export function NewsPage({
       )}
 
       {news.batch?.warning && (
-        <div className="nf-banner is-warn">
+        <div className="wp-banner is-warn">
           <span>{t("news.partialWarn", { warning: news.batch.warning })}</span>
+        </div>
+      )}
+
+      {translateMode !== "off" && news.translateWarning && (
+        <div className="wp-banner is-warn">
+          <span>{news.translateWarning}</span>
+          <div className="nf-banner-actions">
+            <Button size="small" variant="tertiary" onClick={news.retryTranslate}>
+              {t("common.retry")}
+            </Button>
+            <Button size="small" variant="secondary" onClick={openSettings}>
+              {t("news.translateSettingsBtn")}
+            </Button>
+          </div>
         </div>
       )}
 
       {news.error && (
         <div className="jm-inline-error" role="alert">
           <span>{news.error}</span>
-          <Button size="small" variant="tertiary" onClick={() => void news.refreshFeed()}>
+          <Button size="small" variant="tertiary" onClick={() => void news.refreshFeed({ force: true })}>
             {t("common.retry")}
           </Button>
         </div>
       )}
 
-      {/* Story List */}
-      <div className="nf-scroll">
+      {/* Full-Width Hairline Editorial Timeline Sheet */}
+      <div className="wp-scroll" ref={scrollRef}>
         {news.loading && visible.length === 0 ? (
           <div className="jm-empty-card">
             <Newspaper size={22} className="accent-ico" />
             <p className="secondary">
               {t("news.fetching", {
-                symbols: parseSymbolsInput(news.symbolsInput).join(", ") || t("news.macroMarket"),
+                symbols:
+                  [...news.holdingSymbols, ...news.watchlistSymbols].join(", ") || t("news.macroMarket"),
               })}
             </p>
           </div>
@@ -411,84 +334,181 @@ export function NewsPage({
             <p>{news.scope === "__saved__" ? t("news.emptySavedDesc") : t("news.emptyDesc")}</p>
             {publicAccess && news.scope !== "__saved__" && (
               <div className="jm-empty-actions">
-                <Button className="jm-primary-btn" onClick={() => void news.refreshFeed()}>
-                  {t("news.fetchNow")}
-                </Button>
+                <Button onClick={() => void news.refreshFeed({ force: true })}>{t("news.fetchNow")}</Button>
               </div>
             )}
           </div>
         ) : (
-          <div className="nf-list">
-            {visible.map((story) => {
+          <div className="nf-sheet" role="feed" aria-label={t("news.title")}>
+            {paged.map((story) => {
               const isQuoted = news.quoted.some((q) => q.id === story.id)
+              const translated = translateMode !== "off" ? news.translations[story.id] : undefined
+              const showingOriginal = !translated || (news.showOriginalIds[story.id] ?? news.allOriginal)
+              const displayTitle = showingOriginal ? story.title : translated.title
+              const displaySummary = showingOriginal ? story.summary : translated.summary
+              const src = formatNewsSource(story.publisher, story.provider)
+              const relTime = formatNewsTime(story.publishedAt)
+              const clock = formatNewsClock(story.publishedAt)
+              const tags = story.symbols.filter((sym) => sym !== "自定义源")
+
               return (
-                <article key={story.id} className={"nf-card" + (isQuoted ? " is-quoted" : "")}>
-                  <div className="nf-card-meta">
-                    <div className="nf-card-tags">
-                      {story.symbols.map((sym) => (
-                        <button
-                          key={sym}
-                          type="button"
-                          className={"jm-pill " + (sym === "宏观" ? "is-bronze" : "is-pine")}
-                          onClick={() => news.setScope(sym)}
-                        >
-                          {displayTag(sym)}
-                        </button>
-                      ))}
-                      <span className="nf-publisher">{story.publisher}</span>
-                      <span className="nf-provider">· {story.provider}</span>
+                <article key={story.id} className={"nf-row" + (isQuoted ? " is-quoted" : "")}>
+                  {/* Left Rail: Time + Macro/Stock Tags Below */}
+                  <div className="nf-row-rail">
+                    <div className="nf-rail-times">
+                      <time className="nf-rail-rel">{relTime || "—"}</time>
+                      {clock && <span className="nf-rail-clock">{clock}</span>}
                     </div>
-                    <time className="nf-time">{formatNewsTime(story.publishedAt)}</time>
+                    {tags.length > 0 && (
+                      <div className="nf-rail-tags">
+                        {tags.map((sym) => (
+                          <button
+                            key={sym}
+                            type="button"
+                            className={"jm-pill " + (sym === "宏观" ? "is-bronze" : "is-pine")}
+                            onClick={() => news.setScope(sym)}
+                          >
+                            {displayTag(sym)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
-                  <h2 className="nf-card-title">
-                    <button type="button" onClick={() => handleOpenLink(story.link)}>
-                      <span>{story.title}</span>
-                      <ExternalLink size={12} className="nf-title-ext" aria-hidden="true" />
-                    </button>
-                  </h2>
+                  {/* Right Content: D1 Editorial Row Style */}
+                  <div className="nf-row-main">
+                    <div className="nf-row-head">
+                      <div className="nf-row-source">
+                        <span className="nf-publisher">{src.primary}</span>
+                        {src.via && <span className="nf-provider">· {src.via}</span>}
+                      </div>
 
-                  {story.summary && <p className="nf-card-summary">{story.summary}</p>}
+                      <div className="nf-row-actions">
+                        <button
+                          type="button"
+                          className={"nf-ghost-act" + (isQuoted ? " is-active" : "")}
+                          onClick={() => askWithStory(story)}
+                        >
+                          <MessageSquarePlus size={12.5} aria-hidden="true" />
+                          <span>{isQuoted ? t("news.quotedBtn") : t("news.quoteBtn")}</span>
+                        </button>
 
-                  <div className="nf-card-actions">
-                    <button
-                      type="button"
-                      className={"nf-act-btn" + (isQuoted ? " is-active" : "")}
-                      onClick={() => askWithStory(story)}
-                    >
-                      <MessageSquarePlus size={13} />
-                      <span>{isQuoted ? t("news.quotedBtn") : t("news.quoteBtn")}</span>
-                    </button>
+                        <button type="button" className="nf-ghost-act" onClick={() => addToJournal(story)}>
+                          <NotebookPen size={12.5} aria-hidden="true" />
+                          <span>{t("news.addToJournal")}</span>
+                        </button>
 
-                    <button type="button" className="nf-act-btn" onClick={() => addToJournal(story)}>
-                      <NotebookPen size={13} />
-                      <span>{t("news.addToJournal")}</span>
-                    </button>
+                        <button
+                          type="button"
+                          className={"nf-ghost-act" + (story.saved ? " is-saved" : "")}
+                          onClick={() => void handleBookmark(story)}
+                        >
+                          {story.saved ? (
+                            <BookmarkCheck size={12.5} aria-hidden="true" />
+                          ) : (
+                            <Bookmark size={12.5} aria-hidden="true" />
+                          )}
+                          <span>{story.saved ? t("news.savedBtn") : t("news.saveBtn")}</span>
+                        </button>
 
-                    <button
-                      type="button"
-                      className={"nf-act-btn" + (story.saved ? " is-saved" : "")}
-                      onClick={() => void handleBookmark(story)}
-                    >
-                      {story.saved ? <BookmarkCheck size={13} /> : <Bookmark size={13} />}
-                      <span>{story.saved ? t("news.savedBtn") : t("news.saveBtn")}</span>
-                    </button>
+                        {translated && (
+                          <div
+                            className="wp-seg is-mini nf-row-seg"
+                            role="group"
+                            aria-label={t("news.showOriginalBtn")}
+                          >
+                            <button
+                              type="button"
+                              className={"wp-seg-btn" + (!showingOriginal ? " is-active" : "")}
+                              onClick={() => news.setStoryOriginal(story.id, false)}
+                            >
+                              {t("news.showTranslatedBtn")}
+                            </button>
+                            <button
+                              type="button"
+                              className={"wp-seg-btn" + (showingOriginal ? " is-surface" : "")}
+                              onClick={() => news.setStoryOriginal(story.id, true)}
+                            >
+                              {t("news.origLabel")}
+                            </button>
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          className="nf-ghost-act nf-ghost-link"
+                          title={t("news.openLink")}
+                          aria-label={t("news.openLink")}
+                          onClick={() => handleOpenLink(story.link)}
+                        >
+                          <ExternalLink size={12.5} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <h2 className="nf-row-title">
+                      <button type="button" onClick={() => handleOpenLink(story.link)}>
+                        {displayTitle}
+                      </button>
+                    </h2>
+
+                    {displaySummary && <p className="nf-row-summary">{displaySummary}</p>}
                   </div>
                 </article>
               )
             })}
+            {news.totalPages > 1 && (
+              <nav className="nf-pager" aria-label={t("news.pagerAria")}>
+                <span className="nf-pager-info">
+                  {t("news.pagerSummary", {
+                    start: (news.page - 1) * news.pageSize + 1,
+                    end: Math.min(news.page * news.pageSize, visible.length),
+                    total: visible.length,
+                  })}
+                </span>
+                <div className="nf-pager-controls">
+                  <button
+                    type="button"
+                    className="nf-pager-btn"
+                    disabled={news.page <= 1}
+                    onClick={() => goToPage(news.page - 1)}
+                  >
+                    <ChevronLeft size={13} aria-hidden="true" />
+                    <span>{t("news.pagerPrev")}</span>
+                  </button>
+                  {pageTokens.map((tok, idx) =>
+                    tok === "ellipsis" ? (
+                      <span key={`e-${idx}`} className="nf-pager-ellipsis" aria-hidden="true">
+                        …
+                      </span>
+                    ) : (
+                      <button
+                        key={tok}
+                        type="button"
+                        className={"nf-pager-num" + (tok === news.page ? " is-active" : "")}
+                        aria-label={t("news.pagerPageAria", { page: tok })}
+                        aria-current={tok === news.page ? "page" : undefined}
+                        onClick={() => goToPage(tok)}
+                      >
+                        {tok}
+                      </button>
+                    ),
+                  )}
+                  <button
+                    type="button"
+                    className="nf-pager-btn"
+                    disabled={news.page >= news.totalPages}
+                    onClick={() => goToPage(news.page + 1)}
+                  >
+                    <span>{t("news.pagerNext")}</span>
+                    <ChevronRight size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              </nav>
+            )}
           </div>
         )}
       </div>
-
-      {news.configOpen && (
-        <NewsSourcesModal
-          news={news}
-          openSettings={openSettings}
-          close={() => news.setConfigOpen(false)}
-          notify={notify}
-        />
-      )}
     </div>
   )
 }

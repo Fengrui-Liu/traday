@@ -12,10 +12,7 @@ use rusqlite::{named_params, params, OptionalExtension};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 fn example_symbols() -> Vec<String> {
     vec!["MU".into(), "NVDA".into()]
@@ -460,6 +457,9 @@ fn compare(
 }
 
 const INDEX: &str = "sec/issuer-index";
+const INDEX_TTL: i64 = 7 * 86_400; // 7 days (ticker <-> CIK map rarely changes)
+const FILINGS_TTL: i64 = 21_600; // 6 hours (quarterly/event filings)
+const FORM4_RETRY_TTL: i64 = 21_600; // 6 hours before retrying a failed Form 4 XML fetch
 fn parse_index(data: &Value) -> Result<BTreeMap<String, u32>> {
     let mut result = BTreeMap::new();
     for record in data.as_object().ok_or("sec.index")?.values() {
@@ -501,13 +501,13 @@ async fn sync_index(http: &reqwest::Client, s: &Sources, epoch: u64) -> Result<(
             "www.sec.gov",
             http.get("https://www.sec.gov/files/company_tickers.json"),
             &stamp,
-            86400,
+            INDEX_TTL,
             8 * 1024 * 1024,
         )
         .await?;
     let index = json.as_ref().map(parse_index).transpose()?;
     s.access(epoch)?;
-    w.with(|db| {
+    w.with_blocking(move |db| {
         let tx = db.transaction()?;
         if let Some(index) = index {
             tx.execute("DELETE FROM _sec_issuers", [])?;
@@ -519,6 +519,7 @@ async fn sync_index(http: &reqwest::Client, s: &Sources, epoch: u64) -> Result<(
         updated.save(&tx, INDEX)?;
         tx.commit()
     })
+    .await
 }
 
 pub(crate) struct Batch {
@@ -616,18 +617,9 @@ fn cached_batch(
 
 async fn refresh(sources: &Sources, epoch: u64, tickers: &[String]) -> Result<Vec<Company>> {
     use rusqlite::OptionalExtension;
-    let id = client_id(
-        &sources.connection_dir,
-        std::env::var("TRADAY_SEC_USER_AGENT").ok(),
-    )?;
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(22))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(id)
-        .build()
-        .map_err(|_| "error.secClient")?;
+    let http = sec_http_client(sources)?;
     sync_index(&http, sources, epoch).await?;
-    let mut companies = Vec::new();
+    let mut resolved = Vec::with_capacity(tickers.len());
     for symbol in tickers {
         let cik = sources
             .warehouse
@@ -640,8 +632,17 @@ async fn refresh(sources: &Sources, epoch: u64, tickers: &[String]) -> Result<Ve
                 .optional()
             })?
             .ok_or_else(|| format!("SEC EDGAR · {symbol} · CIK unavailable"))?;
-        companies.push(get(&http, sources, epoch, cik, symbol).await?);
+        resolved.push((symbol.as_str(), cik));
     }
+    let futs = resolved
+        .into_iter()
+        .map(|(symbol, cik)| {
+            let http = &http;
+            Box::pin(async move { get(http, sources, epoch, cik, symbol).await })
+                as crate::warehouse::transport::BoxFuture<'_, Result<Company>>
+        })
+        .collect();
+    let companies = crate::warehouse::transport::try_join_all(futs).await?;
     sources.access(epoch)?;
     Ok(companies)
 }
@@ -771,24 +772,25 @@ async fn get(
         if stamp.fresh() {
             return Ok(existing);
         }
-        // The submissions index is much smaller than companyfacts. Avoid the
-        // full snapshot when the latest report has already been imported.
-        let req = http.get(format!("https://{HOST}/submissions/CIK{cik:010}.json"));
-        let (manifest, _) = s
-            .download(epoch, HOST, req, &Stamp::default(), 3600, 4_000_000)
-            .await?;
-        let manifest = manifest.ok_or("error.secCatalog")?;
-        let recent = &manifest["filings"]["recent"];
-        let newest = recent["form"]
-            .as_array()
-            .and_then(|forms| {
-                forms
-                    .iter()
-                    .position(|x| matches!(x.as_str(), Some("10-K" | "10-Q" | "10-K/A" | "10-Q/A")))
-            })
-            .and_then(|i| recent["accessionNumber"][i].as_str());
-        if newest.is_some_and(|id| existing.filings.iter().any(|f| f.accession == id)) {
-            stamp.next_check = Utc::now().timestamp() + 3600;
+        // Share the conditional-GET submissions cache with filings list & insider trades.
+        // Avoid downloading the multi-MB companyfacts snapshot when the latest 10-K/10-Q
+        // accession has already been imported.
+        sync_submissions(http, s, epoch, cik, symbol).await?;
+        let newest: Option<String> = w.with(|db| {
+            db.query_row(
+                "SELECT accession FROM _sec_submissions
+                 WHERE symbol=?1 AND UPPER(form) IN ('10-K','10-Q','10-K/A','10-Q/A')
+                 ORDER BY filed_date DESC, accession DESC LIMIT 1",
+                [symbol],
+                |r| r.get(0),
+            )
+            .optional()
+        })?;
+        if newest
+            .as_deref()
+            .is_some_and(|id| existing.filings.iter().any(|f| f.accession == id))
+        {
+            stamp.next_check = Utc::now().timestamp() + FILINGS_TTL;
             w.with(|db| stamp.save(db, &key))?;
             return Ok(existing);
         }
@@ -797,7 +799,7 @@ async fn get(
         "https://{HOST}/api/xbrl/companyfacts/CIK{cik:010}.json"
     ));
     let (body, updated) = s
-        .download(epoch, HOST, req, &stamp, 3600, 24 * 1024 * 1024)
+        .download(epoch, HOST, req, &stamp, FILINGS_TTL, 24 * 1024 * 1024)
         .await
         .map_err(|e| {
             if e.starts_with("sec.") {
@@ -814,10 +816,13 @@ async fn get(
         .await
         .map_err(|_| "error.secParse")??;
     s.access(epoch)?;
-    w.with(|db| {
-        save(db, &key, symbol, &company, &updated)?;
-        read(db, symbol)
+    let key_owned = key.clone();
+    let sym_owned = symbol.to_owned();
+    w.with_blocking(move |db| {
+        save(db, &key_owned, &sym_owned, &company, &updated)?;
+        read(db, &sym_owned)
     })
+    .await
 }
 
 fn sec_http_client(sources: &Sources) -> Result<reqwest::Client> {
@@ -825,12 +830,7 @@ fn sec_http_client(sources: &Sources) -> Result<reqwest::Client> {
         &sources.connection_dir,
         std::env::var("TRADAY_SEC_USER_AGENT").ok(),
     )?;
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(22))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(id)
-        .build()
-        .map_err(|_| "error.secClient".into())
+    sources.sec_client(&id)
 }
 
 async fn resolve_cik(
@@ -944,7 +944,7 @@ async fn sync_submissions(
     }
     let req = http.get(format!("https://{HOST}/submissions/CIK{cik:010}.json"));
     let (body, updated) = sources
-        .download(epoch, HOST, req, &stamp, 3600, 6_000_000)
+        .download(epoch, HOST, req, &stamp, FILINGS_TTL, 6_000_000)
         .await
         .map_err(|e| {
             if e.starts_with("sec.") {
@@ -956,7 +956,9 @@ async fn sync_submissions(
     if let Some(manifest) = body {
         let rows = parse_submissions_json(symbol, cik, &manifest, &updated.observed)?;
         sources.access(epoch)?;
-        w.with(|db| {
+        let sym_owned = symbol.to_owned();
+        let key_owned = key.clone();
+        w.with_blocking(move |db| {
             let tx = db.transaction()?;
             {
                 let mut stmt = tx.prepare(
@@ -972,7 +974,7 @@ async fn sync_submissions(
                 )?;
                 for r in &rows {
                     stmt.execute(named_params! {
-                        ":symbol": r["symbol"].as_str().unwrap_or(symbol),
+                        ":symbol": r["symbol"].as_str().unwrap_or(&sym_owned),
                         ":accession": r["accession"].as_str().unwrap_or(""),
                         ":form": r["form"].as_str().unwrap_or(""),
                         ":filed_date": r["filed_date"].as_str().unwrap_or(""),
@@ -981,13 +983,14 @@ async fn sync_submissions(
                         ":items": r["items"].as_str().unwrap_or(""),
                         ":description": r["description"].as_str().unwrap_or(""),
                         ":doc_url": r["doc_url"].as_str().unwrap_or(""),
-                        ":observed_at": updated.observed,
+                        ":observed_at": &updated.observed,
                     })?;
                 }
             }
-            updated.save(&tx, &key)?;
+            updated.save(&tx, &key_owned)?;
             tx.commit()
-        })?;
+        })
+        .await?;
     } else {
         w.with(|db| updated.save(db, &key))?;
     }
@@ -1447,79 +1450,190 @@ async fn fetch_insider_trades(
     sync_submissions(&http, sources, epoch, cik, symbol).await?;
     let cutoff_s = cutoff.to_string();
 
+    let _insider_guard = sources
+        .warehouse
+        .lock(&format!("sec/insiders/{symbol}"))
+        .await;
+    let now_ts = Utc::now().timestamp();
     // Find up to 10 most recent Form 4 filings not yet parsed into _sec_insiders
+    // and not already marked processed (or cooling down after a transient error) in _sync.
     let pending: Vec<(String, String, String)> = sources.warehouse.with(|db| {
         let mut stmt = db.prepare(
             "SELECT s.accession, s.filed_date, s.primary_document
              FROM _sec_submissions s
              WHERE s.symbol=?1 AND s.form='4' AND s.filed_date<=?2
                AND NOT EXISTS(SELECT 1 FROM _sec_insiders i WHERE i.symbol=s.symbol AND i.accession=s.accession)
+               AND NOT EXISTS(
+                 SELECT 1 FROM _sync sy
+                 WHERE sy.resource = ('sec/form4/' || s.symbol || '/' || s.accession)
+                   AND sy.next_check > ?3
+               )
              ORDER BY s.filed_date DESC, s.accession DESC
              LIMIT 10",
         )?;
-        let rows = stmt.query_map(params![symbol, cutoff_s], |r| {
+        let rows = stmt.query_map(params![symbol, cutoff_s, now_ts], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
         rows.collect()
     })?;
 
-    for (accn, filed_date, primary_doc) in pending {
-        let raw_xml_name = strip_xslt_prefix(&primary_doc);
-        if !raw_xml_name.to_ascii_lowercase().ends_with(".xml") {
-            continue;
+    if !pending.is_empty() {
+        enum Form4Outcome {
+            Parsed {
+                accn: String,
+                filed_date: String,
+                txs: Vec<Value>,
+                observed: String,
+            },
+            PermanentSkip {
+                accn: String,
+                observed: String,
+            },
+            RetryLater {
+                accn: String,
+                observed: String,
+            },
+            CooldownSkip,
         }
-        let clean_accn = accn.replace('-', "");
-        let url =
-            format!("https://www.sec.gov/Archives/edgar/data/{cik}/{clean_accn}/{raw_xml_name}");
-        let Ok((Some(xml), stamp)) = sources
-            .download_text(
-                epoch,
-                "www.sec.gov",
-                http.get(url),
-                &Stamp::default(),
-                86400,
-                1_000_000,
-            )
-            .await
-        else {
-            continue;
-        };
-        let txs = parse_form4_xml(&xml);
+
+        let now_rfc3339 = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let futs = pending
+            .into_iter()
+            .map(|(accn, filed_date, primary_doc)| {
+                let http = &http;
+                let now_rfc3339 = now_rfc3339.clone();
+                Box::pin(async move {
+                    let raw_xml_name = strip_xslt_prefix(&primary_doc);
+                    if !raw_xml_name.to_ascii_lowercase().ends_with(".xml") {
+                        return Form4Outcome::PermanentSkip {
+                            accn,
+                            observed: now_rfc3339,
+                        };
+                    }
+                    let clean_accn = accn.replace('-', "");
+                    let url = format!(
+                        "https://www.sec.gov/Archives/edgar/data/{cik}/{clean_accn}/{raw_xml_name}"
+                    );
+                    match sources
+                        .download_text(
+                            epoch,
+                            "www.sec.gov",
+                            http.get(url),
+                            &Stamp::default(),
+                            86400,
+                            1_000_000,
+                        )
+                        .await
+                    {
+                        Ok((Some(xml), stamp)) => {
+                            let txs = parse_form4_xml(&xml);
+                            Form4Outcome::Parsed {
+                                accn,
+                                filed_date,
+                                txs,
+                                observed: stamp.observed,
+                            }
+                        }
+                        Ok((None, stamp)) => Form4Outcome::PermanentSkip {
+                            accn,
+                            observed: stamp.observed,
+                        },
+                        Err(e)
+                            if matches!(
+                                e.as_str(),
+                                "sec.rateLimited"
+                                    | "sec.cooldown"
+                                    | "sec.undeclared"
+                                    | "sec.forbidden"
+                            ) =>
+                        {
+                            Form4Outcome::CooldownSkip
+                        }
+                        Err(_) => Form4Outcome::RetryLater {
+                            accn,
+                            observed: now_rfc3339,
+                        },
+                    }
+                }) as crate::warehouse::transport::BoxFuture<'_, Form4Outcome>
+            })
+            .collect();
+        let outcomes = crate::warehouse::transport::join_all(futs).await;
         sources.access(epoch)?;
-        sources.warehouse.with(|db| {
-            let tx = db.transaction()?;
-            {
-                let mut stmt = tx.prepare(
-                    "INSERT OR REPLACE INTO _sec_insiders(
-                       symbol,accession,seq,filed_date,transaction_date,insider_name,insider_title,
-                       is_director,is_officer,transaction_code,shares,price,acquired_disposed,shares_after,observed_at
-                     ) VALUES(
-                       :symbol,:accession,:seq,:filed_date,:transaction_date,:insider_name,:insider_title,
-                       :is_director,:is_officer,:transaction_code,:shares,:price,:acquired_disposed,:shares_after,:observed_at
-                     )",
-                )?;
-                for (seq, item) in txs.iter().enumerate() {
-                    stmt.execute(named_params! {
-                        ":symbol": symbol,
-                        ":accession": accn,
-                        ":seq": seq as i64,
-                        ":filed_date": filed_date,
-                        ":transaction_date": item["transaction_date"].as_str().unwrap_or(""),
-                        ":insider_name": item["insider_name"].as_str().unwrap_or(""),
-                        ":insider_title": item["insider_title"].as_str().unwrap_or(""),
-                        ":is_director": item["is_director"].as_bool().unwrap_or(false) as i64,
-                        ":is_officer": item["is_officer"].as_bool().unwrap_or(false) as i64,
-                        ":transaction_code": item["transaction_code"].as_str().unwrap_or(""),
-                        ":shares": item["shares"].as_f64().unwrap_or(0.0),
-                        ":price": item["price"].as_f64(),
-                        ":acquired_disposed": item["acquired_disposed"].as_str().unwrap_or(""),
-                        ":shares_after": item["shares_after"].as_f64(),
-                        ":observed_at": stamp.observed,
-                    })?;
+        let sym_owned = symbol.to_owned();
+        let retry_until = Utc::now().timestamp() + FORM4_RETRY_TTL;
+        sources
+            .warehouse
+            .with_blocking(move |db| {
+                let tx = db.transaction()?;
+                {
+                    let mut stmt = tx.prepare(
+                        "INSERT OR REPLACE INTO _sec_insiders(
+                           symbol,accession,seq,filed_date,transaction_date,insider_name,insider_title,
+                           is_director,is_officer,transaction_code,shares,price,acquired_disposed,shares_after,observed_at
+                         ) VALUES(
+                           :symbol,:accession,:seq,:filed_date,:transaction_date,:insider_name,:insider_title,
+                           :is_director,:is_officer,:transaction_code,:shares,:price,:acquired_disposed,:shares_after,:observed_at
+                         )",
+                    )?;
+                    for outcome in outcomes {
+                        match outcome {
+                            Form4Outcome::Parsed {
+                                accn,
+                                filed_date,
+                                txs,
+                                observed,
+                            } => {
+                                for (seq, item) in txs.iter().enumerate() {
+                                    stmt.execute(named_params! {
+                                        ":symbol": &sym_owned,
+                                        ":accession": &accn,
+                                        ":seq": seq as i64,
+                                        ":filed_date": &filed_date,
+                                        ":transaction_date": item["transaction_date"].as_str().unwrap_or(""),
+                                        ":insider_name": item["insider_name"].as_str().unwrap_or(""),
+                                        ":insider_title": item["insider_title"].as_str().unwrap_or(""),
+                                        ":is_director": item["is_director"].as_bool().unwrap_or(false) as i64,
+                                        ":is_officer": item["is_officer"].as_bool().unwrap_or(false) as i64,
+                                        ":transaction_code": item["transaction_code"].as_str().unwrap_or(""),
+                                        ":shares": item["shares"].as_f64().unwrap_or(0.0),
+                                        ":price": item["price"].as_f64(),
+                                        ":acquired_disposed": item["acquired_disposed"].as_str().unwrap_or(""),
+                                        ":shares_after": item["shares_after"].as_f64(),
+                                        ":observed_at": &observed,
+                                    })?;
+                                }
+                                // Mark parsed Form 4 accessions permanently processed (Form 4s are
+                                // immutable), so derivative-only filings never re-download.
+                                let marker = Stamp {
+                                    observed,
+                                    next_check: i64::MAX / 2,
+                                    ..Default::default()
+                                };
+                                marker.save(&tx, &format!("sec/form4/{sym_owned}/{accn}"))?;
+                            }
+                            Form4Outcome::PermanentSkip { accn, observed } => {
+                                let marker = Stamp {
+                                    observed,
+                                    next_check: i64::MAX / 2,
+                                    ..Default::default()
+                                };
+                                marker.save(&tx, &format!("sec/form4/{sym_owned}/{accn}"))?;
+                            }
+                            Form4Outcome::RetryLater { accn, observed } => {
+                                let marker = Stamp {
+                                    observed,
+                                    next_check: retry_until,
+                                    ..Default::default()
+                                };
+                                marker.save(&tx, &format!("sec/form4/{sym_owned}/{accn}"))?;
+                            }
+                            Form4Outcome::CooldownSkip => {}
+                        }
+                    }
                 }
-            }
-            tx.commit()
-        })?;
+                tx.commit()
+            })
+            .await?;
     }
 
     sources.warehouse.with(|db| {
@@ -1979,5 +2093,90 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn insider_trades_skips_processed_form4_and_reports_reuses_fresh_submissions() {
+        let sources = Sources::default();
+        let fresh_stamp = Stamp {
+            observed: "2026-10-10T12:00:00Z".into(),
+            next_check: Utc::now().timestamp() + FILINGS_TTL,
+            ..Default::default()
+        };
+        let stale_stamp = Stamp {
+            observed: "2026-10-09T12:00:00Z".into(),
+            next_check: 0,
+            ..Default::default()
+        };
+        let company = parse(&facts()["723125"], MU).unwrap();
+        let latest_accn = company.filings.last().unwrap().accession.clone();
+        sources
+            .warehouse
+            .with(|db| {
+                db.execute("INSERT INTO _sec_issuers VALUES ('MU',?1)", [MU])?;
+                fresh_stamp.save(db, INDEX)?;
+                // Stale reports stamp + fresh submissions cache containing the latest 10-K/10-Q.
+                save(db, "sec/MU", "MU", &company, &stale_stamp)?;
+                fresh_stamp.save(db, "sec/submissions/MU")?;
+                db.execute(
+                    "INSERT INTO _sec_submissions(symbol,accession,form,filed_date,report_date,primary_document,items,description,doc_url,observed_at)
+                     VALUES('MU',?1,'10-K','2026-10-09','2026-09-03','mu.htm','','10-K','https://www.sec.gov/','2026-10-10T12:00:00Z')",
+                    [&latest_accn],
+                )?;
+                // One Form 4 already marked processed (derivative-only, 0 rows in _sec_insiders)
+                // and one non-XML Form 4 that should be marked permanently skipped without HTTP.
+                db.execute(
+                    "INSERT INTO _sec_submissions(symbol,accession,form,filed_date,report_date,primary_document,items,description,doc_url,observed_at)
+                     VALUES('MU','0000723125-26-000901','4','2026-10-08','2026-10-07','form4.xml','','4','https://www.sec.gov/','2026-10-10T12:00:00Z'),
+                           ('MU','0000723125-26-000902','4','2026-10-07','2026-10-06','form4.htm','','4','https://www.sec.gov/','2026-10-10T12:00:00Z')",
+                    [],
+                )?;
+                Stamp {
+                    observed: "2026-10-10T12:00:00Z".into(),
+                    next_check: i64::MAX / 2,
+                    ..Default::default()
+                }
+                .save(db, "sec/form4/MU/0000723125-26-000901")
+            })
+            .unwrap();
+
+        // Reports reuses fresh _sec_submissions without hitting network and refreshes sec/MU stamp.
+        let report = sources
+            .run(
+                Caller::Dashboard,
+                "reports",
+                json!({"connection":"sec","symbols":["MU"],"quarters":"4"}),
+                "2026-10-09",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report["rows"][3]["MU"], 86.76);
+        assert!(sources.warehouse.stamp("sec/MU").unwrap().fresh());
+
+        // Insider trades skips already-processed derivative-only Form 4 and marks non-XML skipped.
+        let insiders = sources
+            .run(
+                Caller::Dashboard,
+                "sec_insider_trades",
+                json!({"connection":"sec","symbol":"MU","limit":10}),
+                "2026-10-09",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(insiders["rows"], json!([]));
+        assert!(sources
+            .warehouse
+            .stamp("sec/form4/MU/0000723125-26-000902")
+            .unwrap()
+            .fresh());
+        assert_eq!(
+            sources
+                .warehouse
+                .requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

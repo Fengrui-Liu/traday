@@ -221,8 +221,18 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
     for t in &tables {
         match t.as_str() {
             "stock_daily" => {
-                for sym in &symbols {
-                    ctx.sources.history(sym, ctx.epoch).await?;
+                if !symbols.is_empty() {
+                    let futs = symbols
+                        .iter()
+                        .map(|sym| {
+                            let sources = ctx.sources;
+                            let epoch = ctx.epoch;
+                            let sym = sym.as_str();
+                            Box::pin(async move { sources.history(sym, epoch).await.map(|_| ()) })
+                                as crate::warehouse::transport::BoxFuture<'_, Result<()>>
+                        })
+                        .collect();
+                    crate::warehouse::transport::try_join_all(futs).await?;
                 }
             }
             "sec_filings" => {

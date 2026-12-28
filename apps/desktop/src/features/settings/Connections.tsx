@@ -4,6 +4,7 @@ import { Button, IconButton, Input, SwitchItem } from "@openuidev/react-ui"
 import { useContext, useEffect, useState, type ReactNode } from "react"
 import { AlertCircle, CheckCircle2, Database, KeyRound, Plug, Plus, RefreshCw, Trash2 } from "lucide-react"
 import { Modal } from "../../components/Modal"
+import { Checkbox } from "../../components/Controls"
 import { DataContext } from "../boards/Surface"
 import {
   authorizeMcp,
@@ -554,17 +555,10 @@ export function ConnectionsPanel({
                 >
                   <p>{t("conn.approvalHint")}</p>
                   {c.mcp.tools.map((tool) => (
-                    <label key={tool.name}>
-                      <span>
-                        <input
-                          type="checkbox"
-                          name="tool"
-                          value={tool.name}
-                          disabled={busy}
-                          defaultChecked={tool.approved}
-                        />{" "}
+                    <div key={tool.name} className="conn-tool-item">
+                      <Checkbox name="tool" value={tool.name} disabled={busy} defaultChecked={tool.approved}>
                         <code>{tool.remoteName}</code>
-                      </span>
+                      </Checkbox>
                       <small>{tool.description}</small>
                       <small>
                         {t("conn.params", {
@@ -573,7 +567,7 @@ export function ConnectionsPanel({
                             t("common.none"),
                         })}
                       </small>
-                    </label>
+                    </div>
                   ))}
                   <Button size="small" type="submit" disabled={busy}>
                     {t("conn.applyTools")}

@@ -193,13 +193,9 @@ export function AIRuntimeSetupModal({
                 {busy === "scan" ? t("ai.setup.scanning") : t("ai.setup.recheck")}
               </Button>
               {cliReady && (
-                <button
-                  type="button"
-                  className="ai-primary-btn"
-                  onClick={() => onSetDefaultCli(cliId, copy.title)}
-                >
+                <Button size="small" onClick={() => onSetDefaultCli(cliId, copy.title)}>
                   {t("ai.setDefault")}
-                </button>
+                </Button>
               )}
             </div>
           </div>
@@ -222,12 +218,12 @@ export function AIRuntimeSetupModal({
         </div>
 
         {isLocal && (
-          <div className="ai-preset-row" role="group" aria-label={t("ai.setup.localServiceGroup")}>
+          <div className="wp-seg" role="group" aria-label={t("ai.setup.localServiceGroup")}>
             {LOCAL_PRESETS.map((preset) => (
               <button
                 type="button"
                 key={preset.id}
-                className={`ai-preset-btn${localService === preset.id ? " is-active" : ""}`}
+                className={"wp-seg-btn" + (localService === preset.id ? " is-surface" : "")}
                 onClick={() => {
                   setLocalService(preset.id)
                   setBaseUrl(preset.endpoint)
@@ -337,9 +333,8 @@ export function AIRuntimeSetupModal({
                 {t("common.save")}
               </Button>
             )}
-            <button
-              type="button"
-              className="ai-primary-btn"
+            <Button
+              size="small"
               disabled={busy !== null || !baseUrl.trim() || !model.trim()}
               onClick={() => void handleSaveHttp(true)}
             >
@@ -348,7 +343,7 @@ export function AIRuntimeSetupModal({
                 : isDefault
                   ? t("ai.setup.saveConfig")
                   : t("ai.setup.saveAndDefault")}
-            </button>
+            </Button>
           </div>
         </div>
       </div>

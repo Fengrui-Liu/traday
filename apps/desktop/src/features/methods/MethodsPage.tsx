@@ -2,17 +2,7 @@ import { listMethods } from "../../lib/ipc/methods"
 import { tagsOf } from "../../lib/tags"
 import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
-import {
-  Button,
-  Input,
-  IconButton,
-  Tabs,
-  TabsList,
-  TabsTrigger,
-  TabsContent,
-  Tag,
-  TextArea,
-} from "@openuidev/react-ui"
+import { Button, Input, IconButton, TextArea } from "@openuidev/react-ui"
 import {
   BookOpen,
   History,
@@ -25,15 +15,9 @@ import {
   ListChecks,
   Quote,
 } from "lucide-react"
+import { Checkbox, Select } from "../../components/Controls"
 import { getResolvedLocale } from "../../lib/i18n"
-import {
-  fresh,
-  matchesMethod,
-  type Kind,
-  type Method,
-  type MethodLibrary,
-  type MethodEditorState,
-} from "./methods"
+import { fresh, matchesMethod, type Method, type MethodLibrary, type MethodEditorState } from "./methods"
 import { Modal } from "../../components/Modal"
 
 const icons = { profile: UserRound, rule: ListChecks, experience: BookOpen }
@@ -187,15 +171,14 @@ export function MethodEditor({
               </div>
             </>
           )}
-          <label className="method-enable-check">
-            <input
-              type="checkbox"
-              checked={enableOnSave}
-              disabled={library.busy}
-              onChange={(e) => setEnableOnSave(e.target.checked)}
-            />
+          <Checkbox
+            className="method-enable-check"
+            checked={enableOnSave}
+            disabled={library.busy}
+            onChange={(e) => setEnableOnSave(e.target.checked)}
+          >
             <span>{t("methods.editor.enableAfterSave")}</span>
-          </label>
+          </Checkbox>
           <p className="secondary">{t("methods.editor.enabledNote")}</p>
           {error && (
             <p role="alert" className="notice">
@@ -252,11 +235,9 @@ function Detail({
   return (
     <article className="method-detail">
       <div className="detail-top">
-        <Tag
-          variant={item.enabled ? "success" : "neutral"}
-          size="sm"
-          text={item.enabled ? t("common.enabled") : t("common.disabled")}
-        />
+        <span className={"jm-pill " + (item.enabled ? "is-pine" : "is-neutral")}>
+          {item.enabled ? t("common.enabled") : t("common.disabled")}
+        </span>
         <span className="secondary">
           {t("methods.version", { rev: item.revision })} · {formatDate(item)}
         </span>
@@ -294,7 +275,9 @@ function Detail({
         <div className="method-tags">
           {item.group && <strong>{item.group}</strong>}
           {item.tags.map((tg) => (
-            <Tag key={tg} text={tg} size="sm" />
+            <span key={tg} className="jm-pill is-neutral">
+              {tg}
+            </span>
           ))}
         </div>
       )}
@@ -417,26 +400,30 @@ export function MethodsPage({
   }, [active?.id])
   const Icon = icons[kind]
   const kindLabel = t(`methods.kind.${kind}`)
+  const enabledCount = group.filter((m) => m.enabled).length
+  const countsByKind = {
+    experience: items.filter((m) => m.kind === "experience").length,
+    rule: items.filter((m) => m.kind === "rule").length,
+    profile: items.filter((m) => m.kind === "profile").length,
+  }
+  const subtitle = profile
+    ? group[0]
+      ? group[0].enabled
+        ? t("common.enabled")
+        : t("common.disabled")
+      : t("methods.profileEmptyHeading")
+    : t("methods.enabledRatio", { enabled: enabledCount, total: group.length })
+
   return (
-    <>
-      <header className="dashboard-title work-title">
-        <div>
+    <div className="wp-page methods-page">
+      {/* Row 1: Unified Workspace Title & Primary CTA */}
+      <header className="wp-header work-title">
+        <div className="wp-title-group">
           <h1>{t("methods.title")}</h1>
-          {!profile && (
-            <label className="method-search">
-              <Search size={14} />
-              <Input
-                size="small"
-                aria-label={t("methods.searchAria")}
-                placeholder={t("methods.searchPlaceholder")}
-                value={term}
-                onChange={(e) => {
-                  search(e.target.value)
-                  refer(undefined)
-                }}
-              />
-            </label>
-          )}
+          <span className="wp-subtitle">{subtitle}</span>
+        </div>
+
+        <div className="wp-actions">
           {(!profile || !group.length) && (
             <Button
               size="small"
@@ -449,110 +436,138 @@ export function MethodsPage({
           )}
         </div>
       </header>
-      <div className="work-scroll methods-page">
-        <Tabs value={kind} onValueChange={(value) => library.select(value as Kind)}>
-          <TabsList aria-label={t("methods.categoryAria")}>
-            {(["experience", "rule", "profile"] as const).map((k) => (
-              <TabsTrigger key={k} value={k} text={t(`methods.kind.${k}`)} />
-            ))}
-          </TabsList>
-          <TabsContent key={kind} value={kind}>
-            {!canRead && (
-              <p className="secondary method-access">
-                {t("methods.autoReadOff")}
-                <Button size="extra-small" variant="tertiary" onClick={settings}>
-                  {t("nav.settings")}
-                </Button>
-              </p>
-            )}
-            {loading ? (
-              <p role="status">{t("common.loading")}</p>
-            ) : error ? (
-              <div className="notice" role="alert">
-                {error}{" "}
-                <Button size="small" onClick={() => void library.refresh()}>
-                  {t("common.retry")}
-                </Button>
-              </div>
-            ) : !group.length ? (
-              <div className="method-empty">
-                <Icon size={30} strokeWidth={1.5} />
-                <h2>
-                  {profile
-                    ? t("methods.profileEmptyHeading")
-                    : t("methods.emptyHeading", { kind: kindLabel })}
-                </h2>
-                <p>{t(`methods.empty.${kind}`)}</p>
-                <Button size="small" variant="secondary" onClick={ask} iconLeft={<Sparkles size={15} />}>
-                  {t("methods.chatWithAssistant")}
-                </Button>
-              </div>
-            ) : (
-              <div className={"method-layout" + (profile ? " single" : "")}>
-                {!profile && (
-                  <div className="method-index" ref={index}>
-                    <div className="method-count">
-                      <span>
-                        {t("methods.enabledRatio", {
-                          enabled: group.filter((m) => m.enabled).length,
-                          total: group.length,
-                        })}
-                      </span>
-                      <select
-                        aria-label={t("methods.filterAria")}
-                        value={filter}
-                        onChange={(e) => {
-                          filterBy(e.target.value)
-                          refer(undefined)
-                        }}
-                      >
-                        <option value="all">{t("common.all")}</option>
-                        <option value="enabled">{t("common.enabled")}</option>
-                        <option value="disabled">{t("common.disabled")}</option>
-                      </select>
-                    </div>
-                    {visible.map((m) => (
-                      <Button
-                        key={m.id}
-                        size="small"
-                        variant="tertiary"
-                        aria-pressed={active?.id === m.id}
-                        className="method-row"
-                        onClick={() => {
-                          library.setSelected(m.id)
-                          refer(undefined)
-                        }}
-                      >
-                        <span className="method-row-title">
-                          {m.enabled && <i />}
-                          {m.title}
-                        </span>
-                        <small>{[m.group, ...m.tags].filter(Boolean).join(" · ") || m.scope || m.body}</small>
-                      </Button>
-                    ))}
-                  </div>
-                )}
-                {active ? (
-                  <Detail
-                    key={active.id + "-" + active.revision}
-                    item={active}
-                    library={library}
-                    ask={ask}
-                    notify={notify}
-                  />
-                ) : (
-                  <div className="method-empty">
-                    <p>{t("methods.noMatch")}</p>
-                    <Button size="small" variant="secondary" onClick={() => library.select(kind)}>
-                      {t("methods.clearFilter")}
-                    </Button>
-                  </div>
-                )}
-              </div>
-            )}
-          </TabsContent>
-        </Tabs>
+
+      {/* Row 2: Unified Flush Category Tabs, Status Filter & Search Bar */}
+      <div className="wp-bar">
+        <div className="wp-bar-left" role="tablist" aria-label={t("methods.categoryAria")}>
+          {(["experience", "rule", "profile"] as const).map((k) => (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-label={t(`methods.kind.${k}`)}
+              aria-selected={kind === k}
+              className={"wp-tab" + (kind === k ? " is-active" : "")}
+              onClick={() => library.select(k)}
+            >
+              {t(`methods.kind.${k}`)}
+              {k !== "profile" && <span>{countsByKind[k]}</span>}
+            </button>
+          ))}
+        </div>
+
+        {!profile && (
+          <div className="wp-bar-tools">
+            <Select
+              aria-label={t("methods.filterAria")}
+              value={filter}
+              onChange={(e) => {
+                filterBy(e.target.value)
+                refer(undefined)
+              }}
+            >
+              <option value="all">{t("common.all")}</option>
+              <option value="enabled">{t("common.enabled")}</option>
+              <option value="disabled">{t("common.disabled")}</option>
+            </Select>
+
+            <label className="wp-search">
+              <Search size={12.5} aria-hidden="true" />
+              <input
+                type="search"
+                aria-label={t("methods.searchAria")}
+                placeholder={t("methods.searchPlaceholder")}
+                value={term}
+                onChange={(e) => {
+                  search(e.target.value)
+                  refer(undefined)
+                }}
+              />
+            </label>
+          </div>
+        )}
       </div>
-    </>
+
+      {!canRead && (
+        <div className="wp-banner">
+          <span>{t("methods.autoReadOff")}</span>
+          <Button size="small" variant="secondary" onClick={settings}>
+            {t("nav.settings")}
+          </Button>
+        </div>
+      )}
+
+      <div className="wp-scroll methods-scroll">
+        {loading ? (
+          <p role="status">{t("common.loading")}</p>
+        ) : error ? (
+          <div className="notice" role="alert">
+            {error}{" "}
+            <Button size="small" onClick={() => void library.refresh()}>
+              {t("common.retry")}
+            </Button>
+          </div>
+        ) : !group.length ? (
+          <div className="jm-empty-card">
+            <div className="jm-empty-icon">
+              <Icon size={20} strokeWidth={1.7} />
+            </div>
+            <h2>
+              {profile ? t("methods.profileEmptyHeading") : t("methods.emptyHeading", { kind: kindLabel })}
+            </h2>
+            <p>{t(`methods.empty.${kind}`)}</p>
+            <div className="jm-empty-actions">
+              <Button size="small" variant="secondary" onClick={ask} iconLeft={<Sparkles size={14} />}>
+                {t("methods.chatWithAssistant")}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className={"method-layout" + (profile ? " single" : "")}>
+            {!profile && (
+              <div className="method-index" ref={index}>
+                {visible.map((m) => (
+                  <Button
+                    key={m.id}
+                    size="small"
+                    variant="tertiary"
+                    aria-pressed={active?.id === m.id}
+                    className="method-row"
+                    onClick={() => {
+                      library.setSelected(m.id)
+                      refer(undefined)
+                    }}
+                  >
+                    <span className="method-row-title">
+                      {m.enabled && <i />}
+                      {m.title}
+                    </span>
+                    <small>{[m.group, ...m.tags].filter(Boolean).join(" · ") || m.scope || m.body}</small>
+                  </Button>
+                ))}
+              </div>
+            )}
+            {active ? (
+              <Detail
+                key={active.id + "-" + active.revision}
+                item={active}
+                library={library}
+                ask={ask}
+                notify={notify}
+              />
+            ) : (
+              <div className="jm-empty-card">
+                <p>{t("methods.noMatch")}</p>
+                <div className="jm-empty-actions">
+                  <Button size="small" variant="secondary" onClick={() => library.select(kind)}>
+                    {t("methods.clearFilter")}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
   )
 }
