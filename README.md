@@ -88,4 +88,4 @@ Traday is a research aid. It provides no order execution or brokerage integratio
 
 Start with [development and tests](docs/DEVELOPMENT.md), the [architecture map](docs/ARCHITECTURE.md) or a [starter task](ROADMAP.md#starter-tasks). See [contributing](CONTRIBUTING.md), [extending a provider](docs/EXTENDING.md), [release notes](CHANGELOG.md) and [private security reporting](SECURITY.md).
 
-[Apache-2.0](LICENSE) · [Third-party notices](apps/desktop/src-tauri/THIRD_PARTY_NOTICES.txt) · [Landing page](https://fengrui-liu.github.io/traday/) ([source](apps/landing-page/README.md))
+[Apache-2.0](LICENSE) · [Third-party notices](apps/desktop/src-tauri/THIRD_PARTY_NOTICES.txt) · [Landing page](https://traday.cloud.run/) ([source](apps/landing-page/README.md))

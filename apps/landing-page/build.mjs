@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { build, context } from 'esbuild';
 
 const serve = process.argv.includes('--serve');
@@ -26,5 +26,4 @@ if (serve) {
 } else {
   rmSync('dist', { recursive: true, force: true });
   await build(options);
-  writeFileSync('dist/.nojekyll', '');
 }

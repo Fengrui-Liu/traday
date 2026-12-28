@@ -7,7 +7,7 @@ The bilingual, light/dark-themed landing page for **Traday** — built with zero
 - **Bilingual (`zh-Hans` / `en`)**: Automatically follows the browser locale (with `?lang=zh` / `?lang=en` query override) and offers an instant in-page language toggle backed by [`src/i18n.js`](./src/i18n.js).
 - **Light & Dark Appearance**: Follows system `prefers-color-scheme` via `<meta name="color-scheme" content="light dark">` and CSS `light-dark()`, with an in-page two-state system-reverting toggle (`src/theme.js`) and synchronized WebGL + Canvas 2D particle shaders (`src/painter.js`).
 - **Interactive Storytelling**: A single draggable watchlist strip beneath the opening question and follow-up (`src/wall.js`), linked dual-axis SVG boards (`src/board.js`), scroll-driven 12,300-particle transitions (`src/particles.js`, `src/scene.js`), interactive two-day journal review, and a local-first privacy section.
-- **Static & GitHub Pages Ready**: Built output under `dist/` uses relative paths, `.nojekyll`, and embedded glyph coordinates (`src/glyphs.bin`), requiring no external fonts, backend services, or custom server routing.
+- **Static & Self-Contained**: Built output under `dist/` uses relative paths and embedded glyph coordinates (`src/glyphs.bin`), served from a lightweight unprivileged `nginx` container on Cloud Run (`https://traday.cloud.run/`).
 
 ## Local Development
 
@@ -27,7 +27,7 @@ pnpm test:landing
 pnpm build:landing
 ```
 
-Pushing changes under `apps/landing-page/` or `assets/brand/` to `main` deploys `dist/` automatically to GitHub Pages via [Deploy Landing Page](../../.github/workflows/pages.yml) (enable **Settings → Pages → Source: GitHub Actions** once on GitHub).
+Pushing changes under `apps/landing-page/` or `assets/brand/` to `main` builds a static container image and deploys automatically to Google Cloud Run (`https://traday.cloud.run/`) via [Deploy Landing Page](../../.github/workflows/deploy-landing.yml) using GitHub Actions Workload Identity Federation (no stored keys).
 
 ## Visual & Asset Reference
 

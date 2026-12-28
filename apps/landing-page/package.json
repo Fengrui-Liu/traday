@@ -6,7 +6,7 @@
   "version": "0.1.0",
   "description": "Bilingual, light/dark-themed landing page for Traday with WebGL particle storytelling.",
   "license": "Apache-2.0",
-  "homepage": "https://fengrui-liu.github.io/traday/",
+  "homepage": "https://traday.cloud.run/",
   "repository": {
     "type": "git",
     "url": "https://github.com/Fengrui-Liu/traday.git",

@@ -1,0 +1,77 @@
+name: Deploy Landing Page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/landing-page/**'
+      - 'assets/brand/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/deploy-landing.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-landing
+  cancel-in-progress: false
+
+env:
+  pnpm_config_verify_deps_before_run: warn
+  GCP_PROJECT_ID: traday-4829
+  GCP_REGION: us-central1
+  AR_REPO: cloud-run-source-deploy
+  SERVICE_NAME: traday
+
+jobs:
+  deploy:
+    if: ${{ vars.GCP_WIF_PROVIDER != '' && vars.GCP_DEPLOYER_SA != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+      - name: Install landing page dependencies
+        run: pnpm --filter traday-landing-page install --frozen-lockfile --ignore-scripts
+      - name: Test and build landing page
+        run: |
+          pnpm test:landing
+          pnpm build:landing
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      - name: Build and push static container image
+        run: |
+          IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}"
+          gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+          docker build --platform=linux/amd64 -t "${IMAGE}:${GITHUB_SHA}" -t "${IMAGE}:latest" apps/landing-page
+          docker push "${IMAGE}:${GITHUB_SHA}"
+          docker push "${IMAGE}:latest"
+      - name: Deploy to Cloud Run
+        run: |
+          IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}:${GITHUB_SHA}"
+          gcloud run deploy "${SERVICE_NAME}" \
+            --image="${IMAGE}" \
+            --region="${GCP_REGION}" \
+            --project="${GCP_PROJECT_ID}" \
+            --allow-unauthenticated \
+            --min-instances=0 \
+            --max-instances=1 \
+            --memory=256Mi \
+            --cpu=1 \
+            --cpu-throttling \
+            --concurrency=80 \
+            --quiet
+      - name: Verify live URL
+        run: curl -fsSI https://traday.cloud.run/
