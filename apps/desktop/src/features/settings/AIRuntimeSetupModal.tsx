@@ -11,6 +11,7 @@ import {
   type ProvidersSnapshot,
 } from "../../lib/ipc"
 import { Modal } from "../../components/Modal"
+import { SegmentedSwitch } from "../../components/Controls"
 import {
   cliDetection,
   runtimeCopy,
@@ -193,13 +194,9 @@ export function AIRuntimeSetupModal({
                 {busy === "scan" ? t("ai.setup.scanning") : t("ai.setup.recheck")}
               </Button>
               {cliReady && (
-                <button
-                  type="button"
-                  className="ai-primary-btn"
-                  onClick={() => onSetDefaultCli(cliId, copy.title)}
-                >
+                <Button size="small" onClick={() => onSetDefaultCli(cliId, copy.title)}>
                   {t("ai.setDefault")}
-                </button>
+                </Button>
               )}
             </div>
           </div>
@@ -222,22 +219,21 @@ export function AIRuntimeSetupModal({
         </div>
 
         {isLocal && (
-          <div className="ai-preset-row" role="group" aria-label={t("ai.setup.localServiceGroup")}>
-            {LOCAL_PRESETS.map((preset) => (
-              <button
-                type="button"
-                key={preset.id}
-                className={`ai-preset-btn${localService === preset.id ? " is-active" : ""}`}
-                onClick={() => {
-                  setLocalService(preset.id)
-                  setBaseUrl(preset.endpoint)
-                  setResult(null)
-                }}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
+          <SegmentedSwitch
+            ariaLabel={t("ai.setup.localServiceGroup")}
+            value={localService}
+            options={LOCAL_PRESETS.map((preset) => ({
+              value: preset.id,
+              label: preset.label,
+              activeTone: "surface",
+            }))}
+            onChange={(next) => {
+              const preset = LOCAL_PRESETS.find((p) => p.id === next)
+              setLocalService(next)
+              if (preset) setBaseUrl(preset.endpoint)
+              setResult(null)
+            }}
+          />
         )}
 
         <div className="ai-setup-fields">
@@ -270,21 +266,26 @@ export function AIRuntimeSetupModal({
         </div>
 
         <p className="ai-setup-note">
-          {keyConfigured ? t("ai.setup.keyConfigured") : t("ai.setup.envNote")} {t("ai.setup.testNote")}
+          {!isLocal && `${keyConfigured ? t("ai.setup.keyConfigured") : t("ai.setup.envNote")} `}
+          {t("ai.setup.testNote")}
         </p>
 
         <div className="ai-setup-links">
-          <button
-            type="button"
-            className="ai-inline-link"
-            onClick={() => void editConnection().catch((e) => notify(String(e)))}
-          >
-            <ExternalLink size={12} />
-            <span>{t("ai.setup.openEnv")}</span>
-          </button>
-          <span className="ai-link-sep" aria-hidden="true">
-            ·
-          </span>
+          {!isLocal && (
+            <>
+              <button
+                type="button"
+                className="ai-inline-link"
+                onClick={() => void editConnection().catch((e) => notify(String(e)))}
+              >
+                <ExternalLink size={12} />
+                <span>{t("ai.setup.openEnv")}</span>
+              </button>
+              <span className="ai-link-sep" aria-hidden="true">
+                ·
+              </span>
+            </>
+          )}
           <button
             type="button"
             className="ai-inline-link"
@@ -332,9 +333,8 @@ export function AIRuntimeSetupModal({
                 {t("common.save")}
               </Button>
             )}
-            <button
-              type="button"
-              className="ai-primary-btn"
+            <Button
+              size="small"
               disabled={busy !== null || !baseUrl.trim() || !model.trim()}
               onClick={() => void handleSaveHttp(true)}
             >
@@ -343,7 +343,7 @@ export function AIRuntimeSetupModal({
                 : isDefault
                   ? t("ai.setup.saveConfig")
                   : t("ai.setup.saveAndDefault")}
-            </button>
+            </Button>
           </div>
         </div>
       </div>

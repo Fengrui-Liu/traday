@@ -6,7 +6,7 @@ async fn caller_and_network_permissions_are_enforced_in_the_registry() {
     let mut s = Sources::default();
     let name = uuid::Uuid::new_v4().simple().to_string();
     s.session.get_mut().unwrap().registry = Arc::new(Registry::new(vec![
-        yahoo_finance(),
+        yahoo_finance(price_tools()),
         crate::sec::source(),
         fixture(name.clone()),
     ]));
@@ -176,7 +176,16 @@ fn sample(index: usize) -> History {
                 + t * [0.36, 0.17, -0.14, 0.09][index]
                 + (t * 0.32 + k * 2.).sin() * (4. - k)
                 + (t * 1.78 + k * 2.3).cos() * 1.1;
-            (day.to_string(), price)
+            (
+                day.to_string(),
+                Bar {
+                    open: Some(price - 0.5),
+                    high: Some(price + 1.0),
+                    low: Some(price - 1.0),
+                    close: price,
+                    volume: Some(1_000_000 + i as i64 * 1000),
+                },
+            )
         })
         .collect()
 }
@@ -236,10 +245,24 @@ async fn same_history_in_memory_for_agent_and_dashboard() {
 fn single_stock_prices_are_not_rebased() {
     let mut h = History::new();
     for i in 1..=20 {
-        h.insert(format!("2026-02-{i:02}"), 100. + i as f64);
+        let close = 100. + i as f64;
+        h.insert(
+            format!("2026-02-{i:02}"),
+            Bar {
+                open: Some(close - 0.5),
+                high: Some(close + 1.0),
+                low: Some(close - 1.0),
+                close,
+                volume: Some(500_000),
+            },
+        );
     }
     let r = price_window("TEST", &h, Some(2)).unwrap();
     assert_eq!(r["rows"][0]["close"], 119.0);
+    assert_eq!(r["rows"][0]["open"], 118.5);
+    assert_eq!(r["rows"][0]["high"], 120.0);
+    assert_eq!(r["rows"][0]["low"], 118.0);
+    assert_eq!(r["rows"][0]["volume"], 500_000);
     assert_eq!(r["rows"][0]["ma5"], 117.0);
     assert_eq!(r["rows"][1]["ma20"], 110.5);
     assert!(r["rows"][0]["ma20"].is_null());
@@ -253,11 +276,21 @@ fn excludes_in_progress_and_unrelated_quotes() {
         .unwrap()
         .with_timezone(&Utc);
     let t = now.timestamp();
-    let data = json!({"chart":{"result":[{"meta":{"symbol":"XYZ","currency":"USD","instrumentType":"EQUITY","currentTradingPeriod":{"regular":{"end":t+3600}}},"timestamp":[t-172800,t-86400,t-3000],"indicators":{"quote":[{"close":[null,54.,55.]}]}}]}});
+    let data = json!({"chart":{"result":[{"meta":{"symbol":"XYZ","currency":"USD","instrumentType":"EQUITY","currentTradingPeriod":{"regular":{"end":t+3600}}},"timestamp":[t-172800,t-86400,t-3000],"indicators":{"quote":[{"open":[null,53.,54.],"high":[null,55.,56.],"low":[null,52.,53.],"close":[null,54.,55.],"volume":[null,123456,234567]}]}}]}});
     let h = parse_yahoo("XYZ", &data, now).unwrap();
     assert_eq!(h.len(), 1);
-    assert_eq!(h["2026-03-19"], 54.);
+    assert_eq!(h["2026-03-19"].close, 54.);
+    assert_eq!(h["2026-03-19"].open, Some(53.));
+    assert_eq!(h["2026-03-19"].volume, Some(123_456));
     assert!(parse_yahoo("OTHER", &data, now).is_err());
+
+    // Yahoo market index support (^VIX)
+    let vix = json!({"chart":{"result":[{"meta":{"symbol":"^VIX","instrumentType":"INDEX","currentTradingPeriod":{"regular":{"end":t+3600}}},"timestamp":[t-86400],"indicators":{"quote":[{"open":[18.1],"high":[19.5],"low":[17.8],"close":[18.9],"volume":[0]}]}}]}});
+    let vh = parse_yahoo("^VIX", &vix, now).unwrap();
+    assert_eq!(vh.len(), 1);
+    assert_eq!(vh["2026-03-19"].close, 18.9);
+    assert_eq!(Sources::validated_symbol("^vix".into()).unwrap(), "^VIX");
+    assert!(Sources::validated_equity_symbol("^VIX".into()).is_err());
 }
 #[tokio::test]
 async fn public_quotes_obey_scope() {
@@ -378,15 +411,46 @@ async fn dynamic_comparison_and_per_connection_revocation() {
         .await
         .is_err());
     }
+    let before_tools = s.catalog()["tools"].as_array().unwrap().len();
     let next = s.set_source(&db, 0, "yahoo".into(), Some(false)).unwrap();
-    assert_eq!(next["tools"].as_array().unwrap().len(), 2);
+    // Disabling Yahoo while Stooq stays enabled revokes `connection: "yahoo"`
+    // while keeping unified `price_history`/`market` registered under `stooq`.
+    assert_eq!(next["tools"].as_array().unwrap().len(), before_tools);
+    let ph_conn = next["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "price_history")
+        .and_then(|t| t["connection"].as_str());
+    assert_eq!(ph_conn, Some("stooq"));
     assert!(run(Caller::Dashboard, args.clone()).await.is_err());
-    assert!(s.run(Caller::Agent, "market", args, "", 1).await.is_err());
+    assert!(s
+        .run(Caller::Agent, "market", args.clone(), "", 1)
+        .await
+        .is_err());
     assert!(s.session.lock().unwrap().prices.is_empty());
     let opened = Sources::configured(true, db.data_plane().unwrap());
     assert_eq!(opened.catalog()["tools"], next["tools"]);
     assert_eq!(opened.catalog()["connections"][0]["id"], "sec");
     assert!(s.set_source(&db, 0, "yahoo".into(), Some(true)).is_err());
+
+    // Disabling Stooq as well removes both unified price tools completely.
+    let no_prices = s.set_source(&db, 1, "stooq".into(), Some(false)).unwrap();
+    assert_eq!(
+        no_prices["tools"].as_array().unwrap().len(),
+        before_tools - 2
+    );
+    assert!(!no_prices["tools"].to_string().contains("\"price_history\""));
+    assert!(s
+        .run(
+            Caller::Agent,
+            "market",
+            json!({"connection":"stooq","symbols":["nflx","SPY"],"days":"20"}),
+            "",
+            2,
+        )
+        .await
+        .is_err());
 }
 #[tokio::test]
 #[ignore = "real user-authorized public JSON HTTPS feed, isolated in-memory config"]
@@ -590,4 +654,38 @@ fn mcp_config_ignores_old_secrets_and_reloads_only_matching_env_tokens() {
     ] {
         assert!(!stored.contains(marker));
     }
+}
+
+#[tokio::test]
+async fn journal_quotes_cached_only_never_hits_network() {
+    let s = Sources::default();
+    let d1 = (Utc::now().date_naive() - chrono::Days::new(2)).to_string();
+    let d2 = (Utc::now().date_naive() - chrono::Days::new(1)).to_string();
+    s.warehouse
+        .with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source)
+                 VALUES('NVDA',?1,120.0,'2026-10-01T00:00:00Z','yahoo'),
+                       ('NVDA',?2,126.0,'2026-10-02T00:00:00Z','yahoo')",
+                rusqlite::params![d1, d2],
+            )?;
+            // Explicitly stale _sync cursor — cached_only must still not hit the network.
+            c.execute(
+                "INSERT INTO _sync(resource,observed,next_check) VALUES('yahoo/NVDA','2026-10-02T00:00:00Z',0)",
+                [],
+            )
+        })
+        .unwrap();
+    let quotes = s
+        .journal_quotes(vec!["NVDA".into()], 0, true)
+        .await
+        .unwrap();
+    assert_eq!(quotes["NVDA"]["close"], 126.0);
+    assert_eq!(quotes["NVDA"]["changePct"], 5.0);
+    assert_eq!(
+        s.warehouse
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
 }

@@ -14,6 +14,8 @@ need_desktop=0
 need_rust=0
 need_landing=0
 need_links=0
+need_npm_audit=0
+need_cargo_audit=0
 shared_config=0
 shared_brand=0
 tags_to_check=()
@@ -79,6 +81,15 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         shared_config=1
         ;;
     esac
+
+    case "$file" in
+      package.json|pnpm-lock.yaml|pnpm-workspace.yaml|apps/*/package.json)
+        need_npm_audit=1
+        ;;
+      apps/desktop/src-tauri/Cargo.toml|apps/desktop/src-tauri/Cargo.lock)
+        need_cargo_audit=1
+        ;;
+    esac
   done < <(collect_changed_files "$local_sha" "$remote_sha")
 done
 
@@ -142,4 +153,18 @@ fi
 if [[ $need_rust -eq 1 ]]; then
   echo "[pre-push] Running Rust backend tests..."
   cargo test --locked --offline --manifest-path apps/desktop/src-tauri/Cargo.toml
+fi
+
+if [[ $need_npm_audit -eq 1 ]]; then
+  echo "[pre-push] Auditing npm dependencies (high+ severity)..."
+  pnpm audit --audit-level=high --ignore-registry-errors
+fi
+
+if [[ $need_cargo_audit -eq 1 ]]; then
+  if command -v cargo-audit >/dev/null 2>&1; then
+    echo "[pre-push] Auditing Rust dependencies..."
+    cargo audit --file apps/desktop/src-tauri/Cargo.lock
+  else
+    echo "[pre-push] cargo-audit not found; skipping Rust advisory audit (install with: cargo install cargo-audit)."
+  fi
 fi

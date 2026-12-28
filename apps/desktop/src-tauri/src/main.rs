@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod connection_env;
+mod financials;
 mod installation;
 mod journal;
+mod macos_translate;
 mod menu;
 mod methods;
 mod model;
@@ -77,6 +79,7 @@ fn main() {
             let db = store::open(&root.join("traday.sqlite")).map_err(std::io::Error::other)?;
             let warehouse = warehouse::Warehouse::open(&root.join("datasets.sqlite"))
                 .map_err(std::io::Error::other)?;
+            let news_rt = news::NewsRuntime::default();
             app.manage(Arc::new(
                 sources::Sources::with_warehouse(
                     db.public_quotes().map_err(std::io::Error::other)?,
@@ -84,13 +87,14 @@ fn main() {
                     warehouse,
                     &root,
                 )
-                .map_err(std::io::Error::other)?,
+                .map_err(std::io::Error::other)?
+                .with_news(news_rt.clone()),
             ));
             app.manage(db);
             app.manage(root);
             app.manage(Runs::default());
             app.manage(model::Connections::default());
-            app.manage(news::NewsRuntime::default());
+            app.manage(news_rt);
             #[cfg(feature = "native-test")]
             {
                 let handle = app.handle().clone();
@@ -110,7 +114,7 @@ fn main() {
                             println!("{}", title);
                             // Only the isolated test window can request the two layout sizes.
                             let size = match title.as_str() {
-                                "TEST window compact" => Some((580.0, 490.0)),
+                                "TEST window compact" => Some((800.0, 490.0)),
                                 "TEST window desktop" => Some((1320.0, 800.0)),
                                 _ => None,
                             };

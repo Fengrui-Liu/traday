@@ -120,18 +120,6 @@ export function WorkspaceNav({ nav, chrome }: { nav: Navigation; chrome: WindowC
           variant="tertiary"
           size="small"
           className="nav-link"
-          aria-label={t("nav.newChat")}
-          title={t("nav.newChatTitle")}
-          onClick={nav.newChat}
-        >
-          <SquarePen size={18} />
-          <span>{t("nav.newChat")}</span>
-          <kbd>⇧⌘N</kbd>
-        </Button>
-        <Button
-          variant="tertiary"
-          size="small"
-          className="nav-link"
           aria-label={t("nav.journal")}
           title={t("nav.journalTitle")}
           aria-keyshortcuts="Meta+2"
@@ -235,7 +223,7 @@ export function WorkspaceSearch({
       subtitle: t("nav.pageSettingsSub"),
       icon: Settings,
       go: nav.settings,
-      keywords: "基础设置 设置 语言 模型 settings language ai model",
+      keywords: "基础设置 设置 语言 翻译 模型 settings language translate ai model",
     },
     {
       title: t("nav.newChat"),

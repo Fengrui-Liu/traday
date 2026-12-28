@@ -24,28 +24,21 @@ pub(crate) async fn provider_chats(
             codex::forget(&db, &key, id)?;
             Value::Null
         }
-        ("claude", "create", None, None) => json!(claude::create(&db, &key)?),
+        ("claude" | "antigravity", "create", None, None) => {
+            json!(model::cli::create(&provider, &db, &key)?)
+        }
+        ("claude" | "antigravity", "rename", Some(id), Some(title)) => {
+            model::cli::rename(&provider, &db, &key, id, title)?;
+            Value::Null
+        }
+        ("claude" | "antigravity", "forget", Some(id), None) => {
+            model::cli::forget(&provider, &db, &key, id)?;
+            Value::Null
+        }
         ("claude", "list", None, None) => claude::list(&db, &dir, &key).await?,
         ("claude", "read", Some(id), None) => claude::read(&db, &dir, &key, id).await?,
-        ("claude", "rename", Some(id), Some(title)) => {
-            claude::rename(&db, &key, id, title)?;
-            Value::Null
-        }
-        ("claude", "forget", Some(id), None) => {
-            claude::forget(&db, &key, id)?;
-            Value::Null
-        }
-        ("antigravity", "create", None, None) => json!(antigravity::create(&db, &key)?),
         ("antigravity", "list", None, None) => antigravity::list(&db, &dir, &key).await?,
         ("antigravity", "read", Some(id), None) => antigravity::read(&db, &dir, &key, id).await?,
-        ("antigravity", "rename", Some(id), Some(title)) => {
-            antigravity::rename(&db, &key, id, title)?;
-            Value::Null
-        }
-        ("antigravity", "forget", Some(id), None) => {
-            antigravity::forget(&db, &key, id)?;
-            Value::Null
-        }
         _ => return Err("对话操作无效".into()),
     };
     scope.key(&sources)?;
@@ -102,18 +95,22 @@ pub(crate) fn start_turn(
     request.news.prepare(&db, &news_rt)?;
     enum OwnedChat {
         Codex(codex::Chat),
-        Claude(claude::Chat),
-        Antigravity(antigravity::Chat),
+        Cli(model::cli::CliChat),
     }
     let chat = match (request.provider.as_str(), chat_id) {
         ("codex", Some(id)) => Some(OwnedChat::Codex(codex::Chat::open(
             &db, &dir, &sources, &request, id,
         )?)),
-        ("claude", Some(id)) => Some(OwnedChat::Claude(claude::Chat::open(
-            &db, &dir, &sources, &request, id,
+        ("claude", Some(id)) => Some(OwnedChat::Cli(model::cli::CliChat::open(
+            "claude", &db, &dir, &sources, &request, id,
         )?)),
-        ("antigravity", Some(id)) => Some(OwnedChat::Antigravity(antigravity::Chat::open(
-            &db, &dir, &sources, &request, id,
+        ("antigravity", Some(id)) => Some(OwnedChat::Cli(model::cli::CliChat::open(
+            "antigravity",
+            &db,
+            &dir,
+            &sources,
+            &request,
+            id,
         )?)),
         ("http", None) => None,
         _ => return Err("请重新打开当前对话".into()),
@@ -144,8 +141,7 @@ pub(crate) fn start_turn(
         let send = |event: Value| events.send(event).is_ok();
         let session = chat.as_ref().map(|c| match c {
             OwnedChat::Codex(c) => ChatSession::Codex(c),
-            OwnedChat::Claude(c) => ChatSession::Claude(c),
-            OwnedChat::Antigravity(c) => ChatSession::Antigravity(c),
+            OwnedChat::Cli(c) => ChatSession::Cli(c),
         });
         let result = model::reply(&request, session, &sources, &mut stop, |v| {
             send(v);
@@ -160,37 +156,40 @@ pub(crate) fn start_turn(
                     if !*stop.borrow() {
                         send(json!({"type":"TEXT_MESSAGE_END","messageId":run}));
                         if v["action"] != "answer" {
-                            let tool = format!("{run}-preview");
-                            send(
-                                json!({"type":"TOOL_CALL_START","toolCallId":tool,"toolCallName":"render_component"}),
-                            );
-                            send(json!({"type":"TOOL_CALL_ARGS","toolCallId":tool,"delta":"{}"}));
-                            send(json!({"type":"TOOL_CALL_END","toolCallId":tool}));
-                            send(
-                                json!({"type":"TOOL_CALL_RESULT","messageId":format!("{run}-result"),"toolCallId":tool,"content":v.to_string()}),
+                            emit_tool_card(
+                                &send,
+                                &format!("{run}-preview"),
+                                "render_component",
+                                &format!("{run}-result"),
+                                &v,
                             );
                         }
-                        if !v["method"].is_null() {
-                            let tool = format!("{run}-method");
-                            send(
-                                json!({"type":"TOOL_CALL_START","toolCallId":tool,"toolCallName":"render_method"}),
-                            );
-                            send(json!({"type":"TOOL_CALL_ARGS","toolCallId":tool,"delta":"{}"}));
-                            send(json!({"type":"TOOL_CALL_END","toolCallId":tool}));
-                            send(
-                                json!({"type":"TOOL_CALL_RESULT","messageId":format!("{tool}-result"),"toolCallId":tool,"content":v["method"].to_string()}),
-                            );
+                        for (field, suffix, tool_name) in [
+                            ("method", "method", "render_method"),
+                            ("journal", "journal", "render_journal_entry"),
+                        ] {
+                            if !v[field].is_null() {
+                                let tool = format!("{run}-{suffix}");
+                                emit_tool_card(
+                                    &send,
+                                    &tool,
+                                    tool_name,
+                                    &format!("{tool}-result"),
+                                    &v[field],
+                                );
+                            }
                         }
-                        if !v["journal"].is_null() {
-                            let tool = format!("{run}-journal");
-                            send(
-                                json!({"type":"TOOL_CALL_START","toolCallId":tool,"toolCallName":"render_journal_entry"}),
-                            );
-                            send(json!({"type":"TOOL_CALL_ARGS","toolCallId":tool,"delta":"{}"}));
-                            send(json!({"type":"TOOL_CALL_END","toolCallId":tool}));
-                            send(
-                                json!({"type":"TOOL_CALL_RESULT","messageId":format!("{tool}-result"),"toolCallId":tool,"content":v["journal"].to_string()}),
-                            );
+                        if let Some(receipts) = v["financials"].as_array() {
+                            for (idx, receipt) in receipts.iter().enumerate() {
+                                let tool = format!("{run}-financials-{idx}");
+                                emit_tool_card(
+                                    &send,
+                                    &tool,
+                                    "render_financials_receipt",
+                                    &format!("{tool}-result"),
+                                    receipt,
+                                );
+                            }
                         }
                         send(json!({"type":"RUN_FINISHED","runId":run}));
                     }
@@ -203,4 +202,19 @@ pub(crate) fn start_turn(
         active.lock().unwrap().remove(run);
     });
     Ok(id)
+}
+
+fn emit_tool_card(
+    send: &impl Fn(Value) -> bool,
+    tool_id: &str,
+    tool_name: &str,
+    message_id: &str,
+    payload: &Value,
+) {
+    send(json!({"type":"TOOL_CALL_START","toolCallId":tool_id,"toolCallName":tool_name}));
+    send(json!({"type":"TOOL_CALL_ARGS","toolCallId":tool_id,"delta":"{}"}));
+    send(json!({"type":"TOOL_CALL_END","toolCallId":tool_id}));
+    send(
+        json!({"type":"TOOL_CALL_RESULT","messageId":message_id,"toolCallId":tool_id,"content":payload.to_string()}),
+    );
 }

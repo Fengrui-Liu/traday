@@ -19,7 +19,7 @@ Enable local Git hooks (auto-format + secret/conflict/size guards on commit, inc
 git config core.hooksPath .githooks
 ```
 
-The pre-push hook checks each app you edit. For shared changes to the root `package.json`, `pnpm-workspace.yaml`, lockfile or `assets/brand/`, it checks the apps installed locally. Brand changes also run their frontend builds to verify asset imports. CI checks both apps on pull requests and pushes to `main`.
+The pre-push hook checks each app you edit. For shared changes to the root `package.json`, `pnpm-workspace.yaml`, lockfile or `assets/brand/`, it checks the apps installed locally. Brand changes also run their frontend builds to verify asset imports. Dependency manifest and lockfile edits also run `pnpm audit --audit-level=high --ignore-registry-errors` (and `cargo audit` for Cargo manifests when `cargo-audit` is installed). CI checks both apps on pull requests and pushes to `main`.
 
 ```sh
 pnpm check:links

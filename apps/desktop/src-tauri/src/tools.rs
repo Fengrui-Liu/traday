@@ -1,7 +1,7 @@
 //! Local variant of OpenDashboards' source runner. The IPC route supplies
 //! the caller, the host owns open connections, and only descriptors leave it.
 use crate::{model::Result, sources::Sources};
-use schemars::{gen::SchemaSettings, JsonSchema};
+use schemars::{generate::SchemaSettings, JsonSchema};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, future::Future, pin::Pin};
@@ -48,8 +48,11 @@ pub struct SourceTool {
 // Tool descriptors travel without a definitions section, so nested types must be inline.
 pub fn parameters<T: JsonSchema>() -> Value {
     let settings = SchemaSettings::draft07().with(|s| s.inline_subschemas = true);
-    let mut schema = json!(settings.into_generator().into_root_schema_for::<T>().schema);
-    schema.as_object_mut().unwrap().remove("title");
+    let mut schema = json!(settings.into_generator().into_root_schema_for::<T>());
+    if let Some(obj) = schema.as_object_mut() {
+        obj.remove("$schema");
+        obj.remove("title");
+    }
     schema
 }
 

@@ -27,6 +27,34 @@
 .window-toolbar[data-mac="true"] {
   padding-left: 92px;
 }
+.window-toolbar-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chrome-update-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--control-ink) 28%, transparent);
+  background: var(--control-tint);
+  color: var(--control-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chrome-update-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--control-ink) 18%, transparent);
+}
+.chrome-update-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
 .window-toolbar .chrome-toggle {
   width: 30px;
   height: 28px;
@@ -102,21 +130,29 @@
   box-shadow: var(--window-shadow);
 }
 .brand {
+  --brand-pad: calc((var(--rail-width) - 16px - 1em) / 2);
   display: flex;
-  font-size: 34px;
-  height: 1em;
+  align-items: center;
+  font-size: 24px;
+  height: var(--row-height);
   flex: none;
-  padding: 0 10px;
+  padding-inline-start: var(--brand-pad);
   overflow: hidden;
 }
-.nav .brand,
+.nav .traday-lockup {
+  gap: var(--brand-pad);
+}
+.nav .traday-lockup::before {
+  background-image: url("../../../../assets/brand/brand-mark-small.svg");
+}
+.nav .traday-wordmark,
 .nav-link span,
 .nav-link kbd,
 .nav-group span {
   opacity: 0;
   transition: opacity 85ms ease;
 }
-.nav[data-expanded="true"] :is(.brand, .nav-link span, .nav-link kbd, .nav-group span) {
+.nav[data-expanded="true"] :is(.traday-wordmark, .nav-link span, .nav-link kbd, .nav-group span) {
   opacity: 1;
   transition-delay: 55ms;
 }
@@ -337,6 +373,14 @@
 @media (width < 930px) {
   .workspace-finder {
     width: 168px;
+  }
+}
+@media (width < 880px) {
+  .chrome-update-btn {
+    padding: 0 7px;
+  }
+  .chrome-update-btn span {
+    display: none;
   }
 }
 @media (height < 724px) {

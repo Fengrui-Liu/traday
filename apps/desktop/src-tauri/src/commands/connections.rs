@@ -59,3 +59,54 @@ pub(crate) async fn test_connection(
         _ => Err("不支持的 AI 连接类型".into()),
     }
 }
+
+#[tauri::command]
+pub(crate) fn data_source_keys(
+    dir: State<PathBuf>,
+    news_rt: State<news::NewsRuntime>,
+) -> Result<Value> {
+    crate::connection_env::data_source_keys_status(&dir, &news_rt)
+}
+
+#[tauri::command]
+pub(crate) fn save_data_source_key(
+    dir: State<PathBuf>,
+    news_rt: State<news::NewsRuntime>,
+    source: String,
+    value: Option<String>,
+) -> Result<Value> {
+    match source.as_str() {
+        "finnhub" => {
+            crate::connection_env::upsert_key(&dir, "FINNHUB_API_KEY", value.as_deref())?;
+            news_rt.set_session_key(None)?;
+        }
+        "sec" => {
+            crate::connection_env::upsert_key(&dir, "TRADAY_SEC_USER_AGENT", value.as_deref())?;
+        }
+        _ => return Err("不支持的数据源配置项".into()),
+    }
+    crate::connection_env::data_source_keys_status(&dir, &news_rt)
+}
+
+#[tauri::command]
+pub(crate) async fn test_data_source_key(
+    dir: State<'_, PathBuf>,
+    news_rt: State<'_, news::NewsRuntime>,
+    source: String,
+    draft: Option<String>,
+) -> Result<Value> {
+    match source.as_str() {
+        "finnhub" => {
+            let key = match draft.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                Some(k) => k.to_owned(),
+                None => news_rt
+                    .resolve_finnhub_key(&dir)
+                    .map(|(k, _, _)| k)
+                    .ok_or("finnhub.missingKey")?,
+            };
+            news::verify_finnhub_key(&key).await?;
+            Ok(json!({ "ok": true, "message": "finnhub.testOk" }))
+        }
+        _ => Err("该数据源不需要单独测试密钥".into()),
+    }
+}

@@ -1,0 +1,30 @@
+# Configuration for Gemini Code Assist on GitHub
+# https://developers.google.com/gemini-code-assist/docs/customize-gemini-behavior-github
+
+have_fun: false
+code_review:
+  disable: false
+  comment_severity_threshold: MEDIUM
+  max_review_comments: -1
+  pull_request_opened:
+    help: false
+    summary: true
+    code_review: true
+    include_drafts: false
+ignore_patterns:
+  - "pnpm-lock.yaml"
+  - "**/Cargo.lock"
+  - "apps/desktop/src-tauri/THIRD_PARTY_NOTICES.txt"
+  - "apps/desktop/src-tauri/openui/**"
+  - "apps/landing-page/src/glyphs.bin"
+  - "apps/landing-page/dist/**"
+  - "apps/desktop/dist/**"
+  - "build/**"
+  - "assets/screenshots/**"
+  - "**/*.png"
+  - "**/*.jpg"
+  - "**/*.icns"
+  - "**/*.ico"
+  - "**/*.woff"
+  - "**/*.woff2"
+  - "**/*.ttf"

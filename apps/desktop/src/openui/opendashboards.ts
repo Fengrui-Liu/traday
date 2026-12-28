@@ -111,9 +111,19 @@ export function describeSource(catalog: import("../lib/workspace").Catalog, tool
     }
   }
   const tables: Record<string, string> = {
-    price_history: "日线行情",
+    price_history: "日线行情 OHLCV",
     market: "多股对比",
     reports: "SEC 季报",
+    sec_filings_list: "SEC 申报清单",
+    sec_company_facts: "SEC 财报原始事实",
+    sec_insider_trades: "SEC Form 4 内部人交易",
+    company_financials: "公司财报库",
+    macro_series: "FRED 宏观序列",
+    macro_snapshot: "FRED 宏观快照",
+    treasury_data: "美国财政部数据",
+    finnhub_metrics: "Finnhub 估值与盈利比率",
+    earnings_calendar: "Finnhub 财报日历",
+    analyst_ratings: "Finnhub 分析师评级",
   }
   return {
     kind: source.name,

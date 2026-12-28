@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
+import { Button } from "@openuidev/react-ui"
 import { AlertCircle, CheckCircle2, Loader2, RotateCw } from "lucide-react"
 import { testConnection } from "../../lib/ipc"
 import { AIRuntimeSetupModal } from "./AIRuntimeSetupModal"
@@ -210,16 +211,16 @@ export function AIRuntimePicker({
 
       <div className="ai-picker-footer">
         <span className="ai-footer-note">{t("ai.footerNote")}</span>
-        <button
-          type="button"
-          className="ai-refresh-btn"
+        <Button
+          size="small"
+          variant="tertiary"
           aria-label={t("ai.recheckAria")}
           disabled={scanning || testingId !== null}
+          iconLeft={<RotateCw size={13} className={scanning ? "ai-spin" : undefined} />}
           onClick={() => void handleRefresh()}
         >
-          <RotateCw size={13} className={scanning ? "ai-spin" : undefined} />
-          <span>{t("ai.recheckLabel")}</span>
-        </button>
+          {t("ai.recheckLabel")}
+        </Button>
       </div>
 
       {setupRuntime && (

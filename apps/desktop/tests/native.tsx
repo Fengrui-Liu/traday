@@ -112,7 +112,7 @@ async function input(text: string) {
   enter(false)
 }
 async function sharedChat() {
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   await sleep(450)
   const model = await wait(".agent .assistant-model")
   assert(model.textContent?.trim() === "本机 Codex", "模型标签不匹配 " + model.outerHTML.slice(0, 120))
@@ -128,7 +128,7 @@ async function sharedChat() {
     throw Error("会话超时 " + text().slice(-200))
   }
   if (!sessionStorage.getItem("chat-reload")) {
-    await inArea(".nav", "新对话")
+    await inArea(".chat", "新对话")
     await sleep(250)
     await input(first)
     await until(() => !generating() && text().includes("记下了") && text().split("记下了").length >= 3)
@@ -138,7 +138,7 @@ async function sharedChat() {
     location.reload()
     return
   }
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   await sleep(300)
   assert(!text().includes("竹林六号"), "新对话继承了历史")
   click("Open sidebar")
@@ -156,7 +156,7 @@ async function sharedChat() {
   await until(() => !generating() && !!get(".proposal")?.innerText.includes("接续成功"))
   await sleep(900)
   assert(!!get(".proposal .pin"), "刷新历史时丢失了可操作的预览")
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   await sleep(350)
   click("Open sidebar")
   await wait(".openui-agent-thread-button-title")
@@ -169,7 +169,7 @@ async function sharedChat() {
 async function live() {
   await verifyProvider()
   status("start fresh thread")
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   await sleep(250)
   const start = performance.now()
   await input("对比 MU、NVDA、AMD 和基准 SPY 的走势，能切换周期")
@@ -196,7 +196,7 @@ async function live() {
       ),
   )
   assert(card.left >= rail.left - 1 && card.right <= rail.right + 1, "聊天卡片裁切")
-  for (const w of [272, 336, 368]) {
+  for (const w of [280, 336, 368]) {
     get(".chat")!.style.width = w + "px"
     await sleep(200)
     const outer = get(".agent")!.getBoundingClientRect()
@@ -275,7 +275,9 @@ async function realStock() {
   if (sessionStorage.getItem("stock-check")) {
     await checkStock(newTile, 20)
     await openConnections()
-    await inArea(".host-dialog", "关闭公开数据")
+    const publicToggle = get(".settings-page .connections [role=switch]")!
+    publicToggle.click()
+    await sleep(150)
     await returnToBoard()
     const blocked = await wait(".tile .notice")
     assert(blocked.innerText.includes("已关闭"), "撤权后未提示已关闭")
@@ -343,13 +345,21 @@ async function returnToBoard() {
   get(".board-links .nav-link")!.click()
   await wait(".board-page .dashboard-title")
 }
+async function openSettingsSection(id: string) {
+  const details = (await wait(`.settings-page details[data-settings-section="${id}"]`)) as HTMLDetailsElement
+  if (!details.open) {
+    details.querySelector<HTMLElement>(":scope > summary")?.click()
+    await sleep(80)
+  }
+}
 async function openConnections() {
   await inArea(".nav", "基础设置")
-  await inArea(".settings-page", "管理数据连接")
-  await wait(".connections")
+  await openSettingsSection("sources")
+  await wait(".settings-page .connections")
 }
 async function setFilingDate(date: string) {
   await inArea(".nav", "基础设置")
+  await openSettingsSection("sources")
   const field = (await wait(".settings-page input[type=date]")) as HTMLInputElement
   if (date) fill(field, date)
   else await inArea(".settings-page", "最新")
@@ -685,11 +695,7 @@ async function cardTools() {
     status("window compact")
     await wait(".assistant-launch")
     await sleep(450)
-    assert(
-      grid().dataset.stacked &&
-        panel(a).getBoundingClientRect().bottom < panel(b).getBoundingClientRect().top,
-      "窄屏没有自动堆叠",
-    )
+    assert(!grid().dataset.stacked && grid().clientWidth >= 624, "最小窗口看板宽度不足 " + grid().clientWidth)
     status("window desktop")
     for (let i = 0; i < 60 && window.innerWidth !== 1320; i++) await sleep(50)
     await sleep(450)
@@ -924,7 +930,7 @@ async function inspectAndAsk() {
     "追问忽略了当前筛选 " + answer + " " + get(".agent")!.innerText.slice(-118),
   )
   assert((await snapshot()) === original, "临时筛选或追问改写看板")
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   await sleep(350)
   assert(!get(".reference"), "新对话仍带有上张卡引用")
   click("更多")
@@ -999,12 +1005,14 @@ async function tableFlow() {
   status("table verified " + info.count)
   await openConnections()
   const row = get(".connections section:nth-of-type(3)")!
-  row.querySelectorAll("button")[1].click()
+  const toggleBtn = [...row.querySelectorAll("button")].find((b) =>
+    ["停用", "启用"].includes(b.textContent?.trim() ?? ""),
+  )!
+  toggleBtn.click()
   // Wait for the UI to consume the updated catalog, not just the Rust commit.
   for (let n = 0; n < 160 && !row.innerText.includes("启用"); n++) await sleep(50)
   assert(row.innerText.includes("启用"), "未在界面停用数据源")
-  await wait(".connections > .actions button:last-child:not(:disabled)")
-  await inArea(".host-dialog", "完成")
+  await sleep(100)
   await returnToBoard()
   const denied = await wait('.scroller .surface [role="alert"]', 400)
   const remaining = await listTools()
@@ -1068,7 +1076,7 @@ async function sharedDraft() {
     (await snapshot()).document.boards[0].program.openUI === start.document.boards[0].program.openUI,
     "撤销后程序不一致",
   )
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   await sleep(350)
   status("verified draft co-edit and atomic save")
 }
@@ -1183,7 +1191,7 @@ async function generatedBoard() {
   assert(displayedTitle() === title, "标题不同 " + JSON.stringify([displayedTitle(), title]))
   await renderedCard(".tile")
   status("board created " + title)
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   await sleep(450)
   assert(!get(".proposal"), "对话未分离")
   click("Open sidebar")
@@ -1331,6 +1339,8 @@ async function verifyWindow() {
     const model = await wait(".openui-agent-mobile-header .assistant-model")
     assert(model.offsetWidth && model.innerText.trim(), "助手没有显示当前模型")
     assert(!get(".openui-agent-mobile-header-new-chat", header)?.offsetWidth, "助手仍有重复的新对话按钮")
+    assert(get(".assistant-new-chat", header)?.offsetWidth, "助手缺少新对话按钮")
+    assert(!get('[aria-label="新对话"]', rail), "左侧栏不应保留新对话按钮")
     assert(get('[aria-label="Open sidebar"]', header)?.offsetWidth, "助手缺少对话历史入口")
   }
   const sendKey = async (code: string, key: string, option = true) => {
@@ -1411,7 +1421,7 @@ async function verifyWindow() {
   await sleep(400)
   centered()
   assert(
-    window.innerWidth === 580 && window.innerHeight === 490,
+    window.innerWidth === 800 && window.innerHeight === 490,
     "最小窗口尺寸不符 " + [window.innerWidth, window.innerHeight],
   )
   assert(
@@ -1425,7 +1435,7 @@ async function verifyWindow() {
   await arrangement(true)
   await inArea(".dashboard-title", "取消")
   checkBrowseActions()
-  assert(narrow === 524 && chat.closest("[inert]"), "窄窗口仍挤占内容")
+  assert(narrow === 744 && chat.closest("[inert]"), "窄窗口仍挤占内容")
   launch.click()
   await wait(".assistant-shade")
   await sleep(300)
@@ -1616,20 +1626,25 @@ async function workspaceFlow() {
   checkSystemTheme()
   assert(!/工作区外观|看板外观|主题色/.test(get(".settings-page")!.innerText), "基础设置仍显示外观选项")
   await checkLayout(".settings-page")
+  await openSettingsSection("ai")
   await inArea(".settings-page", "重新检测")
-  const toggles = document.querySelectorAll<HTMLElement>(".settings-page [role=switch]")
+  await openSettingsSection("assistant")
+  const toggles = document.querySelectorAll<HTMLElement>(
+    '.settings-page [data-settings-section="assistant"] [role=switch]',
+  )
   assert(toggles.length === 2, "未展示两项研究授权")
   for (const toggle of toggles) {
     toggle.click()
     await sleep(120)
     assert(toggle.getAttribute("aria-checked") === "false", "研究授权未关闭")
   }
+  await openSettingsSection("general")
   const start = (await wait('select[aria-label="启动时打开"]')) as HTMLSelectElement
   start.value = "methods"
   start.dispatchEvent(new Event("change", { bubbles: true }))
   await sleep(100)
-  await inArea(".settings-page", "管理数据连接")
-  await inArea(".host-dialog", "完成")
+  await openSettingsSection("sources")
+  await wait(".settings-page .connections")
   get(".board-links .nav-link")!.click()
   await sleep(200)
   await arrangement(true)
@@ -1656,15 +1671,15 @@ async function workspaceFlow() {
 async function liveMethods() {
   const { listMethods } = await import("../src/lib/ipc/methods")
   await verifyProvider()
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   await input("我从几次复盘中总结出一条自己的投资经验，研究制造业公司，要把库存变化和收入增长放在一起看。")
   await wait(".method-suggestion", 3000)
   assert((await listMethods()).length === 0, "建议未经确认就写入")
   await inArea(".method-suggestion", "加入研究方法")
-  await inArea(".host-dialog", "保存并启用")
+  await inArea(".host-dialog", "保存")
   const [m] = await listMethods()
   assert(m?.enabled && m.quote.includes("库存"), "没有保留用户引文")
-  await inArea(".nav", "新对话")
+  await inArea(".chat", "新对话")
   assert(!get(".method-suggestion") && !get(".reference"), "新对话仍携带上轮的经验或引用")
   await input("只根据我已启用的方法，查一下分析制造业公司时我关注哪两项变化？不查行情。")
   for (let i = 0; i < 2700; i++) {

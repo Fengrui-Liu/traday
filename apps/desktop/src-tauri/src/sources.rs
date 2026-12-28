@@ -1,6 +1,10 @@
 mod feed;
+mod finnhub;
+mod fred;
 mod mcp;
 mod prices;
+mod stooq;
+mod treasury;
 use crate::tools::{Caller, ConnectionSource, Registry, SourceTool, SHARED};
 use crate::warehouse::{query, Warehouse};
 use chrono::Utc;
@@ -18,7 +22,15 @@ use std::{
 use tokio::sync::OnceCell;
 
 type Result<T> = std::result::Result<T, String>;
-type History = BTreeMap<String, f64>;
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Bar {
+    pub open: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub close: f64,
+    pub volume: Option<i64>,
+}
+type History = BTreeMap<String, Bar>;
 type CacheEntry = (Instant, Arc<OnceCell<Result<History>>>);
 const SYMBOLS: [&str; 4] = ["MU", "NVDA", "AMD", "SPY"];
 
@@ -57,8 +69,8 @@ impl Default for Period {
 #[serde(deny_unknown_fields)]
 struct SingleStock {
     #[schemars(
-        length(min = 1, max = 15),
-        regex(pattern = r"^[A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+)*$")
+        length(min = 1, max = 20),
+        regex(pattern = r"^(?:\^[A-Za-z0-9]{2,10}|[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z]{1,4})?)$")
     )]
     symbol: String,
     #[serde(default)]
@@ -67,21 +79,7 @@ struct SingleStock {
 }
 impl SingleStock {
     fn parameters(self) -> Result<(String, Option<usize>)> {
-        let symbol = self.symbol.to_ascii_uppercase();
-        // Only US Yahoo tickers. A path, query, or URL must never come from the model.
-        let valid = symbol.len() <= 15
-            && symbol
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_uppercase)
-            && symbol.split('-').all(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            });
-        if !valid {
-            return Err("请提供有效的美股代码，类别股请使用连字符".into());
-        }
+        let (symbol, _) = prices::classify_market_symbol(&self.symbol)?;
         let limit = match self.days {
             Period::Label(s) if s == "1y" => None,
             other => {
@@ -101,7 +99,7 @@ impl SingleStock {
 fn market() -> SourceTool {
     SourceTool::new(
         "market",
-        "比较任意 2 至 6 只美股或 ETF 的真实收盘走势。symbols 为股票代码数组，省略时仅默认比较 MU、NVDA、AMD、SPY。列名按传入的大写代码和对应的 代码_MA5 返回。共同交易日首日收盘价归一为 100，MA5 为同尺度五日均线。",
+        "比较任意 2 至 6 只股票、ETF、指数或大宗商品的真实收盘走势（支持美股/ETF、^VIX/^GSPC/^HSI 等指数、0700.HK/7203.JP 等全球股票以及 XAUUSD/CL.F 等商品）。symbols 为代码数组，省略时默认比较 MU、NVDA、AMD、SPY。列名按传入的大写代码和对应的 代码_MA5 返回。共同交易日首日收盘价归一为 100，MA5 为同尺度五日均线。",
         SHARED,
         json!({"asOf":"date","rows":[{"date":"date","day":"MM-DD","MU":"number","NVDA":"number","AMD":"number","SPY":"number","MU_MA5":"number","NVDA_MA5":"number","AMD_MA5":"number","SPY_MA5":"number"}]}),
         |ctx, p: Prices| Box::pin(async move {
@@ -110,46 +108,66 @@ fn market() -> SourceTool {
                 .into_iter().map(|symbol| SingleStock{symbol,days:Period::default()}.parameters().map(|p|p.0))
                 .collect::<Result<Vec<_>>>()?;
             if !(2..=6).contains(&symbols.len()) || symbols.iter().collect::<BTreeSet<_>>().len()!=symbols.len(){
-                return Err("请提供 2 至 6 个不重复的美股代码".into())
+                return Err("请提供 2 至 6 个不重复的有效代码".into())
             }
-            let mut histories=Vec::new();
-            for pair in symbols.chunks(2) {
-                if let [a,b]=pair {
-                    let (a,b)=tokio::try_join!(ctx.sources.history(a,ctx.epoch),ctx.sources.history(b,ctx.epoch))?;
-                    histories.extend([a,b]);
-                }else{histories.push(ctx.sources.history(&pair[0],ctx.epoch).await?)}
-            }
+            let futs = symbols
+                .iter()
+                .map(|sym| {
+                    let sources = ctx.sources;
+                    let epoch = ctx.epoch;
+                    let sym = sym.as_str();
+                    Box::pin(async move { sources.history(sym, epoch).await })
+                        as crate::warehouse::transport::BoxFuture<'_, Result<History>>
+                })
+                .collect();
+            let histories = crate::warehouse::transport::try_join_all(futs).await?;
+            let providers: BTreeSet<&'static str> = symbols
+                .iter()
+                .map(|s| ctx.sources.provider_for_symbol(s))
+                .collect();
             let rows = comparison(&symbols,&histories, p.days as usize)?;
-            Ok(json!({"asOf":rows.as_array().and_then(|r|r.last()).map(|r|&r["date"]),"rows":rows,"connection":connection.id}))
+            Ok(json!({
+                "asOf": rows.as_array().and_then(|r| r.last()).map(|r| &r["date"]),
+                "rows": rows,
+                "connection": connection.id,
+                "providers": providers.into_iter().collect::<Vec<_>>(),
+            }))
         })
     )
 }
-fn yahoo_finance() -> ConnectionSource {
+fn price_tools() -> Vec<SourceTool> {
+    vec![
+        SourceTool::new(
+            "price_history",
+            r#"统一的日线 OHLCV（open/high/low/close/volume）行情工具。支持美股与 ETF（如 NVDA、SPY、BRK-B）、主要指数（^VIX、^TNX、^GSPC、^NDX、^SOX、^HSI、^NKX、^DAX）、全球主要市场股票（如 0700.HK、7203.JP、AZN.UK、SAP.DE）及大宗商品/外汇（如 XAUUSD、CL.F、GC.F）。美股默认走 Yahoo Finance（失败时自动回退 Stooq），非美市场与商品自动路由 Stooq，统一落入本地 stock_daily。days 可选，默认 60 个交易日，支持 2 到 252 或 "1y"。可绘制 Candlestick K 线或 Chart("line", data.rows, "day", ["close"], "number", false, 210)。"#,
+            SHARED,
+            json!({"symbol":"string","currency":"string","asOf":"date",
+                  "quote":{"symbol":"string","currency":"string","close":"number","from":"date","changePct":"number","count":"integer","requested":"integer | null"},
+                  "rows":[{"date":"date","day":"MM-DD","open":"number | null","high":"number | null","low":"number | null","close":"number","volume":"integer | null","ma5":"number | null","ma20":"number | null"}]}),
+            |ctx, p: SingleStock| {
+                Box::pin(async move {
+                    let (symbol, limit) = p.parameters()?;
+                    let prices = ctx.sources.history(&symbol, ctx.epoch).await?;
+                    let mut out = price_window(&symbol, &prices, limit)?;
+                    let provider = ctx.sources.provider_for_symbol(&symbol);
+                    out["providers"] = json!([provider]);
+                    Ok(out)
+                })
+            },
+        ),
+        market(),
+    ]
+}
+
+fn yahoo_finance(tools: Vec<SourceTool>) -> ConnectionSource {
     ConnectionSource {
         id: "yahoo".into(),
         name: "Yahoo Finance".into(),
         kind: "yahoo_finance",
         probe: json!({"name":"price_history","arguments":{"symbol":"SPY","days":2}}),
-        summary: "美股和 ETF 日线 · 本地保存，收盘后增量更新",
+        summary: "美股、ETF 与主要指数日线 OHLCV（自动联动 Stooq 全球行情与备用源，统一入库 stock_daily）",
         external: true,
-        tools: vec![
-            SourceTool::new(
-                "price_history",
-                r#"真实单只美股或 ETF 的收盘价，支持清单外的美股代码。days 可选，默认 60 个交易日，支持 2 到 252 的整数或对应字符串及 "1y"。走势默认给 20、60、120、1y 切换。quote 返回最近收盘价和区间涨跌幅。均线样本不足为 null。推荐 SegmentedControl 和 Chart("line", data.rows, "day", ["close"], "number", false, 210)。"#,
-                SHARED,
-                json!({"symbol":"string","currency":"USD","asOf":"date",
-                      "quote":{"symbol":"string","currency":"USD","close":"number","from":"date","changePct":"number","count":"integer","requested":"integer | null"},
-                      "rows":[{"date":"date","day":"MM-DD","close":"number","ma5":"number | null","ma20":"number | null"}]}),
-                |ctx, p: SingleStock| {
-                    Box::pin(async move {
-                        let (symbol, limit) = p.parameters()?;
-                        let prices = ctx.sources.history(&symbol, ctx.epoch).await?;
-                        price_window(&symbol, &prices, limit)
-                    })
-                },
-            ),
-            market(),
-        ],
+        tools,
     }
 }
 #[derive(Clone, Default, serde::Serialize, Deserialize)]
@@ -161,7 +179,21 @@ pub struct Config {
 }
 impl Config {
     fn registry(&self) -> (Arc<Registry>, Value) {
-        let mut sources = vec![yahoo_finance(), crate::sec::source()];
+        let yahoo_enabled = !self.disabled.contains("yahoo");
+        let stooq_enabled = !self.disabled.contains("stooq");
+        let mut sources = vec![
+            yahoo_finance(if yahoo_enabled { price_tools() } else { vec![] }),
+            crate::sec::source(),
+            crate::financials::source(),
+            fred::source(),
+            treasury::source(),
+            finnhub::source(),
+            stooq::source(if !yahoo_enabled && stooq_enabled {
+                price_tools()
+            } else {
+                vec![]
+            }),
+        ];
         sources.extend(self.feeds.iter().map(feed::Feed::source));
         sources.extend(self.mcps.iter().map(mcp::McpSource::source));
         let available = Value::Array(
@@ -205,8 +237,22 @@ impl Session {
 pub struct Sources {
     pub(crate) warehouse: Arc<Warehouse>,
     pub(crate) connection_dir: std::path::PathBuf,
+    pub(crate) news: crate::news::NewsRuntime,
+    pub(crate) http_yahoo: reqwest::Client,
+    pub(crate) http_app: reqwest::Client,
+    http_sec: Mutex<Option<(String, reqwest::Client)>>,
+    pub(crate) mcp_cache: mcp::McpCache,
     session: Mutex<Session>,
     pub scripts: crate::scripts::Cache,
+}
+fn build_pooled_client(user_agent: &str, timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(6)
+        .user_agent(user_agent)
+        .build()
+        .map_err(|_| "无法创建网络请求客户端".into())
 }
 #[cfg(test)]
 impl Default for Sources {
@@ -235,6 +281,11 @@ impl Sources {
         Ok(Self {
             warehouse: Arc::new(warehouse),
             connection_dir: connection_dir.to_owned(),
+            news: crate::news::NewsRuntime::default(),
+            http_yahoo: build_pooled_client("Mozilla/5.0 traday", 12)?,
+            http_app: build_pooled_client("traday-desktop/0.1", 15)?,
+            http_sec: Mutex::new(None),
+            mcp_cache: mcp::McpCache::default(),
             scripts: Default::default(),
             session: Mutex::new(Session {
                 registry,
@@ -245,6 +296,21 @@ impl Sources {
                 prices: HashMap::new(),
             }),
         })
+    }
+    pub(crate) fn sec_client(&self, user_agent: &str) -> Result<reqwest::Client> {
+        let mut guard = self.http_sec.lock().unwrap();
+        if let Some((cached_ua, client)) = guard.as_ref() {
+            if cached_ua == user_agent {
+                return Ok(client.clone());
+            }
+        }
+        let client = build_pooled_client(user_agent, 22).map_err(|_| "error.secClient")?;
+        *guard = Some((user_agent.to_owned(), client.clone()));
+        Ok(client)
+    }
+    pub fn with_news(mut self, news: crate::news::NewsRuntime) -> Self {
+        self.news = news;
+        self
     }
     pub fn catalog(&self) -> Value {
         let session = self.session.lock().unwrap();
@@ -301,6 +367,7 @@ impl Sources {
         s.available = available;
         s.reset();
         self.scripts.clear();
+        self.mcp_cache.clear();
         drop(s);
         Ok(self.catalog())
     }
@@ -452,13 +519,25 @@ impl Sources {
             }
             found
         };
-        let result = source
-            .invoke(&self.connection_dir, remote_name, args, || {
-                self.access(epoch).map(|_| ())
+        let cache_key = json!([epoch, source_id, remote_name, &args]).to_string();
+        let cell = self.mcp_cache.result_cell(cache_key);
+        let (_, result) = cell
+            .get_or_try_init(|| async {
+                let value = source
+                    .invoke(
+                        &self.connection_dir,
+                        &self.mcp_cache,
+                        epoch,
+                        remote_name,
+                        args,
+                        || self.access(epoch).map(|_| ()),
+                    )
+                    .await?;
+                Ok::<_, String>((Instant::now(), value))
             })
             .await?;
         self.access(epoch)?;
-        Ok(result)
+        Ok(result.clone())
     }
 
     pub fn set_source(
@@ -473,7 +552,12 @@ impl Sources {
             let is_feed = config.feeds.iter().any(|f| f.id == id);
             let is_mcp = config.mcps.iter().any(|m| m.id == id);
             let custom = is_feed || is_mcp;
-            if !custom && !matches!(id.as_str(), "yahoo" | "sec") {
+            if !custom
+                && !matches!(
+                    id.as_str(),
+                    "yahoo" | "sec" | "fred" | "treasury" | "finnhub" | "stooq" | "financials"
+                )
+            {
                 return Err("找不到数据连接".into());
             }
             match enabled {
@@ -523,17 +607,68 @@ impl Sources {
         self.access(epoch)?;
         Ok(plan)
     }
+    pub(crate) fn source_enabled(&self, id: &str, epoch: u64) -> Result<bool> {
+        let s = self.session.lock().unwrap();
+        if s.epoch != epoch || !s.online {
+            return Err("数据授权已变化".into());
+        }
+        Ok(!s.config.disabled.contains(id))
+    }
+
+    pub(crate) fn enabled_price_sources(&self, epoch: u64) -> Result<Vec<&'static str>> {
+        let s = self.session.lock().unwrap();
+        if s.epoch != epoch || !s.online {
+            return Err("数据授权已变化".into());
+        }
+        let mut out = Vec::with_capacity(2);
+        if !s.config.disabled.contains("yahoo") {
+            out.push("yahoo");
+        }
+        if !s.config.disabled.contains("stooq") {
+            out.push("stooq");
+        }
+        Ok(out)
+    }
+
     pub(crate) fn authorized(&self, epoch: u64) -> Result<BTreeMap<String, String>> {
         let s = self.session.lock().unwrap();
         if s.epoch != epoch || !s.online {
             return Err("数据授权已变化".into());
         }
         let mut tables = BTreeMap::new();
-        if !s.config.disabled.contains("yahoo") {
-            tables.insert("stock_daily".into(), "Yahoo Finance".into());
+        let yahoo_on = !s.config.disabled.contains("yahoo");
+        let stooq_on = !s.config.disabled.contains("stooq");
+        match (yahoo_on, stooq_on) {
+            (true, true) => {
+                tables.insert("stock_daily".into(), "Yahoo Finance / Stooq".into());
+            }
+            (true, false) => {
+                tables.insert("stock_daily".into(), "Yahoo Finance".into());
+            }
+            (false, true) => {
+                tables.insert("stock_daily".into(), "Stooq".into());
+            }
+            (false, false) => {}
         }
         if !s.config.disabled.contains("sec") {
             tables.insert("sec_filings".into(), "SEC EDGAR".into());
+            tables.insert("sec_submissions".into(), "SEC EDGAR".into());
+            tables.insert("sec_insiders".into(), "SEC EDGAR".into());
+        }
+        if !s.config.disabled.contains("financials") {
+            tables.insert("company_financials".into(), "公司财报库".into());
+            tables.insert("company_financial_metrics".into(), "公司财报库".into());
+        }
+        if !s.config.disabled.contains("fred") {
+            tables.insert("macro_series".into(), "FRED".into());
+        }
+        if !s.config.disabled.contains("treasury") {
+            tables.insert("treasury_data".into(), "US Treasury".into());
+        }
+        if !s.config.disabled.contains("finnhub") {
+            tables.insert("finnhub_metrics".into(), "Finnhub".into());
+            tables.insert("earnings_calendar".into(), "Finnhub".into());
+            tables.insert("analyst_recommendations".into(), "Finnhub".into());
         }
         for f in &s.config.feeds {
             if !s.config.disabled.contains(&f.id) {
@@ -547,6 +682,7 @@ impl Sources {
         s.online = allow;
         s.reset();
         self.scripts.clear();
+        self.mcp_cache.clear();
         drop(s);
         self.catalog()
     }
@@ -578,7 +714,7 @@ impl Sources {
                 return Err("行情未授权".into());
             }
             s.prices
-                .retain(|_, entry| entry.0.elapsed() < Duration::from_secs(900));
+                .retain(|_, entry| entry.0.elapsed() < Duration::from_secs(1800));
             s.prices
                 .entry(symbol.into())
                 .or_insert_with(|| (Instant::now(), Arc::default()))
@@ -602,7 +738,12 @@ impl Sources {
         value
     }
 
-    pub async fn journal_quotes(&self, symbols: Vec<String>, epoch: u64) -> Result<Value> {
+    pub async fn journal_quotes(
+        &self,
+        symbols: Vec<String>,
+        epoch: u64,
+        cached_only: bool,
+    ) -> Result<Value> {
         let online = self.access(epoch)?;
         let since = Utc::now().date_naive() - chrono::Months::new(6);
         let mut unique = Vec::new();
@@ -615,45 +756,55 @@ impl Sources {
         }
         let mut quotes = serde_json::Map::new();
         for chunk in unique.chunks(4) {
-            let mut results = Vec::new();
-            for sym in chunk {
-                let hist = if online {
-                    match self.history(sym, epoch).await {
-                        Ok(h) => Some(h),
-                        Err(_) => self.local_bars(sym, since).ok(),
-                    }
-                } else {
-                    self.local_bars(sym, since).ok()
-                };
-                results.push((sym.clone(), hist));
-            }
+            let results: Vec<(String, Option<History>)> = if online && !cached_only {
+                let futs = chunk
+                    .iter()
+                    .map(|sym| {
+                        let sym = sym.clone();
+                        Box::pin(async move {
+                            let hist = match self.history(&sym, epoch).await {
+                                Ok(h) => Some(h),
+                                Err(_) => self.local_bars(&sym, since).ok(),
+                            };
+                            (sym, hist)
+                        })
+                            as crate::warehouse::transport::BoxFuture<'_, (String, Option<History>)>
+                    })
+                    .collect();
+                crate::warehouse::transport::join_all(futs).await
+            } else {
+                chunk
+                    .iter()
+                    .map(|sym| (sym.clone(), self.local_bars(sym, since).ok()))
+                    .collect()
+            };
             for (sym, hist) in results {
                 let Some(h) = hist else { continue };
                 if h.is_empty() {
                     continue;
                 }
-                let series: Vec<(&String, &f64)> = h.iter().collect();
+                let series: Vec<(&String, &Bar)> = h.iter().collect();
                 let start = series.len().saturating_sub(60);
                 let slice = &series[start..];
                 let round = |x: f64| (x * 10000.).round() / 10000.;
                 let (as_of, last) = slice[slice.len() - 1];
                 let prev = if slice.len() >= 2 {
-                    *slice[slice.len() - 2].1
+                    slice[slice.len() - 2].1.close
                 } else {
-                    *last
+                    last.close
                 };
                 let change_pct = if prev > 0.0 {
-                    round(((*last / prev) - 1.0) * 100.0)
+                    round(((last.close / prev) - 1.0) * 100.0)
                 } else {
                     0.0
                 };
-                let sparkline: Vec<f64> = slice.iter().map(|(_, p)| round(**p)).collect();
+                let sparkline: Vec<f64> = slice.iter().map(|(_, b)| round(b.close)).collect();
                 quotes.insert(
                     sym.clone(),
                     json!({
                         "symbol": sym,
                         "asOf": as_of,
-                        "close": round(*last),
+                        "close": round(last.close),
                         "prevClose": round(prev),
                         "changePct": change_pct,
                         "sparkline": sparkline,
@@ -671,18 +822,50 @@ fn price_window(symbol: &str, history: &History, limit: Option<usize>) -> Result
     let series: Vec<_> = history.iter().collect();
     let first = series.len().saturating_sub(limit.unwrap_or(series.len()));
     let round = |x: f64| (x * 10000.).round() / 10000.;
-    let rows:Vec<_>=(first..series.len()).map(|i|{
-        let (date,close)=series[i];
-        let mean=|n:usize| (i+1>=n).then(||round(series[i+1-n..=i].iter().map(|(_,p)|**p).sum::<f64>()/n as f64));
-        json!({"date":date,"day":&date[5..],"close":round(*close),"ma5":mean(5),"ma20":mean(20)})
-    }).collect();
+    let rows: Vec<_> = (first..series.len())
+        .map(|i| {
+            let (date, bar) = series[i];
+            let mean = |n: usize| {
+                (i + 1 >= n).then(|| {
+                    round(
+                        series[i + 1 - n..=i]
+                            .iter()
+                            .map(|(_, b)| b.close)
+                            .sum::<f64>()
+                            / n as f64,
+                    )
+                })
+            };
+            json!({
+                "date": date,
+                "day": &date[5..],
+                "open": bar.open.map(round),
+                "high": bar.high.map(round),
+                "low": bar.low.map(round),
+                "close": round(bar.close),
+                "volume": bar.volume,
+                "ma5": mean(5),
+                "ma20": mean(20),
+            })
+        })
+        .collect();
     let (as_of, last) = series[series.len() - 1];
     let (from, start) = series[first];
+    let currency = prices::symbol_currency(symbol);
     Ok(json!({
-        "symbol":symbol,"currency":"USD","asOf":as_of,
-        "quote":{"symbol":symbol,"currency":"USD","close":round(*last),"from":from,
-                 "changePct":round((last/start-1.)*100.),"count":rows.len(),"requested":limit},
-        "rows":rows
+        "symbol": symbol,
+        "currency": currency,
+        "asOf": as_of,
+        "quote": {
+            "symbol": symbol,
+            "currency": currency,
+            "close": round(last.close),
+            "from": from,
+            "changePct": round((last.close / start.close - 1.) * 100.),
+            "count": rows.len(),
+            "requested": limit,
+        },
+        "rows": rows
     }))
 }
 fn comparison(symbols: &[String], histories: &[History], n: usize) -> Result<Value> {
@@ -698,9 +881,9 @@ fn comparison(symbols: &[String], histories: &[History], n: usize) -> Result<Val
     for i in first..dates.len() {
         let mut row = json!({"date":dates[i],"day":&dates[i][5..]});
         for (ticker, h) in symbols.iter().zip(histories) {
-            let scale = 10000. / h[dates[first]];
-            row[ticker.as_str()] = json!((h[dates[i]] * scale).round() / 100.);
-            let sum: f64 = dates[i - 4..=i].iter().map(|d| h[*d]).sum();
+            let scale = 10000. / h[dates[first]].close;
+            row[ticker.as_str()] = json!((h[dates[i]].close * scale).round() / 100.);
+            let sum: f64 = dates[i - 4..=i].iter().map(|d| h[*d].close).sum();
             row[format!("{ticker}_MA5")] = json!((sum / 5. * scale).round() / 100.);
         }
         rows.push(row)
@@ -713,18 +896,37 @@ fn parse_yahoo(symbol: &str, data: &Value, now: chrono::DateTime<Utc>) -> Result
     if meta["symbol"] != symbol {
         return Err(format!("Yahoo Finance 未返回 {symbol} 的匹配行情"));
     }
-    if meta["currency"] != "USD"
-        || !matches!(meta["instrumentType"].as_str(), Some("EQUITY" | "ETF"))
-    {
-        return Err(format!("{symbol} 不是受支持的美元股票或 ETF"));
+    let is_index = prices::is_yahoo_index(symbol);
+    let valid_type = if is_index {
+        matches!(
+            meta["instrumentType"].as_str(),
+            Some("INDEX" | "EQUITY" | "ETF")
+        )
+    } else {
+        meta["currency"] == "USD"
+            && matches!(meta["instrumentType"].as_str(), Some("EQUITY" | "ETF"))
+    };
+    if !valid_type {
+        return Err(format!("{symbol} 不是受支持的美元股票、ETF 或市场指数"));
     }
     let timestamps = chart["timestamp"].as_array().ok_or("缺少行情日期")?;
-    let closes = chart["indicators"]["quote"][0]["close"]
-        .as_array()
-        .ok_or("缺少收盘价")?;
+    let quote = &chart["indicators"]["quote"][0];
+    let closes = quote["close"].as_array().ok_or("缺少收盘价")?;
+    let opens = quote["open"].as_array();
+    let highs = quote["high"].as_array();
+    let lows = quote["low"].as_array();
+    let volumes = quote["volume"].as_array();
+    let pos = |arr: Option<&Vec<Value>>, idx: usize| {
+        arr.and_then(|a| a.get(idx))
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x > 0.0)
+    };
     let mut prices = History::new();
-    for (stamp, close) in timestamps.iter().zip(closes) {
-        if let (Some(time), Some(price)) = (stamp.as_i64(), close.as_f64().filter(|x| *x > 0.)) {
+    for (idx, (stamp, close)) in timestamps.iter().zip(closes).enumerate() {
+        if let (Some(time), Some(close_v)) = (
+            stamp.as_i64(),
+            close.as_f64().filter(|x| x.is_finite() && *x > 0.0),
+        ) {
             if let Some(day) = chrono::DateTime::from_timestamp(time, 0) {
                 if day > now
                     || (day.date_naive() == now.date_naive()
@@ -734,7 +936,35 @@ fn parse_yahoo(symbol: &str, data: &Value, now: chrono::DateTime<Utc>) -> Result
                 {
                     continue;
                 }
-                prices.insert(day.date_naive().to_string(), price);
+                let open = pos(opens, idx);
+                let mut high = pos(highs, idx);
+                let mut low = pos(lows, idx);
+                if let (Some(h), Some(l)) = (high, low) {
+                    if h < l {
+                        high = None;
+                        low = None;
+                    }
+                }
+                let volume = volumes
+                    .and_then(|a| a.get(idx))
+                    .and_then(|v| {
+                        v.as_i64().or_else(|| {
+                            v.as_f64()
+                                .filter(|f| f.is_finite() && *f >= 0.0)
+                                .map(|f| f.round() as i64)
+                        })
+                    })
+                    .filter(|v| *v >= 0);
+                prices.insert(
+                    day.date_naive().to_string(),
+                    Bar {
+                        open,
+                        high,
+                        low,
+                        close: close_v,
+                        volume,
+                    },
+                );
             }
         }
     }

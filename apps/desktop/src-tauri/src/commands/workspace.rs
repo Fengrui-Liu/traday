@@ -59,8 +59,11 @@ pub(crate) async fn journal_quotes(
     sources: State<'_, Arc<sources::Sources>>,
     symbols: Vec<String>,
     epoch: u64,
+    cached_only: Option<bool>,
 ) -> Result<Value> {
-    sources.journal_quotes(symbols, epoch).await
+    sources
+        .journal_quotes(symbols, epoch, cached_only.unwrap_or(false))
+        .await
 }
 #[tauri::command]
 pub(crate) fn news_status(
@@ -70,14 +73,9 @@ pub(crate) fn news_status(
 ) -> Result<news::NewsStatus> {
     let cfg = db.news_config()?;
     let saved = db.saved_news()?;
-    let (configured, source, hint) = match news_rt.resolve_finnhub_key(&dir) {
-        Some((_, src, masked)) => (true, src, masked),
-        None => (false, String::new(), String::new()),
-    };
+    let configured = news_rt.resolve_finnhub_key(&dir).is_some();
     Ok(news::NewsStatus {
         finnhub_configured: configured,
-        finnhub_source: source,
-        finnhub_hint: hint,
         feeds: cfg.feeds,
         saved,
     })
@@ -94,6 +92,33 @@ pub(crate) async fn fetch_news(
     news::fetch_batch(&db, &news_rt, &dir, online, input).await
 }
 #[tauri::command]
+pub(crate) async fn translate_news(
+    db: State<'_, store::Store>,
+    dir: State<'_, PathBuf>,
+    connections: State<'_, model::Connections>,
+    input: news::NewsTranslateInput,
+) -> Result<news::NewsTranslateOutput> {
+    let translator = if !input.cached_only && input.engine == "ai" {
+        match input.provider.as_deref() {
+            Some("http") => {
+                let endpoint = connections.select(&dir, input.http_id.as_deref())?;
+                Some(model::Translator {
+                    provider: "http".into(),
+                    endpoint: Some(endpoint),
+                })
+            }
+            Some(p @ ("codex" | "claude" | "antigravity")) => Some(model::Translator {
+                provider: p.into(),
+                endpoint: None,
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    news::translate_stories(&db, translator, input).await
+}
+#[tauri::command]
 pub(crate) fn save_news_item(
     db: State<store::Store>,
     item: news::NewsStory,
@@ -107,19 +132,6 @@ pub(crate) fn save_news_feeds(
     feeds: Vec<news::CustomFeed>,
 ) -> Result<Vec<news::CustomFeed>> {
     Ok(db.save_news_config(news::NewsConfig { feeds })?.feeds)
-}
-#[tauri::command]
-pub(crate) async fn set_finnhub_key(
-    news_rt: State<'_, news::NewsRuntime>,
-    key: Option<String>,
-) -> Result<()> {
-    match key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-        None => news_rt.set_session_key(None),
-        Some(k) => {
-            news::verify_finnhub_key(k).await?;
-            news_rt.set_session_key(Some(k.to_owned()))
-        }
-    }
 }
 #[tauri::command]
 pub(crate) fn get_change(state: State<store::Store>, operation_id: String) -> Result<Option<i64>> {

@@ -2,6 +2,7 @@ import { useMemo } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@openuidev/react-ui"
 import { ArrowLeft, ChevronLeft, ChevronRight, MessageSquareText, Pencil } from "lucide-react"
+import { PageHeader } from "../../components/Controls"
 import {
   daysUntil,
   formatPrice,
@@ -43,36 +44,22 @@ export function DailyLayeredView({
   const reviewCount = entries.filter((e) => hasPendingReview(e, today)).length
 
   return (
-    <div className="jd-root">
-      <header className="jday-header">
-        <div className="jday-top-row">
-          <div className="jday-top-left">
-            <Button
-              size="small"
-              variant="secondary"
-              iconLeft={<ArrowLeft size={14} />}
-              onClick={journal.backToMatrix}
-            >
-              {t("journal.day.backMatrix")}
-            </Button>
-            <span className="jday-eyebrow">DAILY RESEARCH RECORD</span>
-            <div className="jday-counters">
-              <span>
-                EVENTS <b>{day.sharedEvents.length}</b>
-              </span>
-              <span>
-                MACRO <b>{day.macroJudgments.length}</b>
-              </span>
-              <span>
-                CHANGES <b>{entries.length}</b>
-              </span>
-              <span>
-                REVIEW <b className="jday-bronze">{reviewCount}</b>
-              </span>
-            </div>
-          </div>
-
-          <div className="jday-top-right">
+    <div className="wp-page jd-root">
+      <PageHeader
+        titleGroupClassName="jday-title-group"
+        leading={
+          <Button
+            size="small"
+            variant="secondary"
+            iconLeft={<ArrowLeft size={14} />}
+            onClick={journal.backToMatrix}
+          >
+            {t("journal.day.backMatrix")}
+          </Button>
+        }
+        title={t("journal.day.title", { date: sessionDate })}
+        actions={
+          <>
             <Button
               size="small"
               variant="secondary"
@@ -99,24 +86,32 @@ export function DailyLayeredView({
             >
               {t("journal.day.editLayered")}
             </Button>
-            <Button
-              size="small"
-              className="jm-primary-btn"
-              iconLeft={<MessageSquareText size={13} />}
-              onClick={askAssistant}
-            >
+            <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
               {t("journal.day.aiReviewToday")}
             </Button>
-          </div>
-        </div>
+          </>
+        }
+      />
 
-        <div className="jday-title-block">
-          <h1>{t("journal.day.title", { date: sessionDate })}</h1>
-          <p className="secondary">
-            {day.marketNote || day.headline || t("journal.day.fallbackNote", { count: entries.length })}
-          </p>
+      <div className="wp-bar">
+        <p className="jday-note secondary">
+          {day.marketNote || day.headline || t("journal.day.fallbackNote", { count: entries.length })}
+        </p>
+        <div className="jday-counters">
+          <span>
+            {t("journal.day.cntEvents")} <b>{day.sharedEvents.length}</b>
+          </span>
+          <span>
+            {t("journal.day.cntMacro")} <b>{day.macroJudgments.length}</b>
+          </span>
+          <span>
+            {t("journal.day.cntChanges")} <b>{entries.length}</b>
+          </span>
+          <span>
+            {t("journal.day.cntReview")} <b className="jday-bronze">{reviewCount}</b>
+          </span>
         </div>
-      </header>
+      </div>
 
       <div className="jd-scroll">
         {/* Section 1: Shared Upcoming Events */}

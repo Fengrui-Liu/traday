@@ -4,6 +4,7 @@ import { Button, Input, TextArea } from "@openuidev/react-ui"
 import { Plus, Trash2 } from "lucide-react"
 import { getResolvedLocale } from "../../lib/i18n"
 import { Modal } from "../../components/Modal"
+import { Select } from "../../components/Controls"
 import { tagsOf } from "../../lib/tags"
 import {
   convictionLabel,
@@ -186,8 +187,9 @@ export function JournalEntryModal({
           </label>
           <label>
             {t("journal.modal.stance")}
-            <select
-              className="jf-select"
+            <Select
+              size="md"
+              fullWidth
               value={item.stance}
               onChange={(e) => setItem({ ...item, stance: e.target.value as Stance })}
             >
@@ -196,15 +198,16 @@ export function JournalEntryModal({
                   {t(`journal.stance.${s}`)}
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
         </div>
 
         <div className="jf-grid-4">
           <label>
             {t("journal.modal.conviction")}
-            <select
-              className="jf-select"
+            <Select
+              size="md"
+              fullWidth
               value={item.conviction}
               onChange={(e) => setItem({ ...item, conviction: e.target.value as Conviction })}
             >
@@ -213,7 +216,7 @@ export function JournalEntryModal({
                   {t(`journal.conviction.${c}`)}
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
           <label>
             {t("journal.modal.anchorPrice")}
@@ -354,14 +357,15 @@ export function JournalEntryModal({
           </div>
           {item.catalysts.map((c, idx) => (
             <div key={idx} className="jf-catalyst-row">
-              <select
-                className="jf-select"
+              <Select
+                size="md"
+                fullWidth
                 value={c.kind}
                 onChange={(e) => updateCatalyst(idx, { kind: e.target.value as CatalystKind })}
               >
                 <option value="upcoming">{t("journal.modal.upcoming")}</option>
                 <option value="past">{t("journal.detail.occurred")}</option>
-              </select>
+              </Select>
               <Input
                 placeholder={t("journal.modal.eventTitle")}
                 value={c.title}
@@ -645,8 +649,9 @@ export function JournalDayModal({
           </div>
           {day.sharedEvents.map((ev, i) => (
             <div key={i} className="jf-catalyst-row">
-              <select
-                className="jf-select"
+              <Select
+                size="md"
+                fullWidth
                 value={ev.category}
                 onChange={(e) =>
                   setDay((d) => ({
@@ -659,7 +664,7 @@ export function JournalDayModal({
               >
                 <option value="宏观">{t("journal.day.catMacro")}</option>
                 <option value="行业">{t("journal.day.catSector")}</option>
-              </select>
+              </Select>
               <Input
                 placeholder={t("journal.modal.eventTitle")}
                 value={ev.title}
@@ -732,8 +737,9 @@ export function JournalDayModal({
                     }))
                   }
                 />
-                <select
-                  className="jf-select"
+                <Select
+                  size="md"
+                  fullWidth
                   value={item.evidence}
                   onChange={(e) =>
                     setDay((d) => ({
@@ -749,7 +755,7 @@ export function JournalDayModal({
                       {t(`journal.evidence.${k}`)}
                     </option>
                   ))}
-                </select>
+                </Select>
                 <button
                   type="button"
                   className="jf-del-icon"

@@ -3,10 +3,41 @@ use super::*;
 use crate::sources::Sources;
 use reqwest::{header, RequestBuilder, StatusCode};
 use serde_json::Value;
-use std::time::Duration;
+use std::{future::Future, pin::Pin, time::Duration};
+
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) async fn try_join_all<'a, T, E>(
+    futures: Vec<BoxFuture<'a, std::result::Result<T, E>>>,
+) -> std::result::Result<Vec<T>, E> {
+    futures_util::future::try_join_all(futures).await
+}
+
+pub(crate) async fn join_all<'a, T>(futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
+    futures_util::future::join_all(futures).await
+}
 
 fn sec_host(host: &str) -> bool {
     matches!(host, "www.sec.gov" | "data.sec.gov")
+}
+
+fn host_concurrency(host: &str) -> usize {
+    match host {
+        "data.sec.gov" | "www.sec.gov" | "finnhub.io" => 2,
+        _ => 3,
+    }
+}
+
+fn host_interval_ms(host: &str) -> i64 {
+    match host {
+        "data.sec.gov" => 200,
+        "www.sec.gov" => 250,
+        "query1.finance.yahoo.com" | "api.fiscaldata.treasury.gov" => 250,
+        "fred.stlouisfed.org" => 350,
+        "stooq.com" => 400,
+        "finnhub.io" => 1050,
+        _ => 500,
+    }
 }
 
 // Inspect only the beginning of an error page. Never surface or persist raw HTML.
@@ -102,7 +133,7 @@ impl Warehouse {
     }
 }
 impl Sources {
-    pub(crate) async fn download(
+    pub(crate) async fn download_bytes(
         &self,
         epoch: u64,
         host: &str,
@@ -110,15 +141,15 @@ impl Sources {
         old: &Stamp,
         ttl: i64,
         max: usize,
-    ) -> Result<(Option<Value>, Stamp)> {
+    ) -> Result<(Option<Vec<u8>>, Stamp)> {
         let w = &self.warehouse;
-        let _gate = w.lock(&format!("http:{host}")).await;
+        let host_sem = w.host_semaphore(host, host_concurrency(host));
+        let _host_slot = host_sem
+            .acquire_owned()
+            .await
+            .map_err(|_| "主机下载队列已关闭")?;
         let _slot = w.downloads.acquire().await.map_err(|_| "下载队列已关闭")?;
-        let interval = match host {
-            "data.sec.gov" => 200,
-            "query1.finance.yahoo.com" => 300,
-            _ => 1000,
-        };
+        let interval = host_interval_ms(host);
         // A deployment may configure a lower per-host daily allowance.
         let key = format!(
             "TRADAY_DAILY_LIMIT_{}",
@@ -128,15 +159,19 @@ impl Sources {
             .ok()
             .and_then(|n| n.parse::<i64>().ok())
             .filter(|n| *n >= 0);
-        loop {
-            if !self.access(epoch)? {
-                return Err("公开数据访问已关闭".into());
+        // Pace request starts per host without serializing full HTTP downloads.
+        {
+            let _pace = w.lock(&format!("http:{host}")).await;
+            loop {
+                if !self.access(epoch)? {
+                    return Err("公开数据访问已关闭".into());
+                }
+                let delay = w.reserve(host, Utc::now().timestamp_millis(), interval, quota)?;
+                if delay == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay.min(1500))).await;
             }
-            let delay = w.reserve(host, Utc::now().timestamp_millis(), interval, quota)?;
-            if delay == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(delay.min(1500))).await;
         }
         if let Some(etag) = &old.etag {
             req = req.header(header::IF_NONE_MATCH, etag)
@@ -243,12 +278,49 @@ impl Sources {
             buf.extend_from_slice(&bytes)
         }
         self.access(epoch)?;
-        let data = tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&buf))
-            .await
-            .map_err(|_| "解析数据失败")?
-            .map_err(|_| "接口未返回有效 JSON")?;
         w.success(host)?;
-        Ok((Some(data), stamp))
+        Ok((Some(buf), stamp))
+    }
+
+    pub(crate) async fn download_text(
+        &self,
+        epoch: u64,
+        host: &str,
+        req: RequestBuilder,
+        old: &Stamp,
+        ttl: i64,
+        max: usize,
+    ) -> Result<(Option<String>, Stamp)> {
+        let (buf, stamp) = self.download_bytes(epoch, host, req, old, ttl, max).await?;
+        let text = match buf {
+            Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| "来源未返回有效 UTF-8 文本")?),
+            None => None,
+        };
+        Ok((text, stamp))
+    }
+
+    pub(crate) async fn download(
+        &self,
+        epoch: u64,
+        host: &str,
+        req: RequestBuilder,
+        old: &Stamp,
+        ttl: i64,
+        max: usize,
+    ) -> Result<(Option<Value>, Stamp)> {
+        let (buf, stamp) = self.download_bytes(epoch, host, req, old, ttl, max).await?;
+        let data = match buf {
+            Some(bytes) => {
+                let value =
+                    tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&bytes))
+                        .await
+                        .map_err(|_| "解析数据失败")?
+                        .map_err(|_| "接口未返回有效 JSON")?;
+                Some(value)
+            }
+            None => None,
+        };
+        Ok((data, stamp))
     }
 }
 
@@ -428,5 +500,39 @@ mod tests {
             retry_seconds(Some("Wed, 21 Oct 2015 07:28:00 GMT"), 1445412470),
             Some(10)
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_join_helpers_preserve_order_and_short_circuit_errors() {
+        let futs: Vec<BoxFuture<'_, std::result::Result<usize, &'static str>>> = vec![
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(1)
+            }),
+            Box::pin(async { Ok(2) }),
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(3)
+            }),
+        ];
+        assert_eq!(try_join_all(futs).await.unwrap(), vec![1, 2, 3]);
+
+        let failing: Vec<BoxFuture<'_, std::result::Result<usize, &'static str>>> = vec![
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(1)
+            }),
+            Box::pin(async { Err("boom") }),
+        ];
+        assert_eq!(try_join_all(failing).await, Err("boom"));
+
+        let all: Vec<BoxFuture<'_, usize>> = vec![
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                10
+            }),
+            Box::pin(async { 20 }),
+        ];
+        assert_eq!(join_all(all).await, vec![10, 20]);
     }
 }

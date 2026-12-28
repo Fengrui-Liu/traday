@@ -1,5 +1,6 @@
 import { agUIAdapter, type ChatLLM } from "@openuidev/react-headless"
 import { startTurn, cancelTurn } from "../../lib/ipc/assistant"
+import { clearQueryCache } from "../../lib/ipc"
 import { Channel } from "@tauri-apps/api/core"
 import type { ContextType } from "react"
 import { uid, type Target } from "../boards/board"
@@ -35,6 +36,7 @@ export type Run = {
 type StreamEvent = {
   type: string
   toolCallId?: string
+  toolCallName?: string
   delta?: string
   item?: string
   messageId?: string
@@ -188,6 +190,7 @@ export function createChatLLM(getRun: () => Run): ChatLLM {
               if (!event.delta) return
             }
             if (event.type === "TOOL_CALL_START") {
+              if (event.toolCallName === "render_financials_receipt") clearQueryCache()
               if (shown) send({ type: "TEXT_MESSAGE_END", messageId: runId })
               partial = shown = ""
             }

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { PanelLeft, PanelRight, Search } from "lucide-react"
+import { PanelLeft, PanelRight, RotateCw, Search } from "lucide-react"
 import { IconButton } from "@openuidev/react-ui"
 import { workspacePrefs } from "../features/settings/preferences"
-import { compactBelow, panelSize, type PanelMode } from "./windowLayout"
+import { compactBelow, panelSize, readPanelWidth, writePanelWidth, type PanelMode } from "./windowLayout"
 
 export type WindowChrome = ReturnType<typeof useWindowChrome>
 export function useWindowChrome() {
@@ -68,7 +68,22 @@ export function useWindowChrome() {
   }
 }
 
-export function WindowToolbar({ chrome, search }: { chrome: WindowChrome; search: () => void }) {
+export type ToolbarUpdate = {
+  label: string
+  title: string
+  disabled: boolean
+  onClick: () => void
+}
+
+export function WindowToolbar({
+  chrome,
+  search,
+  update,
+}: {
+  chrome: WindowChrome
+  search: () => void
+  update?: ToolbarUpdate
+}) {
   const { t } = useTranslation()
   const sidebar = chrome.expanded ? t("nav.closeSidebar") : t("nav.openSidebar")
   const assistant = chrome.open ? t("nav.closeAssistant") : t("nav.openAssistant")
@@ -103,51 +118,51 @@ export function WindowToolbar({ chrome, search }: { chrome: WindowChrome; search
         <span>{t("nav.search")}</span>
         <kbd>⌘K</kbd>
       </button>
-      <IconButton
-        variant="tertiary"
-        size="small"
-        className="chrome-toggle"
-        icon={<PanelRight size={17} />}
-        aria-label={assistant}
-        aria-controls="research-assistant"
-        aria-expanded={chrome.open}
-        aria-keyshortcuts="Alt+Meta+I"
-        title={assistant + "　⌥⌘I"}
-        onClick={() => chrome.assistant(!chrome.open)}
-      />
+      <div className="window-toolbar-end">
+        {update && (
+          <button
+            type="button"
+            className="chrome-update-btn"
+            disabled={update.disabled}
+            title={update.title}
+            aria-label={update.label}
+            onClick={update.onClick}
+          >
+            <RotateCw size={13} aria-hidden="true" />
+            <span>{update.label}</span>
+          </button>
+        )}
+        <IconButton
+          variant="tertiary"
+          size="small"
+          className="chrome-toggle"
+          icon={<PanelRight size={17} />}
+          aria-label={assistant}
+          aria-controls="research-assistant"
+          aria-expanded={chrome.open}
+          aria-keyshortcuts="Alt+Meta+I"
+          title={assistant + "　⌥⌘I"}
+          onClick={() => chrome.assistant(!chrome.open)}
+        />
+      </div>
     </header>
   )
 }
 
-function preferredWidth(mode: PanelMode) {
-  const value = Number(workspacePrefs().getItem("assistant.width." + mode))
-  return Number.isFinite(value) && value > 0 ? value : undefined
-}
 type Drag = { id: number; start: number; width: number; mode: PanelMode }
 
-export function AssistantPane({
-  chrome,
-  board,
-  editing,
-  children,
-}: {
-  chrome: WindowChrome
-  board: boolean
-  editing: boolean
-  children: ReactNode
-}) {
+export function AssistantPane({ chrome, children }: { chrome: WindowChrome; children: ReactNode }) {
   const { t } = useTranslation()
   const { compact, open } = chrome
-  const mode: PanelMode = compact ? "floating" : editing ? "editing" : "browsing"
+  const mode: PanelMode = compact ? "floating" : "docked"
   const [viewport, resize] = useState(window.innerWidth)
   const [widths, setWidths] = useState(() => ({
-    floating: preferredWidth("floating"),
-    browsing: preferredWidth("browsing"),
-    editing: preferredWidth("editing"),
+    floating: readPanelWidth(workspacePrefs(), "floating"),
+    docked: readPanelWidth(workspacePrefs(), "docked"),
   }))
   const drag = useRef<Drag | undefined>(undefined)
   const [proposed, propose] = useState<number>()
-  const { min, max, width } = panelSize(viewport, mode, board, proposed ?? widths[mode])
+  const { min, max, width } = panelSize(viewport, mode, proposed ?? widths[mode])
   useEffect(() => {
     const update = () => resize(window.innerWidth)
     window.addEventListener("resize", update)
@@ -159,10 +174,8 @@ export function AssistantPane({
   }
   useEffect(cancel, [mode, open])
   function save(next?: number) {
-    const value = next === undefined ? undefined : panelSize(viewport, mode, board, next).width
-    const key = "assistant.width." + mode
-    if (value === undefined) workspacePrefs().removeItem(key)
-    else workspacePrefs().setItem(key, String(value))
+    const value = next === undefined ? undefined : panelSize(viewport, mode, next).width
+    writePanelWidth(workspacePrefs(), mode, value)
     setWidths((old) => ({ ...old, [mode]: value }))
   }
   return (

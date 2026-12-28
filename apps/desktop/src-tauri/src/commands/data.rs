@@ -119,3 +119,10 @@ pub(crate) async fn query_data(
 pub(crate) fn cancel_query(sources: State<Arc<sources::Sources>>, query_id: uuid::Uuid) {
     sources.scripts.cancel(query_id)
 }
+#[tauri::command]
+pub(crate) fn undo_financials_batch(
+    sources: State<Arc<sources::Sources>>,
+    batch_id: String,
+) -> Result<Value> {
+    crate::financials::undo_batch(&sources.warehouse, &batch_id)
+}

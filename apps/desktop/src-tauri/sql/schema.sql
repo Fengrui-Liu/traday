@@ -78,3 +78,14 @@ CREATE TABLE IF NOT EXISTS news_config (
   id INTEGER PRIMARY KEY CHECK(id=1),
   config TEXT NOT NULL CHECK(json_valid(config))
 ) STRICT;
+
+-- Cached headline & summary translations keyed by (story_id, target locale, translation engine).
+CREATE TABLE IF NOT EXISTS news_translations (
+  story_id TEXT NOT NULL,
+  locale TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (story_id, locale, engine)
+) STRICT;

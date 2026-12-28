@@ -53,7 +53,7 @@ pub fn source() -> ConnectionSource {
             ),
             SourceTool::new(
                 "sqlite_query",
-                "查询本地数据仓库。仅一条 SQLite SELECT (含非递归 WITH)，仅限 sqlite_tables 列出的表。筛选值使用 ? 占位符和同序 params，计算列用 AS 取名。查询 stock_daily 或 sec_filings 时通过 symbols 指定要同步的代码（最多 6 个），留空仅读取已入仓记录。sec_filings 受披露日期限制。先聚合，再返回展示需要的行。",
+                "查询本地数据仓库。仅一条 SQLite SELECT (含非递归 WITH)，仅限 sqlite_tables 列出的表。筛选值使用 ? 占位符和同序 params，计算列用 AS 取名。查询 stock_daily 或 sec_filings 时通过 symbols 指定要同步的代码（最多 6 个），留空仅读取已入仓记录。stock_daily 统一存储美股、指数、全球股票与商品日线 OHLCV（source 标明 yahoo 或 stooq）。sec_filings、sec_submissions、sec_insiders、company_financials、company_financial_metrics 均按披露日隔离未来信息。先聚合，再返回展示需要的行。",
                 SHARED,
                 json!({"rows":[],"columns":[],"truncated":false,"asOf":"查询时刻"}),
                 |ctx, q:Query| Box::pin(execute(ctx,q)),
@@ -62,18 +62,97 @@ pub fn source() -> ConnectionSource {
     }
 }
 
+pub(super) struct PitView {
+    pub(super) public: &'static str,
+    pub(super) internal: &'static str,
+    pub(super) date_col: &'static str,
+    pub(super) columns: Option<&'static [&'static str]>,
+    pub(super) hidden: &'static [&'static str],
+    /// When set, keep only the latest disclosure version (`ORDER BY date_col DESC`)
+    /// available on or before the PIT cutoff per partition key.
+    pub(super) latest_by: Option<&'static [&'static str]>,
+}
+
+impl PitView {
+    fn select_list(&self) -> String {
+        match self.columns {
+            Some(cols) => cols.join(","),
+            None => "*".into(),
+        }
+    }
+}
+
+pub(super) const PIT_VIEWS: &[PitView] = &[
+    PitView {
+        public: "sec_filings",
+        internal: "_filings",
+        date_col: "filed",
+        columns: None,
+        hidden: &[],
+        latest_by: None,
+    },
+    PitView {
+        public: "sec_submissions",
+        internal: "_sec_submissions",
+        date_col: "filed_date",
+        columns: None,
+        hidden: &[],
+        latest_by: None,
+    },
+    PitView {
+        public: "sec_insiders",
+        internal: "_sec_insiders",
+        date_col: "filed_date",
+        columns: None,
+        hidden: &[],
+        latest_by: None,
+    },
+    PitView {
+        public: "company_financials",
+        internal: "_company_financials",
+        date_col: "filed_date",
+        columns: Some(crate::financials::PUBLIC_FINANCIAL_COLUMNS),
+        hidden: &["batch_id"],
+        latest_by: Some(&["symbol", "fiscal_year", "fiscal_period", "basis"]),
+    },
+    PitView {
+        public: "company_financial_metrics",
+        internal: "_company_financial_metrics",
+        date_col: "filed_date",
+        columns: Some(crate::financials::PUBLIC_METRIC_COLUMNS),
+        hidden: &["batch_id"],
+        latest_by: Some(&[
+            "symbol",
+            "fiscal_year",
+            "fiscal_period",
+            "basis",
+            "metric_key",
+        ]),
+    },
+];
+
+fn pit_view(table: &str) -> Option<&'static PitView> {
+    PIT_VIEWS.iter().find(|v| v.public == table)
+}
+
 fn describe(ctx: Context<'_>) -> Result<Value> {
     let allowed = ctx.sources.authorized(ctx.epoch)?;
     ctx.sources.warehouse.with(|db| {
         let mut rows = vec![];
         for (table, name) in allowed {
-            let internal = if table == "sec_filings" { "_filings" } else { &table };
+            let pit = pit_view(&table);
+            let internal = pit.map(|v| v.internal).unwrap_or(table.as_str());
+            let hidden = pit.map(|v| v.hidden).unwrap_or(&[]);
             let mut stmt = db.prepare(&format!("PRAGMA table_info({})",ident(internal)))?;
             let mut cols = vec![];
             let mut keys = BTreeMap::new();
             let mut cursor = stmt.query([])?;
             while let Some(row) = cursor.next()? {
-                let column = ident(&row.get::<_,String>(1)?);
+                let raw_col = row.get::<_, String>(1)?;
+                if hidden.contains(&raw_col.as_str()) {
+                    continue;
+                }
+                let column = ident(&raw_col);
                 cols.push(format!("{} {}",column,row.get::<_,String>(2)?));
                 let key = row.get::<_,u32>(5)?;
                 if key > 0 { keys.insert(key, column); }
@@ -108,12 +187,14 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
             .ok_or("无效的财报披露日")?
     };
     let allowed = ctx.sources.authorized(ctx.epoch)?;
+    let price_sources = ctx.sources.enabled_price_sources(ctx.epoch)?;
     let request = Arc::new(req);
     let warehouse = &ctx.sources.warehouse;
-    let run = |check_only, need_filings: bool| {
+    let run = |check_only: bool, target_tables: Option<BTreeSet<String>>| {
         let path = warehouse.path.clone();
         let request = request.clone();
         let allowed = allowed.clone();
+        let price_sources = price_sources.clone();
         let slots = warehouse.queries.clone();
         let limit = if ctx.caller == Caller::Agent {
             250
@@ -127,7 +208,9 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
                 select(
                     &path,
                     allowed,
-                    need_filings.then_some(cutoff),
+                    &price_sources,
+                    target_tables.as_ref(),
+                    (!check_only).then_some(cutoff),
                     &request,
                     limit,
                     check_only,
@@ -138,7 +221,7 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
         }
     };
     // Resolve dependencies with SQLite's own parser before doing any I/O.
-    let (tables, _) = run(true, false).await?;
+    let (tables, _) = run(true, None).await?;
     let symbols = request
         .symbols
         .iter()
@@ -152,8 +235,18 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
     for t in &tables {
         match t.as_str() {
             "stock_daily" => {
-                for sym in &symbols {
-                    ctx.sources.history(sym, ctx.epoch).await?;
+                if !symbols.is_empty() {
+                    let futs = symbols
+                        .iter()
+                        .map(|sym| {
+                            let sources = ctx.sources;
+                            let epoch = ctx.epoch;
+                            let sym = sym.as_str();
+                            Box::pin(async move { sources.history(sym, epoch).await.map(|_| ()) })
+                                as crate::warehouse::transport::BoxFuture<'_, Result<()>>
+                        })
+                        .collect();
+                    crate::warehouse::transport::try_join_all(futs).await?;
                 }
             }
             "sec_filings" => {
@@ -164,13 +257,22 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
                         .cache;
                 }
             }
+            "sec_submissions"
+            | "sec_insiders"
+            | "company_financials"
+            | "company_financial_metrics"
+            | "macro_series"
+            | "treasury_data"
+            | "finnhub_metrics"
+            | "earnings_calendar"
+            | "analyst_recommendations" => {}
             _ => {
                 ctx.sources.sync_table(t, ctx.epoch).await?;
             }
         }
     }
     ctx.sources.access(ctx.epoch)?;
-    let (actual, mut data) = run(false, tables.contains("sec_filings")).await?;
+    let (actual, mut data) = run(false, Some(tables.clone())).await?;
     if actual != tables {
         return Err("数据集结构已变化，请重新查询".into());
     }
@@ -228,9 +330,12 @@ fn scalar(name: &str) -> bool {
             | "cume_dist"
     )
 }
+#[allow(clippy::too_many_arguments)]
 fn select(
     path: &Path,
     allowed: Allowed,
+    price_sources: &[&'static str],
+    target_tables: Option<&BTreeSet<String>>,
     cutoff: Option<chrono::NaiveDate>,
     q: &Query,
     limit: usize,
@@ -244,21 +349,67 @@ fn select(
     c.busy_timeout(Duration::from_millis(500)).map_err(db)?;
     c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")
         .map_err(db)?;
-    if allowed.contains_key("sec_filings") {
-        // Preflight and unrelated queries need only column names. The private
-        // backing table is never authorized, even through a CTE or a subquery.
-        if let Some(day) = cutoff {
+    let mut temp_only = BTreeSet::new();
+    for v in PIT_VIEWS {
+        if !allowed.contains_key(v.public) {
+            continue;
+        }
+        // Preflight materializes empty schemas (instant); actual execution
+        // materializes ONLY the PIT tables referenced by this query.
+        if check_only {
             c.execute(
-                "CREATE TEMP TABLE sec_filings AS SELECT * FROM main._filings WHERE filed<=?1",
-                [day],
-            )
-            .map_err(db)?;
-        } else if check_only {
-            c.execute(
-                "CREATE TEMP TABLE sec_filings AS SELECT * FROM main._filings LIMIT 0",
+                &format!(
+                    "CREATE TEMP TABLE {} AS SELECT {} FROM main.{} LIMIT 0",
+                    ident(v.public),
+                    v.select_list(),
+                    ident(v.internal)
+                ),
                 [],
             )
             .map_err(db)?;
+            temp_only.insert(v.public.to_owned());
+        } else if target_tables.is_some_and(|t| t.contains(v.public)) {
+            if let Some(day) = cutoff {
+                let cols = v.select_list();
+                let stmt = if let Some(partition) = v.latest_by {
+                    let part_sql = partition.join(",");
+                    format!(
+                        "CREATE TEMP TABLE {} AS SELECT {cols} FROM (SELECT {cols}, ROW_NUMBER() OVER (PARTITION BY {part_sql} ORDER BY {} DESC) AS _pit_rn FROM main.{} WHERE {}<=?1) WHERE _pit_rn = 1",
+                        ident(v.public),
+                        ident(v.date_col),
+                        ident(v.internal),
+                        ident(v.date_col),
+                    )
+                } else {
+                    format!(
+                        "CREATE TEMP TABLE {} AS SELECT {cols} FROM main.{} WHERE {}<=?1",
+                        ident(v.public),
+                        ident(v.internal),
+                        ident(v.date_col),
+                    )
+                };
+                c.execute(&stmt, [day]).map_err(db)?;
+                temp_only.insert(v.public.to_owned());
+            }
+        }
+    }
+    // When only one of Yahoo/Stooq is enabled, shadow stock_daily with a
+    // source-filtered TEMP table and deny direct reads from main.stock_daily.
+    if allowed.contains_key("stock_daily") && price_sources.len() == 1 {
+        if check_only {
+            c.execute(
+                "CREATE TEMP TABLE \"stock_daily\" AS SELECT * FROM main.\"stock_daily\" LIMIT 0",
+                [],
+            )
+            .map_err(db)?;
+            temp_only.insert("stock_daily".to_owned());
+        } else if target_tables.is_some_and(|t| t.contains("stock_daily")) {
+            c.execute(
+                "CREATE TEMP TABLE \"stock_daily\" AS SELECT * FROM main.\"stock_daily\" WHERE source=?1",
+                [price_sources[0]],
+            )
+            .map_err(db)?;
+            temp_only.insert("stock_daily".to_owned());
         }
     }
     c.execute_batch("PRAGMA query_only=ON").map_err(db)?;
@@ -281,7 +432,10 @@ fn select(
         use Authorization::{Allow, Deny};
         match ctx.action {
             AuthAction::Select => Allow,
-            AuthAction::Read { table_name, .. } if allowed.contains_key(table_name) => {
+            AuthAction::Read { table_name, .. }
+                if allowed.contains_key(table_name)
+                    && !(temp_only.contains(table_name) && ctx.database_name == Some("main")) =>
+            {
                 capture.lock().unwrap().insert(table_name.to_owned());
                 Allow
             }

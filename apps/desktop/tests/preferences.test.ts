@@ -78,17 +78,17 @@ describe("模型连接选择", () => {
     const [codex, claude, agy, compatible, local] = RUNTIMES
     expect(runtimeStatus(codex, remoteProviders)).toEqual({
       ready: true,
-      label: "已检测到 CLI",
+      label: "已安装",
       detail: "/opt/homebrew/bin/codex",
     })
     expect(runtimeStatus(claude, remoteProviders)).toEqual({
       ready: true,
-      label: "已检测到 CLI",
+      label: "已安装",
       detail: "/opt/homebrew/bin/claude",
     })
     expect(runtimeStatus(agy, remoteProviders)).toEqual({
       ready: false,
-      label: "未安装 CLI",
+      label: "未安装",
     })
     expect(runtimeStatus(compatible, remoteProviders).ready).toBe(true)
     expect(runtimeStatus(local, remoteProviders).ready).toBe(false)

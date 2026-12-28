@@ -284,22 +284,35 @@ impl Endpoint {
         .await
     }
 
-    pub(super) async fn design_schema(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn complete_json<T: serde::de::DeserializeOwned>(
         &self,
+        tool_name: &str,
+        tool_desc: &str,
         system: &str,
         prompt: &str,
         schema: Value,
+        timeout: Duration,
+        invalid_msg: &str,
         check: impl Fn() -> Result<()>,
-    ) -> Result<crate::warehouse::dataset::Plan> {
+    ) -> Result<T> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(70))
+            .timeout(timeout)
             .build()
             .map_err(|_| "兼容接口初始化失败")?;
         let noop = |_: Value| {};
-        design_with_tool(&self.model, system, prompt, schema, check, |body| {
-            self.post(&client, body, &noop)
-        })
+        structured_with_tool(
+            &self.model,
+            tool_name,
+            tool_desc,
+            system,
+            prompt,
+            schema,
+            invalid_msg,
+            check,
+            |body| self.post(&client, body, &noop),
+        )
         .await
     }
 
@@ -470,19 +483,24 @@ where
     }
 }
 
-async fn design_with_tool<F>(
+#[allow(clippy::too_many_arguments)]
+async fn structured_with_tool<T, F>(
     model: &str,
+    tool_name: &str,
+    tool_desc: &str,
     system: &str,
     prompt: &str,
     schema: Value,
+    invalid_msg: &str,
     check: impl Fn() -> Result<()>,
     mut post: impl FnMut(Value) -> F,
-) -> Result<crate::warehouse::dataset::Plan>
+) -> Result<T>
 where
+    T: serde::de::DeserializeOwned,
     F: Future<Output = Result<(StatusCode, Vec<u8>)>>,
 {
     let instructions =
-        format!("{system}\n请调用 `submit_table_schema` 工具提交最终表结构，不要调用其他工具。");
+        format!("{system}\n请调用 `{tool_name}` 工具提交结构化结果，不要调用其他工具。");
     let mut messages = vec![
         json!({"role":"system","content":instructions}),
         json!({"role":"user","content":prompt}),
@@ -490,8 +508,8 @@ where
     let tools = json!([{
         "type": "function",
         "function": {
-            "name": "submit_table_schema",
-            "description": "提交最终的 SQLite 表结构设计，参数必须严格符合给定 JSON Schema。",
+            "name": tool_name,
+            "description": tool_desc,
             "parameters": schema
         }
     }]);
@@ -518,20 +536,20 @@ where
                 let id = call["id"].as_str().ok_or("工具调用缺少 ID")?;
                 let function = &call["function"];
                 let name = function["name"].as_str().unwrap_or_default();
-                if name != "submit_table_schema" {
-                    return Err("表结构设计不允许使用其他工具".into());
+                if name != tool_name {
+                    return Err("不允许调用其他工具".into());
                 }
                 let args = match &function["arguments"] {
                     Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
                     value => value.clone(),
                 };
-                match serde_json::from_value::<crate::warehouse::dataset::Plan>(args) {
-                    Ok(plan) => return Ok(plan),
+                match serde_json::from_value::<T>(args) {
+                    Ok(val) => return Ok(val),
                     Err(err) => {
                         messages.push(json!({
                             "role": "tool",
                             "tool_call_id": id,
-                            "content": json!({"error": format!("表结构参数校验失败，请修正后重新调用 submit_table_schema：{err}")}).to_string()
+                            "content": json!({"error": format!("参数校验失败，请修正后重新调用 {tool_name}：{err}")}).to_string()
                         }));
                     }
                 }
@@ -539,10 +557,9 @@ where
             continue;
         }
         let content = message["content"].as_str().unwrap_or_default();
-        return serde_json::from_str(super::strip_fences(content))
-            .map_err(|_| "模型返回的表结构无效，未接入数据".into());
+        return serde_json::from_str(super::strip_fences(content)).map_err(|_| invalid_msg.into());
     }
-    Err("模型多次未能提交有效表结构，未接入数据".into())
+    Err(invalid_msg.into())
 }
 
 #[cfg(test)]
@@ -829,7 +846,7 @@ mod tests {
             .unwrap();
         assert!(r.success);
         assert_eq!(r.data["connected"], false);
-        assert_eq!(s.catalog()["connections"].as_array().unwrap().len(), 3);
+        assert_eq!(s.catalog()["connections"].as_array().unwrap().len(), 7);
         assert_eq!(tools.builder.plan.unwrap()["op"], "connect");
     }
     #[tokio::test]
@@ -902,11 +919,14 @@ mod tests {
     async fn http_schema_design_uses_submit_table_schema_with_autofix() {
         let schema = crate::tools::parameters::<crate::warehouse::dataset::Plan>();
         let mut step = 0;
-        let plan = design_with_tool(
+        let plan: crate::warehouse::dataset::Plan = structured_with_tool(
             "local",
+            "submit_table_schema",
+            "提交最终的 SQLite 表结构设计，参数必须严格符合给定 JSON Schema。",
             "schema",
             "{\"columns\":[]}",
             schema,
+            "模型返回的表结构无效，未接入数据",
             || Ok(()),
             |body| {
                 step += 1;

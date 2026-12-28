@@ -340,14 +340,14 @@ export function StockDetailView({
         </div>
       </header>
 
-      {/* Inner Tabs + Actions */}
-      <div className="jd-tabs-bar">
-        <div className="jd-tabs" role="tablist">
+      {/* Inner Tabs + Actions (unified .wp-bar + .wp-tab) */}
+      <div className="wp-bar">
+        <div className="wp-bar-left" role="tablist">
           <button
             type="button"
             role="tab"
             aria-selected={tab === "summary"}
-            className={"jd-tab" + (tab === "summary" ? " is-active" : "")}
+            className={"wp-tab" + (tab === "summary" ? " is-active" : "")}
             onClick={() => setTab("summary")}
           >
             {t("journal.detail.tabSummary")}
@@ -356,24 +356,23 @@ export function StockDetailView({
             type="button"
             role="tab"
             aria-selected={tab === "history"}
-            className={"jd-tab" + (tab === "history" ? " is-active" : "")}
+            className={"wp-tab" + (tab === "history" ? " is-active" : "")}
             onClick={() => setTab("history")}
           >
-            {t("journal.detail.tabHistory")}{" "}
-            <span className="jd-tab-cnt">{versions.length || entry.revision}</span>
+            {t("journal.detail.tabHistory")} <span>{versions.length || entry.revision}</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={tab === "methods"}
-            className={"jd-tab" + (tab === "methods" ? " is-active" : "")}
+            className={"wp-tab" + (tab === "methods" ? " is-active" : "")}
             onClick={() => setTab("methods")}
           >
-            {t("journal.detail.tabMethods")} <span className="jd-tab-cnt">{relatedMethods.length}</span>
+            {t("journal.detail.tabMethods")} <span>{relatedMethods.length}</span>
           </button>
         </div>
 
-        <div className="jd-tab-actions">
+        <div className="wp-actions">
           <Button
             size="small"
             variant="secondary"
@@ -382,12 +381,7 @@ export function StockDetailView({
           >
             {t("journal.detail.editFields")}
           </Button>
-          <Button
-            size="small"
-            className="jm-primary-btn"
-            iconLeft={<MessageSquareText size={13} />}
-            onClick={askAssistant}
-          >
+          <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
             {t("journal.detail.askBear")}
           </Button>
         </div>
@@ -624,28 +618,17 @@ export function StockDetailView({
                   >
                     {t("journal.verdict.defer")}
                   </Button>
-                  <Button
-                    size="small"
-                    variant="secondary"
-                    disabled={journal.busy}
-                    onClick={() => void applyVerdict("reopen")}
-                  >
-                    {t("journal.verdict.reopen")}
-                  </Button>
-                  <Button
-                    size="small"
-                    variant="secondary"
-                    disabled={journal.busy}
-                    onClick={() => void applyVerdict("revise")}
-                  >
-                    {t("journal.verdict.revise")}
-                  </Button>
-                  <Button
-                    size="small"
-                    className="jm-primary-btn"
-                    disabled={journal.busy}
-                    onClick={() => void applyVerdict("keep")}
-                  >
+                  {entry.stance === "abandoned" && (
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      disabled={journal.busy}
+                      onClick={() => void applyVerdict("reopen")}
+                    >
+                      {t("journal.verdict.reopen")}
+                    </Button>
+                  )}
+                  <Button size="small" disabled={journal.busy} onClick={() => void applyVerdict("keep")}>
                     {t("journal.detail.keepStance", { stance: t(`journal.stance.${entry.stance}`) })}
                   </Button>
                 </div>

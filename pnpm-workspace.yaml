@@ -6,5 +6,7 @@ allowBuilds:
   esbuild: true
 
 overrides:
+  "@ag-ui/core": 1.0.8
+  katex: 0.19.1
   immer: 11.2.15
   electron-to-chromium: 1.5.510
