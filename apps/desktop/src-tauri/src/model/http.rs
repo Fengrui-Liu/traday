@@ -284,25 +284,7 @@ impl Endpoint {
         .await
     }
 
-    pub(super) async fn design_schema(
-        &self,
-        system: &str,
-        prompt: &str,
-        schema: Value,
-        check: impl Fn() -> Result<()>,
-    ) -> Result<crate::warehouse::dataset::Plan> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(70))
-            .build()
-            .map_err(|_| "兼容接口初始化失败")?;
-        let noop = |_: Value| {};
-        design_with_tool(&self.model, system, prompt, schema, check, |body| {
-            self.post(&client, body, &noop)
-        })
-        .await
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn complete_json<T: serde::de::DeserializeOwned>(
         &self,
         tool_name: &str,
@@ -310,10 +292,13 @@ impl Endpoint {
         system: &str,
         prompt: &str,
         schema: Value,
+        timeout: Duration,
+        invalid_msg: &str,
+        check: impl Fn() -> Result<()>,
     ) -> Result<T> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(85))
+            .timeout(timeout)
             .build()
             .map_err(|_| "兼容接口初始化失败")?;
         let noop = |_: Value| {};
@@ -324,7 +309,8 @@ impl Endpoint {
             system,
             prompt,
             schema,
-            || Ok(()),
+            invalid_msg,
+            check,
             |body| self.post(&client, body, &noop),
         )
         .await
@@ -505,6 +491,7 @@ async fn structured_with_tool<T, F>(
     system: &str,
     prompt: &str,
     schema: Value,
+    invalid_msg: &str,
     check: impl Fn() -> Result<()>,
     mut post: impl FnMut(Value) -> F,
 ) -> Result<T>
@@ -570,41 +557,9 @@ where
             continue;
         }
         let content = message["content"].as_str().unwrap_or_default();
-        return serde_json::from_str(super::strip_fences(content))
-            .map_err(|_| "模型返回的结构化内容无效".into());
+        return serde_json::from_str(super::strip_fences(content)).map_err(|_| invalid_msg.into());
     }
-    Err("模型多次未能提交有效结果".into())
-}
-
-async fn design_with_tool<F>(
-    model: &str,
-    system: &str,
-    prompt: &str,
-    schema: Value,
-    check: impl Fn() -> Result<()>,
-    post: impl FnMut(Value) -> F,
-) -> Result<crate::warehouse::dataset::Plan>
-where
-    F: Future<Output = Result<(StatusCode, Vec<u8>)>>,
-{
-    structured_with_tool(
-        model,
-        "submit_table_schema",
-        "提交最终的 SQLite 表结构设计，参数必须严格符合给定 JSON Schema。",
-        system,
-        prompt,
-        schema,
-        check,
-        post,
-    )
-    .await
-    .map_err(|err| {
-        if err.contains("表结构") || err.contains("兼容接口") || err.contains("已停止") {
-            err
-        } else {
-            "模型返回的表结构无效，未接入数据".into()
-        }
-    })
+    Err(invalid_msg.into())
 }
 
 #[cfg(test)]
@@ -964,11 +919,14 @@ mod tests {
     async fn http_schema_design_uses_submit_table_schema_with_autofix() {
         let schema = crate::tools::parameters::<crate::warehouse::dataset::Plan>();
         let mut step = 0;
-        let plan = design_with_tool(
+        let plan: crate::warehouse::dataset::Plan = structured_with_tool(
             "local",
+            "submit_table_schema",
+            "提交最终的 SQLite 表结构设计，参数必须严格符合给定 JSON Schema。",
             "schema",
             "{\"columns\":[]}",
             schema,
+            "模型返回的表结构无效，未接入数据",
             || Ok(()),
             |body| {
                 step += 1;

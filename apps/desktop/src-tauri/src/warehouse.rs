@@ -26,6 +26,18 @@ impl Stamp {
     pub fn fresh(&self) -> bool {
         self.next_check > Utc::now().timestamp()
     }
+    pub fn renewed(&self, now: chrono::DateTime<Utc>, ttl: i64) -> Self {
+        Self {
+            observed: if self.observed.is_empty() {
+                now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            } else {
+                self.observed.clone()
+            },
+            next_check: now.timestamp() + ttl,
+            etag: self.etag.clone(),
+            modified: self.modified.clone(),
+        }
+    }
     pub fn save(&self, c: &Connection, id: &str) -> rusqlite::Result<()> {
         c.execute("INSERT INTO _sync VALUES(?1,?2,?3,?4,?5) ON CONFLICT(resource) DO UPDATE SET
           observed=excluded.observed, next_check=excluded.next_check, etag=excluded.etag, modified=excluded.modified",
@@ -117,6 +129,34 @@ impl Warehouse {
             Ok(retry.is_some_and(|ms| ms > now))
         })
         .unwrap_or(false)
+    }
+    pub fn renew_stamp(&self, id: &str, stamp: &Stamp, ttl: i64) -> Result<()> {
+        let renewed = stamp.renewed(Utc::now(), ttl);
+        self.with(|c| renewed.save(c, id))
+    }
+    /// Atomically commits downloaded rows with the updated sync stamp, or saves only
+    /// the stamp when the remote returned 304 / no payload.
+    pub async fn commit_sync<P: Send + 'static>(
+        self: &Arc<Self>,
+        key: &str,
+        updated: &Stamp,
+        payload: Option<P>,
+        write: impl FnOnce(&rusqlite::Transaction<'_>, P, &str) -> rusqlite::Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let key_owned = key.to_owned();
+        let stamp = updated.clone();
+        match payload {
+            Some(data) => {
+                self.with_blocking(move |c| {
+                    let tx = c.transaction()?;
+                    write(&tx, data, &stamp.observed)?;
+                    stamp.save(&tx, &key_owned)?;
+                    tx.commit()
+                })
+                .await
+            }
+            None => self.with(|c| stamp.save(c, &key_owned)),
+        }
     }
     pub fn stamp(&self, id: &str) -> Result<Stamp> {
         self.with(|c| {

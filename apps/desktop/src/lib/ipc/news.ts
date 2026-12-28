@@ -10,7 +10,6 @@ export const getNewsStatus = () => invoke<NewsStatus>("news_status")
 export const fetchNewsBatch = (input: {
   symbols: string[]
   includeMarket: boolean
-  days?: number
   epoch: number
   force?: boolean
 }) => invoke<NewsBatch>("fetch_news", { input })
@@ -25,4 +24,3 @@ export const translateNews = (input: {
 export const saveNewsItem = (item: NewsStory, remove = false) =>
   invoke<NewsStory | null>("save_news_item", { item, remove })
 export const saveNewsFeeds = (feeds: CustomFeed[]) => invoke<CustomFeed[]>("save_news_feeds", { feeds })
-export const setFinnhubKey = (key: string | null) => invoke<void>("set_finnhub_key", { key })

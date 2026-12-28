@@ -1,5 +1,5 @@
 import type { InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from "react"
-import { Check, ChevronDown } from "lucide-react"
+import { Check, ChevronDown, Search } from "lucide-react"
 
 export function Select({
   size = "sm",
@@ -45,5 +45,111 @@ export function Checkbox({
       </span>
       {children}
     </label>
+  )
+}
+
+export function PageHeader({
+  title,
+  subtitle,
+  leading,
+  actions,
+  className,
+  titleGroupClassName,
+}: {
+  title: ReactNode
+  subtitle?: ReactNode
+  leading?: ReactNode
+  actions?: ReactNode
+  className?: string
+  titleGroupClassName?: string
+}) {
+  return (
+    <header className={["wp-header", className ?? ""].filter(Boolean).join(" ")}>
+      <div className={["wp-title-group", titleGroupClassName ?? ""].filter(Boolean).join(" ")}>
+        {leading}
+        <h1>{title}</h1>
+        {subtitle && <span className="wp-subtitle">{subtitle}</span>}
+      </div>
+      {actions && <div className="wp-actions">{actions}</div>}
+    </header>
+  )
+}
+
+export function SearchInput({ className, ...props }: Omit<InputHTMLAttributes<HTMLInputElement>, "type">) {
+  return (
+    <label className={["wp-search", className ?? ""].filter(Boolean).join(" ")}>
+      <Search size={12.5} aria-hidden="true" />
+      <input type="search" {...props} />
+    </label>
+  )
+}
+
+export type SegmentedOption<T extends string> = {
+  value: T
+  label: ReactNode
+  title?: string
+  activeTone?: "accent" | "surface"
+}
+
+export function SegmentedSwitch<T extends string>({
+  value,
+  options,
+  onChange,
+  size = "md",
+  className,
+  ariaLabel,
+}: {
+  value: T
+  options: readonly SegmentedOption<T>[]
+  onChange: (value: T) => void
+  size?: "sm" | "md"
+  className?: string
+  ariaLabel?: string
+}) {
+  const cls = ["wp-seg", size === "sm" ? "is-mini" : "", className ?? ""].filter(Boolean).join(" ")
+  return (
+    <div className={cls} role="group" aria-label={ariaLabel}>
+      {options.map((opt) => {
+        const active = opt.value === value
+        const activeClass = active ? (opt.activeTone === "accent" ? " is-active" : " is-surface") : ""
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            className={"wp-seg-btn" + activeClass}
+            title={opt.title}
+            onClick={() => onChange(opt.value)}
+          >
+            {opt.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+export function EmptyState({
+  icon,
+  title,
+  description,
+  actions,
+  className,
+  children,
+}: {
+  icon?: ReactNode
+  title?: ReactNode
+  description?: ReactNode
+  actions?: ReactNode
+  className?: string
+  children?: ReactNode
+}) {
+  return (
+    <div className={["jm-empty-card", className ?? ""].filter(Boolean).join(" ")}>
+      {icon && <div className="jm-empty-icon">{icon}</div>}
+      {title && <h2>{title}</h2>}
+      {description && <p>{description}</p>}
+      {children}
+      {actions && <div className="jm-empty-actions">{actions}</div>}
+    </div>
   )
 }

@@ -21,8 +21,6 @@ export type NewsStory = {
 
 export type NewsStatus = {
   finnhubConfigured: boolean
-  finnhubSource: string
-  finnhubHint: string
   feeds: CustomFeed[]
   saved: NewsStory[]
 }
@@ -77,20 +75,6 @@ export function storyNeedsTranslation(
   if (targetLocale === "en") return cjk >= 2
   if (latin < 4) return false
   return !(cjk >= 4 && cjk * 4 >= latin)
-}
-
-export function parseSymbolsInput(raw: string): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const part of raw.split(/[\s,，、;；]+/)) {
-    const sym = part.trim().toUpperCase()
-    if (!sym || !/^[A-Z][A-Z0-9-]{0,14}$/.test(sym)) continue
-    if (!seen.has(sym)) {
-      seen.add(sym)
-      out.push(sym)
-    }
-  }
-  return out.slice(0, 16)
 }
 
 export function formatNewsTime(iso: string): string {

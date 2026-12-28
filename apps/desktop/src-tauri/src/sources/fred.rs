@@ -357,8 +357,7 @@ pub(crate) async fn sync_series(
     let _guard = w.lock(&key).await;
     let stamp = w.stamp(&key)?;
     if !stamp.fresh() {
-        let now = Utc::now();
-        let today = now.date_naive();
+        let today = Utc::now().date_naive();
         let last_local: Option<NaiveDate> = w.with(|c| {
             c.query_row(
                 "SELECT MAX(obs_date) FROM macro_series WHERE series_id=?1",
@@ -368,16 +367,7 @@ pub(crate) async fn sync_series(
         })?;
         // Already have today's observation locally: skip HTTP and renew next_check.
         if last_local.is_some_and(|d| d >= today) {
-            let renewed = crate::warehouse::Stamp {
-                observed: if stamp.observed.is_empty() {
-                    now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                } else {
-                    stamp.observed
-                },
-                next_check: now.timestamp() + CACHE_TTL,
-                ..stamp
-            };
-            w.with(|c| renewed.save(c, &key))?;
+            w.renew_stamp(&key, &stamp, CACHE_TTL)?;
             return read_local(w, series_id);
         }
         // Once full history is stored locally, fetch only the trailing 180-day overlap
@@ -406,32 +396,29 @@ pub(crate) async fn sync_series(
             )
             .await
             .map_err(|e| format!("FRED · {series_id} · {e}"))?;
-        if let Some(csv) = text {
-            let parsed = parse_fred_csv(series_id, &csv)?;
-            sources.access(epoch)?;
-            let id_owned = series_id.to_owned();
-            let key_owned = key.clone();
-            w.with_blocking(move |c| {
-                let tx = c.transaction()?;
-                {
-                    let mut stmt = tx.prepare(
-                        "INSERT INTO macro_series(series_id,obs_date,value,observed_at)
-                         VALUES(?1,?2,?3,?4)
-                         ON CONFLICT(series_id,obs_date) DO UPDATE SET
-                           value=excluded.value, observed_at=excluded.observed_at
-                         WHERE value!=excluded.value",
-                    )?;
-                    for (obs_date, val) in &parsed {
-                        stmt.execute(params![&id_owned, obs_date, val, &updated.observed])?;
-                    }
-                }
-                updated.save(&tx, &key_owned)?;
-                tx.commit()
-            })
-            .await?;
-        } else {
-            w.with(|c| updated.save(c, &key))?;
-        }
+        let parsed = match text {
+            Some(csv) => {
+                let rows = parse_fred_csv(series_id, &csv)?;
+                sources.access(epoch)?;
+                Some(rows)
+            }
+            None => None,
+        };
+        let id_owned = series_id.to_owned();
+        w.commit_sync(&key, &updated, parsed, move |tx, rows, observed| {
+            let mut stmt = tx.prepare(
+                "INSERT INTO macro_series(series_id,obs_date,value,observed_at)
+                 VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(series_id,obs_date) DO UPDATE SET
+                   value=excluded.value, observed_at=excluded.observed_at
+                 WHERE value!=excluded.value",
+            )?;
+            for (obs_date, val) in &rows {
+                stmt.execute(params![&id_owned, obs_date, val, observed])?;
+            }
+            Ok(())
+        })
+        .await?;
     }
     read_local(w, series_id)
 }

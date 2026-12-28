@@ -60,8 +60,6 @@ pub struct NewsStory {
 #[serde(rename_all = "camelCase")]
 pub struct NewsStatus {
     pub finnhub_configured: bool,
-    pub finnhub_source: String,
-    pub finnhub_hint: String,
     pub feeds: Vec<CustomFeed>,
     pub saved: Vec<NewsStory>,
 }
@@ -906,45 +904,106 @@ pub fn parse_rss(xml: &str, default_tag: &str, default_provider: &str) -> Vec<Ne
 }
 
 /// `feed-rs` ignores RSS 2.0 `<source>` elements on `<item>` nodes; extract
-/// their text by item position so wire-service attribution (e.g. Yahoo Finance
-/// `<source>Reuters</source>`) is preserved.
+/// their text by item position via `quick-xml` so wire-service attribution
+/// (e.g. Yahoo Finance `<source url="...">Reuters</source>`) is preserved.
 fn extract_rss_sources(xml: &str) -> Vec<Option<String>> {
-    xml.split("<item")
-        .skip(1)
-        .map(|chunk| {
-            let block = chunk.split("</item>").next().unwrap_or(chunk);
-            let rest = block.split("<source").nth(1)?;
-            let inner = rest.split_once('>')?.1.split("</source>").next()?;
-            let cleaned = strip_html(inner);
-            (!cleaned.is_empty()).then_some(cleaned)
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct RssDoc {
+        channel: RssChannel,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct RssChannel {
+        #[serde(rename = "item")]
+        items: Vec<RssItem>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct RssItem {
+        source: Option<RssText>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct RssText {
+        #[serde(rename = "$text")]
+        text: String,
+    }
+    quick_xml::de::from_str::<RssDoc>(xml)
+        .map(|doc| {
+            doc.channel
+                .items
+                .into_iter()
+                .map(|item| {
+                    item.source
+                        .map(|s| strip_html(&s.text))
+                        .filter(|s| !s.is_empty())
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default()
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after
+            .bytes()
+            .take(32)
+            .position(|b| b == b';')
+            .filter(|&n| n > 0)
+        {
+            let entity = &after[..semi];
+            if entity
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'#')
+            {
+                if let Ok(Some(ch)) = quick_xml::events::BytesRef::new(entity).resolve_char_ref() {
+                    out.push(ch);
+                } else if let Some(s) = quick_xml::escape::resolve_html5_entity(entity) {
+                    out.push_str(s);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn strip_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
     let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                out.push(' ');
+    while let Some(ch) = chars.next() {
+        if !in_tag && ch == '<' {
+            if matches!(chars.peek(), Some(c) if c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+            {
+                in_tag = true;
+                continue;
             }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+            out.push(ch);
+        } else if in_tag && ch == '>' {
+            in_tag = false;
+            out.push(' ');
+        } else if !in_tag {
+            out.push(ch);
         }
     }
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&");
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    decode_html_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -1256,20 +1315,23 @@ mod tests {
         let xml = r#"
         <rss version="2.0"><channel>
           <item>
-            <title><![CDATA[NVIDIA &amp; TSMC expand Blackwell capacity]]></title>
+            <title><![CDATA[NVIDIA &amp; TSMC&#8217;s Blackwell &mdash; EPS < $2?]]></title>
             <link>https://finance.yahoo.com/news/nvda-tsmc-123.html?utm_source=rss&amp;guccounter=1&amp;.tsrc=rss#top</link>
-            <description><![CDATA[<p>Strong <b>AI demand</b> drives 2027 orders.</p>]]></description>
+            <description><![CDATA[<p>Strong <b>AI demand</b> drives 2027 orders &nbsp;&amp;&nbsp; CapEx.</p>]]></description>
             <pubDate>Wed, 23 Dec 2026 14:30:00 GMT</pubDate>
-            <source>Reuters</source>
+            <source url="https://www.reuters.com">Reuters &amp; Co</source>
           </item>
         </channel></rss>
         "#;
         let a = parse_rss(xml, "NVDA", "Yahoo Finance");
         let b = parse_rss(xml, "TSM", "Yahoo Finance");
         assert_eq!(a.len(), 1);
-        assert_eq!(a[0].title, "NVIDIA & TSMC expand Blackwell capacity");
-        assert_eq!(a[0].summary, "Strong AI demand drives 2027 orders.");
-        assert_eq!(a[0].publisher, "Reuters");
+        assert_eq!(
+            a[0].title,
+            "NVIDIA & TSMC\u{2019}s Blackwell \u{2014} EPS < $2?"
+        );
+        assert_eq!(a[0].summary, "Strong AI demand drives 2027 orders & CapEx.");
+        assert_eq!(a[0].publisher, "Reuters & Co");
         assert_eq!(
             a[0].link,
             "https://finance.yahoo.com/news/nvda-tsmc-123.html"

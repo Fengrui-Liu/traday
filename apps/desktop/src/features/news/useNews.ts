@@ -30,8 +30,6 @@ export type NewsTickerGroups = {
 export function useNews(epoch: number, groups: NewsTickerGroups, translation: NewsTranslationConfig) {
   const [status, setStatus] = useState<NewsStatus>({
     finnhubConfigured: false,
-    finnhubSource: "",
-    finnhubHint: "",
     feeds: [],
     saved: [],
   })
@@ -277,24 +275,9 @@ export function useNews(epoch: number, groups: NewsTickerGroups, translation: Ne
     setShowOriginalIds({})
   }, [])
 
-  const toggleAllOriginal = useCallback(() => {
-    setAllOriginal((prev) => !prev)
-    setShowOriginalIds({})
-  }, [])
-
   const setStoryOriginal = useCallback((storyId: string, original: boolean) => {
     setShowOriginalIds((prev) => ({ ...prev, [storyId]: original }))
   }, [])
-
-  const toggleOriginal = useCallback(
-    (storyId: string) => {
-      setShowOriginalIds((prev) => {
-        const currentShowingOriginal = prev[storyId] ?? allOriginal
-        return { ...prev, [storyId]: !currentShowingOriginal }
-      })
-    },
-    [allOriginal],
-  )
 
   const refreshFeed = useCallback(
     async (overrides?: {
@@ -435,11 +418,8 @@ export function useNews(epoch: number, groups: NewsTickerGroups, translation: Ne
     holdingSymbols,
     watchlistSymbols,
     includeMarket,
-    setIncludeMarket,
     includeHoldings,
-    setIncludeHoldings,
     includeWatchlist,
-    setIncludeWatchlist,
     toggleIncludeMarket,
     toggleIncludeHoldings,
     toggleIncludeWatchlist,
@@ -458,9 +438,7 @@ export function useNews(epoch: number, groups: NewsTickerGroups, translation: Ne
     allOriginal,
     showOriginalIds,
     setStoryOriginal,
-    toggleOriginal,
     showAllOriginal,
-    toggleAllOriginal,
     translateNow,
     retryTranslate: translateNow,
     refreshStatus,

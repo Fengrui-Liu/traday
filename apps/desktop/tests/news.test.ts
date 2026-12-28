@@ -5,7 +5,6 @@ import {
   formatNewsClock,
   formatNewsSource,
   formatNewsTime,
-  parseSymbolsInput,
   storyMatchesFeedFilter,
   storyNeedsTranslation,
   type NewsStory,
@@ -37,10 +36,6 @@ const sample: NewsStory[] = [
 ]
 
 describe("news feed helpers", () => {
-  it("parses and deduplicates ticker symbols cleanly", () => {
-    expect(parseSymbolsInput("nvda, mu、LITE; brk-b invalid! nvda")).toEqual(["NVDA", "MU", "LITE", "BRK-B"])
-  })
-
   it("filters by scope, saved tab, and search query including translated copy", () => {
     expect(filterStories(sample, [sample[0]], "__all__", "").length).toBe(2)
     expect(filterStories(sample, [sample[0]], "__saved__", "").map((s) => s.id)).toEqual([sample[0].id])

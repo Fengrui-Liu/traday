@@ -12,9 +12,8 @@ import {
   Newspaper,
   NotebookPen,
   RefreshCw,
-  Search,
 } from "lucide-react"
-import { Checkbox } from "../../components/Controls"
+import { Checkbox, EmptyState, PageHeader, SearchInput, SegmentedSwitch } from "../../components/Controls"
 import {
   buildPageList,
   formatNewsClock,
@@ -125,36 +124,55 @@ export function NewsPage({
   return (
     <div className="wp-page nf-root">
       {/* Row 1: Title + Translation & Refresh Controls */}
-      <header className="wp-header">
-        <div className="wp-title-group">
-          <h1>{t("news.title")}</h1>
-          <span className="wp-subtitle">
-            {news.batch
-              ? t("news.headerUpdated", {
-                  sources: news.batch.sourcesUsed.join(" + ") || t("news.publicFeed"),
-                  time: formatNewsTime(news.batch.fetchedAt),
-                  count: stories.length,
-                })
-              : news.status.finnhubConfigured
-                ? t("news.finnhubReady")
-                : t("news.defaultSub")}
-          </span>
-        </div>
-
-        <div className="wp-actions">
-          <div className="wp-seg" role="group" aria-label={t("settings.newsTranslateLabel")}>
-            <button
-              type="button"
-              className={"wp-seg-btn" + (translateMode !== "off" && !news.allOriginal ? " is-active" : "")}
-              title={
-                translateMode === "off"
-                  ? t("settings.newsTranslateAiOption")
-                  : untranslatedVisibleCount > 0
-                    ? t("news.translateBtn")
-                    : t("settings.newsTranslateLabel")
-              }
-              onClick={() => {
-                if (translateMode === "off") {
+      <PageHeader
+        title={t("news.title")}
+        subtitle={
+          news.batch
+            ? t("news.headerUpdated", {
+                sources: news.batch.sourcesUsed.join(" + ") || t("news.publicFeed"),
+                time: formatNewsTime(news.batch.fetchedAt),
+                count: stories.length,
+              })
+            : news.status.finnhubConfigured
+              ? t("news.finnhubReady")
+              : t("news.defaultSub")
+        }
+        actions={
+          <>
+            <SegmentedSwitch
+              ariaLabel={t("settings.newsTranslateLabel")}
+              value={translateMode !== "off" && !news.allOriginal ? "translated" : "original"}
+              options={[
+                {
+                  value: "translated",
+                  activeTone: "accent",
+                  title:
+                    translateMode === "off"
+                      ? t("settings.newsTranslateAiOption")
+                      : untranslatedVisibleCount > 0
+                        ? t("news.translateBtn")
+                        : t("settings.newsTranslateLabel"),
+                  label: (
+                    <>
+                      {news.translating && <Loader2 size={11} className="nf-spin" aria-hidden="true" />}
+                      <span>
+                        {translateMode === "macos"
+                          ? t("news.translateEngineMacosShort")
+                          : t("settings.newsTranslateAiShort")}
+                      </span>
+                    </>
+                  ),
+                },
+                {
+                  value: "original",
+                  activeTone: "surface",
+                  label: t("news.origLabel"),
+                },
+              ]}
+              onChange={(next) => {
+                if (next === "original") {
+                  news.showAllOriginal(true)
+                } else if (translateMode === "off") {
                   onChangeTranslateMode("ai")
                   news.showAllOriginal(false)
                 } else if (news.allOriginal) {
@@ -164,32 +182,18 @@ export function NewsPage({
                   news.translateNow()
                 }
               }}
+            />
+            <Button
+              size="small"
+              disabled={news.loading || !publicAccess}
+              iconLeft={<RefreshCw size={13} className={news.loading ? "nf-spin" : ""} />}
+              onClick={() => void news.refreshFeed({ force: true })}
             >
-              {news.translating && <Loader2 size={11} className="nf-spin" aria-hidden="true" />}
-              <span>
-                {translateMode === "macos"
-                  ? t("news.translateEngineMacosShort")
-                  : t("settings.newsTranslateAiShort")}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={"wp-seg-btn" + (translateMode === "off" || news.allOriginal ? " is-surface" : "")}
-              onClick={() => news.showAllOriginal(true)}
-            >
-              {t("news.origLabel")}
-            </button>
-          </div>
-          <Button
-            size="small"
-            disabled={news.loading || !publicAccess}
-            iconLeft={<RefreshCw size={13} className={news.loading ? "nf-spin" : ""} />}
-            onClick={() => void news.refreshFeed({ force: true })}
-          >
-            {news.loading ? t("news.refreshing") : t("news.refreshBtn")}
-          </Button>
-        </div>
-      </header>
+              {news.loading ? t("news.refreshing") : t("news.refreshBtn")}
+            </Button>
+          </>
+        }
+      />
 
       {/* Row 2: Unified Compact Scope + Dimension Filter + Search Strip */}
       <div className="wp-bar">
@@ -263,15 +267,11 @@ export function NewsPage({
         </div>
 
         <div className="wp-bar-tools">
-          <label className="wp-search">
-            <Search size={12.5} aria-hidden="true" />
-            <input
-              type="search"
-              value={news.query}
-              onChange={(e) => news.setQuery(e.target.value)}
-              placeholder={t("news.filterPlaceholder")}
-            />
-          </label>
+          <SearchInput
+            value={news.query}
+            onChange={(e) => news.setQuery(e.target.value)}
+            placeholder={t("news.filterPlaceholder")}
+          />
         </div>
       </div>
 
@@ -316,7 +316,7 @@ export function NewsPage({
       {/* Full-Width Hairline Editorial Timeline Sheet */}
       <div className="wp-scroll" ref={scrollRef}>
         {news.loading && visible.length === 0 ? (
-          <div className="jm-empty-card">
+          <EmptyState>
             <Newspaper size={22} className="accent-ico" />
             <p className="secondary">
               {t("news.fetching", {
@@ -324,20 +324,18 @@ export function NewsPage({
                   [...news.holdingSymbols, ...news.watchlistSymbols].join(", ") || t("news.macroMarket"),
               })}
             </p>
-          </div>
+          </EmptyState>
         ) : visible.length === 0 ? (
-          <div className="jm-empty-card">
-            <div className="jm-empty-icon">
-              <Newspaper size={20} />
-            </div>
-            <h2>{news.scope === "__saved__" ? t("news.emptySavedTitle") : t("news.emptyTitle")}</h2>
-            <p>{news.scope === "__saved__" ? t("news.emptySavedDesc") : t("news.emptyDesc")}</p>
-            {publicAccess && news.scope !== "__saved__" && (
-              <div className="jm-empty-actions">
+          <EmptyState
+            icon={<Newspaper size={20} />}
+            title={news.scope === "__saved__" ? t("news.emptySavedTitle") : t("news.emptyTitle")}
+            description={news.scope === "__saved__" ? t("news.emptySavedDesc") : t("news.emptyDesc")}
+            actions={
+              publicAccess && news.scope !== "__saved__" ? (
                 <Button onClick={() => void news.refreshFeed({ force: true })}>{t("news.fetchNow")}</Button>
-              </div>
-            )}
-          </div>
+              ) : undefined
+            }
+          />
         ) : (
           <div className="nf-sheet" role="feed" aria-label={t("news.title")}>
             {paged.map((story) => {
@@ -412,26 +410,21 @@ export function NewsPage({
                         </button>
 
                         {translated && (
-                          <div
-                            className="wp-seg is-mini nf-row-seg"
-                            role="group"
-                            aria-label={t("news.showOriginalBtn")}
-                          >
-                            <button
-                              type="button"
-                              className={"wp-seg-btn" + (!showingOriginal ? " is-active" : "")}
-                              onClick={() => news.setStoryOriginal(story.id, false)}
-                            >
-                              {t("news.showTranslatedBtn")}
-                            </button>
-                            <button
-                              type="button"
-                              className={"wp-seg-btn" + (showingOriginal ? " is-surface" : "")}
-                              onClick={() => news.setStoryOriginal(story.id, true)}
-                            >
-                              {t("news.origLabel")}
-                            </button>
-                          </div>
+                          <SegmentedSwitch
+                            size="sm"
+                            className="nf-row-seg"
+                            ariaLabel={t("news.showOriginalBtn")}
+                            value={showingOriginal ? "original" : "translated"}
+                            options={[
+                              {
+                                value: "translated",
+                                activeTone: "accent",
+                                label: t("news.showTranslatedBtn"),
+                              },
+                              { value: "original", activeTone: "surface", label: t("news.origLabel") },
+                            ]}
+                            onChange={(next) => news.setStoryOriginal(story.id, next === "original")}
+                          />
                         )}
 
                         <button

@@ -1,18 +1,8 @@
 import { useMemo } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@openuidev/react-ui"
-import {
-  ArrowUpRight,
-  Calendar,
-  ChevronRight,
-  Eye,
-  EyeOff,
-  Pencil,
-  Plus,
-  Search,
-  Sparkles,
-} from "lucide-react"
-import { Select } from "../../components/Controls"
+import { ArrowUpRight, Calendar, ChevronRight, Eye, EyeOff, Pencil, Plus, Sparkles } from "lucide-react"
+import { EmptyState, PageHeader, SearchInput, Select } from "../../components/Controls"
 import {
   cellKey,
   formatDateSlash,
@@ -202,47 +192,48 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
   return (
     <div className="wp-page jm-root">
       {/* Row 1: Unified Workspace Title & Primary Actions */}
-      <header className="wp-header">
-        <div className="wp-title-group">
-          <h1>{t("nav.journal")}</h1>
-          {!isEmpty && (
-            <span className="wp-subtitle">
+      <PageHeader
+        title={t("nav.journal")}
+        subtitle={
+          !isEmpty ? (
+            <>
               {t("journal.matrix.countsDate")} {matrix.dates.length}/{matrix.totalDates} ·{" "}
               {t("journal.matrix.countsSymbol")} {matrix.columns.length}/{matrix.totalSymbols}
-            </span>
-          )}
-        </div>
+            </>
+          ) : undefined
+        }
+        actions={
+          <>
+            <Button
+              size="small"
+              variant="secondary"
+              className={hideWeight ? "is-active" : undefined}
+              iconLeft={hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
+              title={t("journal.matrix.hideWeightTitle")}
+              onClick={() => setHideWeight(!hideWeight)}
+            >
+              {hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeight")}
+            </Button>
 
-        <div className="wp-actions">
-          <Button
-            size="small"
-            variant="secondary"
-            className={hideWeight ? "is-active" : undefined}
-            iconLeft={hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
-            title={t("journal.matrix.hideWeightTitle")}
-            onClick={() => setHideWeight(!hideWeight)}
-          >
-            {hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeight")}
-          </Button>
+            <Button
+              size="small"
+              variant="secondary"
+              iconLeft={<Plus size={14} />}
+              onClick={() => journal.setTickerEditor({ value: freshTicker(), isNew: true })}
+            >
+              {t("journal.matrix.addTicker")}
+            </Button>
 
-          <Button
-            size="small"
-            variant="secondary"
-            iconLeft={<Plus size={14} />}
-            onClick={() => journal.setTickerEditor({ value: freshTicker(), isNew: true })}
-          >
-            {t("journal.matrix.addTicker")}
-          </Button>
-
-          <Button
-            size="small"
-            iconLeft={<Plus size={14} />}
-            onClick={() => openNewEntry(selectedCell?.symbol ?? "")}
-          >
-            {t("journal.matrix.addEntry")}
-          </Button>
-        </div>
-      </header>
+            <Button
+              size="small"
+              iconLeft={<Plus size={14} />}
+              onClick={() => openNewEntry(selectedCell?.symbol ?? "")}
+            >
+              {t("journal.matrix.addEntry")}
+            </Button>
+          </>
+        }
+      />
 
       {/* Row 2: Unified Flush Scope, Date Range, Sort & Search Bar */}
       <div className="wp-bar" aria-label={t("journal.matrix.toolbarAria")}>
@@ -299,16 +290,12 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
             <option value="symbol">{t("journal.matrix.sortSymbol")}</option>
           </Select>
 
-          <label className="wp-search">
-            <Search size={12.5} aria-hidden="true" />
-            <input
-              type="search"
-              value={filters.query}
-              onChange={(e) => setFilters((f) => ({ ...f, query: e.target.value }))}
-              placeholder={t("journal.matrix.searchPlaceholder")}
-              aria-label={t("journal.matrix.searchAria")}
-            />
-          </label>
+          <SearchInput
+            value={filters.query}
+            onChange={(e) => setFilters((f) => ({ ...f, query: e.target.value }))}
+            placeholder={t("journal.matrix.searchPlaceholder")}
+            aria-label={t("journal.matrix.searchAria")}
+          />
         </div>
       </div>
 
@@ -322,40 +309,40 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
       )}
 
       {journal.loading ? (
-        <div className="jm-empty-card">
+        <EmptyState>
           <p className="secondary">{t("journal.matrix.loading")}</p>
-        </div>
+        </EmptyState>
       ) : isEmpty ? (
-        <div className="jm-empty-card">
-          <div className="jm-empty-icon">
-            <Sparkles size={22} />
-          </div>
-          <h2>{t("journal.matrix.emptyTitle")}</h2>
-          <p>{t("journal.matrix.emptyDesc")}</p>
-          <div className="jm-empty-actions">
+        <EmptyState
+          icon={<Sparkles size={22} />}
+          title={t("journal.matrix.emptyTitle")}
+          description={t("journal.matrix.emptyDesc")}
+          actions={
             <Button iconLeft={<Plus size={15} />} onClick={() => openNewEntry()}>
               {t("journal.matrix.firstEntry")}
             </Button>
-          </div>
-        </div>
+          }
+        />
       ) : matrix.columns.length === 0 || matrix.dates.length === 0 ? (
-        <div className="jm-empty-card">
-          <h2>{t("journal.matrix.filteredEmptyTitle")}</h2>
-          <p>{t("journal.matrix.filteredEmptyDesc")}</p>
-          <div className="jm-empty-actions">
-            <Button
-              variant="secondary"
-              onClick={() =>
-                setFilters({ query: "", fromDate: "", toDate: "", sort: "stance", onlyReview: false })
-              }
-            >
-              {t("journal.matrix.resetFilters")}
-            </Button>
-            <Button iconLeft={<Plus size={14} />} onClick={() => openNewEntry()}>
-              {t("journal.matrix.addEntry")}
-            </Button>
-          </div>
-        </div>
+        <EmptyState
+          title={t("journal.matrix.filteredEmptyTitle")}
+          description={t("journal.matrix.filteredEmptyDesc")}
+          actions={
+            <>
+              <Button
+                variant="secondary"
+                onClick={() =>
+                  setFilters({ query: "", fromDate: "", toDate: "", sort: "stance", onlyReview: false })
+                }
+              >
+                {t("journal.matrix.resetFilters")}
+              </Button>
+              <Button iconLeft={<Plus size={14} />} onClick={() => openNewEntry()}>
+                {t("journal.matrix.addEntry")}
+              </Button>
+            </>
+          }
+        />
       ) : (
         <div className="jm-matrix-shell">
           <div className="jm-matrix-scroll">

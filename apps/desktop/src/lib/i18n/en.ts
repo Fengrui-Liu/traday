@@ -281,9 +281,6 @@ export const en: Record<keyof TranslationDict, string> = {
   "settings.publicDataLabel": "Public data access",
   "settings.enabledConnections": "{{count}} enabled connections",
   "settings.publicDataOff": "Public data disabled",
-  "settings.sourcesDefaultDesc":
-    "Manage public market quotes, SEC filings, JSON tables, and read-only MCP servers.",
-  "settings.manageConnections": "Manage Connections",
   "settings.filingsDateLabel": "SEC filings cutoff date",
   "settings.filingsDateDesc": "Filters SEC filings for this session only; market quotes are unaffected.",
   "settings.sourcesAdvanced": "Advanced · Historical Backtest Cutoff",

@@ -291,8 +291,8 @@
   user-select: none;
 }
 
-/* Narrow Window Responsive Stack */
-@media (max-width: 720px) {
+/* Narrow Pane Responsive Stack (triggers when assistant pane narrows main) */
+@container (max-width: 680px) {
   .nf-row {
     grid-template-columns: 1fr;
   }

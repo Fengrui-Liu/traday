@@ -97,78 +97,32 @@ impl Translator {
             "AI 资讯翻译超时"
         };
 
-        let (_stop, mut stop) = watch::channel(false);
-
-        let payload: TranslationPayload = match self.provider.as_str() {
-            "claude" => tokio::time::timeout(
-                Duration::from_secs(90),
-                claude::structured_tool(
-                    TRANSLATE_TOOL,
-                    TRANSLATE_TOOL_DESC,
-                    &system,
-                    &prompt,
-                    output_schema,
-                    &mut stop,
-                    invalid_msg,
-                ),
-            )
-            .await
-            .map_err(|_| timeout_msg.to_owned())??,
-            "antigravity" => tokio::time::timeout(
-                Duration::from_secs(90),
-                antigravity::structured_tool(
-                    TRANSLATE_TOOL,
-                    TRANSLATE_TOOL_DESC,
-                    &system,
-                    &prompt,
-                    output_schema,
-                    &mut stop,
-                    invalid_msg,
-                ),
-            )
-            .await
-            .map_err(|_| timeout_msg.to_owned())??,
-            "http" => {
-                let endpoint = self.endpoint.as_ref().ok_or(if en {
+        let payload: TranslationPayload = run_structured_tool(
+            &self.provider,
+            self.endpoint.as_ref(),
+            StructuredToolSpec {
+                tool_name: TRANSLATE_TOOL,
+                tool_desc: TRANSLATE_TOOL_DESC,
+                system: &system,
+                prompt: &prompt,
+                schema: output_schema,
+                timeout: Duration::from_secs(90),
+                timeout_msg,
+                invalid_msg,
+                missing_endpoint_msg: if en {
                     "Re-verify your compatible API in Settings"
                 } else {
                     "请在基础设置中重新检测兼容 API"
-                })?;
-                tokio::time::timeout(
-                    Duration::from_secs(90),
-                    endpoint.complete_json(
-                        TRANSLATE_TOOL,
-                        TRANSLATE_TOOL_DESC,
-                        &system,
-                        &prompt,
-                        output_schema,
-                    ),
-                )
-                .await
-                .map_err(|_| timeout_msg.to_owned())??
-            }
-            "codex" => tokio::time::timeout(
-                Duration::from_secs(90),
-                codex_structured_tool(
-                    TRANSLATE_TOOL,
-                    TRANSLATE_TOOL_DESC,
-                    &system,
-                    &prompt,
-                    output_schema,
-                    &mut stop,
-                    invalid_msg,
-                ),
-            )
-            .await
-            .map_err(|_| timeout_msg.to_owned())??,
-            _ => {
-                return Err(if en {
-                    "No AI runtime configured in Settings".into()
+                },
+                unconfigured_msg: if en {
+                    "No AI runtime configured in Settings"
                 } else {
-                    "尚未在「基础设置」中配置 AI 运行时".into()
-                })
-            }
-        };
+                    "尚未在「基础设置」中配置 AI 运行时"
+                },
+            },
+            || Ok(()),
+        )
+        .await?;
 
         let mut out = Vec::with_capacity(payload.items.len());
         for item in payload.items {

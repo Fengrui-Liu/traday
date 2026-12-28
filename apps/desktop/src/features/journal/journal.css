@@ -622,30 +622,6 @@
   font-size: 10.5px;
 }
 
-.jm-matrix-footer {
-  padding: 8px 14px;
-  border-top: 1px solid var(--hair);
-  background: color-mix(in srgb, var(--page) 60%, var(--panel));
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 11.5px;
-  color: var(--muted);
-  flex: none;
-}
-.jm-link-btn {
-  border: 0;
-  background: transparent;
-  color: var(--accent);
-  font: inherit;
-  font-weight: 500;
-  cursor: pointer;
-}
-.jm-link-btn:hover {
-  text-decoration: underline;
-}
-
 /* =====================================================================
    Stock Detail View with 4-Way Matrix D-Pad
 ===================================================================== */

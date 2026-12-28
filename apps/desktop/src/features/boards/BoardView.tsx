@@ -3,6 +3,7 @@ import * as Menu from "@radix-ui/react-dropdown-menu"
 import { Button, IconButton, SwitchItem } from "@openuidev/react-ui"
 import { Copy, LayoutDashboard, MessageCircle, Undo2 } from "lucide-react"
 import type { RefObject } from "react"
+import { EmptyState } from "../../components/Controls"
 import { setAutoArrange } from "./board"
 import type { Board, Program } from "../../lib/workspace"
 import { CanvasGrid } from "./Canvas"
@@ -105,18 +106,17 @@ export function BoardView({
       />
       <div className="scroller" ref={boardScroller} key={board.id}>
         {cards.length === 0 ? (
-          <div className="jm-empty-card empty">
-            <div className="jm-empty-icon">
-              <LayoutDashboard size={20} />
-            </div>
-            <h2>{t("board.emptyTitle")}</h2>
-            <p>{t("board.emptyDesc")}</p>
-            <div className="jm-empty-actions">
+          <EmptyState
+            className="empty"
+            icon={<LayoutDashboard size={20} />}
+            title={t("board.emptyTitle")}
+            description={t("board.emptyDesc")}
+            actions={
               <Button size="small" onClick={focus} iconLeft={<MessageCircle size={15} />}>
                 {t("board.openAssistant")}
               </Button>
-            </div>
-          </div>
+            }
+          />
         ) : (
           <CanvasGrid board={board} editing={editing} change={update} ask={ask} edit={edit} expand={expand} />
         )}

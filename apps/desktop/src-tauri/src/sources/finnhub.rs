@@ -218,62 +218,64 @@ async fn sync_metrics(sources: &Sources, token: &str, symbol: &str, epoch: u64) 
             .download(epoch, HOST, req, &stamp, METRICS_TTL, 2_000_000)
             .await
             .map_err(|e| format!("Finnhub · {symbol} · {e}"))?;
-        if let Some(data) = body {
-            let row = parse_metrics(symbol, &data, &updated.observed)?;
-            sources.access(epoch)?;
-            w.with(|c| {
-                let tx = c.transaction()?;
-                tx.execute(
-                    "INSERT INTO finnhub_metrics(
-                       symbol,market_cap_m,pe_ttm,ps_ttm,pb_quarterly,beta,
-                       week52_high,week52_low,dividend_yield_pct,revenue_growth_ttm_yoy,
-                       eps_growth_ttm_yoy,gross_margin_ttm,operating_margin_ttm,net_margin_ttm,
-                       roe_ttm,roa_ttm,observed_at
-                     ) VALUES(
-                       :symbol,:market_cap_m,:pe_ttm,:ps_ttm,:pb_quarterly,:beta,
-                       :week52_high,:week52_low,:dividend_yield_pct,:revenue_growth_ttm_yoy,
-                       :eps_growth_ttm_yoy,:gross_margin_ttm,:operating_margin_ttm,:net_margin_ttm,
-                       :roe_ttm,:roa_ttm,:observed_at
-                     )
-                     ON CONFLICT(symbol) DO UPDATE SET
-                       market_cap_m=excluded.market_cap_m,
-                       pe_ttm=excluded.pe_ttm, ps_ttm=excluded.ps_ttm,
-                       pb_quarterly=excluded.pb_quarterly, beta=excluded.beta,
-                       week52_high=excluded.week52_high, week52_low=excluded.week52_low,
-                       dividend_yield_pct=excluded.dividend_yield_pct,
-                       revenue_growth_ttm_yoy=excluded.revenue_growth_ttm_yoy,
-                       eps_growth_ttm_yoy=excluded.eps_growth_ttm_yoy,
-                       gross_margin_ttm=excluded.gross_margin_ttm,
-                       operating_margin_ttm=excluded.operating_margin_ttm,
-                       net_margin_ttm=excluded.net_margin_ttm,
-                       roe_ttm=excluded.roe_ttm, roa_ttm=excluded.roa_ttm,
-                       observed_at=excluded.observed_at",
-                    named_params! {
-                        ":symbol": symbol,
-                        ":market_cap_m": row["market_cap_m"].as_f64(),
-                        ":pe_ttm": row["pe_ttm"].as_f64(),
-                        ":ps_ttm": row["ps_ttm"].as_f64(),
-                        ":pb_quarterly": row["pb_quarterly"].as_f64(),
-                        ":beta": row["beta"].as_f64(),
-                        ":week52_high": row["week52_high"].as_f64(),
-                        ":week52_low": row["week52_low"].as_f64(),
-                        ":dividend_yield_pct": row["dividend_yield_pct"].as_f64(),
-                        ":revenue_growth_ttm_yoy": row["revenue_growth_ttm_yoy"].as_f64(),
-                        ":eps_growth_ttm_yoy": row["eps_growth_ttm_yoy"].as_f64(),
-                        ":gross_margin_ttm": row["gross_margin_ttm"].as_f64(),
-                        ":operating_margin_ttm": row["operating_margin_ttm"].as_f64(),
-                        ":net_margin_ttm": row["net_margin_ttm"].as_f64(),
-                        ":roe_ttm": row["roe_ttm"].as_f64(),
-                        ":roa_ttm": row["roa_ttm"].as_f64(),
-                        ":observed_at": updated.observed,
-                    },
-                )?;
-                updated.save(&tx, &key)?;
-                tx.commit()
-            })?;
-        } else {
-            w.with(|c| updated.save(c, &key))?;
-        }
+        let parsed = match body {
+            Some(data) => {
+                let row = parse_metrics(symbol, &data, &updated.observed)?;
+                sources.access(epoch)?;
+                Some(row)
+            }
+            None => None,
+        };
+        let sym_owned = symbol.to_owned();
+        w.commit_sync(&key, &updated, parsed, move |tx, row, observed| {
+            tx.execute(
+                "INSERT INTO finnhub_metrics(
+                   symbol,market_cap_m,pe_ttm,ps_ttm,pb_quarterly,beta,
+                   week52_high,week52_low,dividend_yield_pct,revenue_growth_ttm_yoy,
+                   eps_growth_ttm_yoy,gross_margin_ttm,operating_margin_ttm,net_margin_ttm,
+                   roe_ttm,roa_ttm,observed_at
+                 ) VALUES(
+                   :symbol,:market_cap_m,:pe_ttm,:ps_ttm,:pb_quarterly,:beta,
+                   :week52_high,:week52_low,:dividend_yield_pct,:revenue_growth_ttm_yoy,
+                   :eps_growth_ttm_yoy,:gross_margin_ttm,:operating_margin_ttm,:net_margin_ttm,
+                   :roe_ttm,:roa_ttm,:observed_at
+                 )
+                 ON CONFLICT(symbol) DO UPDATE SET
+                   market_cap_m=excluded.market_cap_m,
+                   pe_ttm=excluded.pe_ttm, ps_ttm=excluded.ps_ttm,
+                   pb_quarterly=excluded.pb_quarterly, beta=excluded.beta,
+                   week52_high=excluded.week52_high, week52_low=excluded.week52_low,
+                   dividend_yield_pct=excluded.dividend_yield_pct,
+                   revenue_growth_ttm_yoy=excluded.revenue_growth_ttm_yoy,
+                   eps_growth_ttm_yoy=excluded.eps_growth_ttm_yoy,
+                   gross_margin_ttm=excluded.gross_margin_ttm,
+                   operating_margin_ttm=excluded.operating_margin_ttm,
+                   net_margin_ttm=excluded.net_margin_ttm,
+                   roe_ttm=excluded.roe_ttm, roa_ttm=excluded.roa_ttm,
+                   observed_at=excluded.observed_at",
+                named_params! {
+                    ":symbol": &sym_owned,
+                    ":market_cap_m": row["market_cap_m"].as_f64(),
+                    ":pe_ttm": row["pe_ttm"].as_f64(),
+                    ":ps_ttm": row["ps_ttm"].as_f64(),
+                    ":pb_quarterly": row["pb_quarterly"].as_f64(),
+                    ":beta": row["beta"].as_f64(),
+                    ":week52_high": row["week52_high"].as_f64(),
+                    ":week52_low": row["week52_low"].as_f64(),
+                    ":dividend_yield_pct": row["dividend_yield_pct"].as_f64(),
+                    ":revenue_growth_ttm_yoy": row["revenue_growth_ttm_yoy"].as_f64(),
+                    ":eps_growth_ttm_yoy": row["eps_growth_ttm_yoy"].as_f64(),
+                    ":gross_margin_ttm": row["gross_margin_ttm"].as_f64(),
+                    ":operating_margin_ttm": row["operating_margin_ttm"].as_f64(),
+                    ":net_margin_ttm": row["net_margin_ttm"].as_f64(),
+                    ":roe_ttm": row["roe_ttm"].as_f64(),
+                    ":roa_ttm": row["roa_ttm"].as_f64(),
+                    ":observed_at": observed,
+                },
+            )?;
+            Ok(())
+        })
+        .await?;
     }
     w.with(|c| {
         c.query_row(
@@ -544,44 +546,48 @@ async fn sync_ratings(sources: &Sources, token: &str, symbol: &str, epoch: u64) 
             .download(epoch, HOST, req, &stamp, RATINGS_TTL, 1_000_000)
             .await
             .map_err(|e| format!("Finnhub 评级 · {symbol} · {e}"))?;
-        if let Some(data) = body {
-            let items = data
-                .as_array()
-                .ok_or_else(|| format!("Finnhub 评级响应无效 · {symbol}"))?;
-            sources.access(epoch)?;
-            w.with(|c| {
-                let tx = c.transaction()?;
-                {
-                    let mut stmt = tx.prepare(
-                        "INSERT INTO analyst_recommendations(
-                           symbol,period,strong_buy,buy,hold,sell,strong_sell,observed_at
-                         ) VALUES(:symbol,:period,:strong_buy,:buy,:hold,:sell,:strong_sell,:observed_at)
-                         ON CONFLICT(symbol,period) DO UPDATE SET
-                           strong_buy=excluded.strong_buy, buy=excluded.buy, hold=excluded.hold,
-                           sell=excluded.sell, strong_sell=excluded.strong_sell, observed_at=excluded.observed_at",
-                    )?;
-                    for item in items.iter().take(24) {
-                        let Some(period) = item["period"].as_str().filter(|p| NaiveDate::parse_from_str(p, "%Y-%m-%d").is_ok()) else {
-                            continue;
-                        };
-                        stmt.execute(named_params! {
-                            ":symbol": symbol,
-                            ":period": period,
-                            ":strong_buy": item["strongBuy"].as_i64().unwrap_or(0),
-                            ":buy": item["buy"].as_i64().unwrap_or(0),
-                            ":hold": item["hold"].as_i64().unwrap_or(0),
-                            ":sell": item["sell"].as_i64().unwrap_or(0),
-                            ":strong_sell": item["strongSell"].as_i64().unwrap_or(0),
-                            ":observed_at": updated.observed,
-                        })?;
-                    }
-                }
-                updated.save(&tx, &key)?;
-                tx.commit()
-            })?;
-        } else {
-            w.with(|c| updated.save(c, &key))?;
-        }
+        let parsed = match body {
+            Some(data) => {
+                let items = data
+                    .as_array()
+                    .ok_or_else(|| format!("Finnhub 评级响应无效 · {symbol}"))?
+                    .clone();
+                sources.access(epoch)?;
+                Some(items)
+            }
+            None => None,
+        };
+        let sym_owned = symbol.to_owned();
+        w.commit_sync(&key, &updated, parsed, move |tx, items, observed| {
+            let mut stmt = tx.prepare(
+                "INSERT INTO analyst_recommendations(
+                   symbol,period,strong_buy,buy,hold,sell,strong_sell,observed_at
+                 ) VALUES(:symbol,:period,:strong_buy,:buy,:hold,:sell,:strong_sell,:observed_at)
+                 ON CONFLICT(symbol,period) DO UPDATE SET
+                   strong_buy=excluded.strong_buy, buy=excluded.buy, hold=excluded.hold,
+                   sell=excluded.sell, strong_sell=excluded.strong_sell, observed_at=excluded.observed_at",
+            )?;
+            for item in items.iter().take(24) {
+                let Some(period) = item["period"]
+                    .as_str()
+                    .filter(|p| NaiveDate::parse_from_str(p, "%Y-%m-%d").is_ok())
+                else {
+                    continue;
+                };
+                stmt.execute(named_params! {
+                    ":symbol": &sym_owned,
+                    ":period": period,
+                    ":strong_buy": item["strongBuy"].as_i64().unwrap_or(0),
+                    ":buy": item["buy"].as_i64().unwrap_or(0),
+                    ":hold": item["hold"].as_i64().unwrap_or(0),
+                    ":sell": item["sell"].as_i64().unwrap_or(0),
+                    ":strong_sell": item["strongSell"].as_i64().unwrap_or(0),
+                    ":observed_at": observed,
+                })?;
+            }
+            Ok(())
+        })
+        .await?;
     }
     w.with(|c| {
         let mut stmt = c.prepare(

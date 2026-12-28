@@ -146,8 +146,7 @@ pub(crate) async fn sync_into_stock_daily(
     let key = format!("stooq/{canonical_symbol}");
     let _guard = w.lock(&key).await;
     let stamp = w.stamp(&key)?;
-    let now = Utc::now();
-    let today = now.date_naive();
+    let today = Utc::now().date_naive();
     let since = today - Months::new(12);
     let last_local: Option<NaiveDate> = w.with(|c| {
         c.query_row(
@@ -158,16 +157,7 @@ pub(crate) async fn sync_into_stock_daily(
     })?;
     if !stamp.fresh() || last_local.is_none() {
         let Some((d1, d2)) = stooq_missing_window(last_local, today) else {
-            let renewed = crate::warehouse::Stamp {
-                observed: if stamp.observed.is_empty() {
-                    now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                } else {
-                    stamp.observed
-                },
-                next_check: now.timestamp() + CACHE_TTL,
-                ..stamp
-            };
-            w.with(|c| renewed.save(c, &key))?;
+            w.renew_stamp(&key, &stamp, CACHE_TTL)?;
             return sources.local_bars_for_source(canonical_symbol, since, Some("stooq"));
         };
         let url = build_stooq_url(remote_symbol, d1, d2);
@@ -187,44 +177,41 @@ pub(crate) async fn sync_into_stock_daily(
             )
             .await
             .map_err(|e| format!("Stooq · {canonical_symbol} · {e}"))?;
-        if let Some(csv) = text {
-            let parsed = parse_stooq_csv(canonical_symbol, &csv)?;
-            let recent_cutoff = (today - Months::new(24)).to_string();
-            sources.access(epoch)?;
-            let sym_owned = canonical_symbol.to_owned();
-            let key_owned = key.clone();
-            w.with_blocking(move |c| {
-                let tx = c.transaction()?;
-                {
-                    let mut stmt = tx.prepare(
-                        "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
-                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'stooq')
-                         ON CONFLICT(symbol,trade_date) DO UPDATE SET
-                           close=excluded.close, observed_at=excluded.observed_at,
-                           open=excluded.open, high=excluded.high, low=excluded.low,
-                           volume=excluded.volume, source='stooq'
-                         WHERE (close,open,high,low,volume,source) IS NOT (excluded.close,excluded.open,excluded.high,excluded.low,excluded.volume,'stooq')",
-                    )?;
-                    for (date, bar) in parsed.range(recent_cutoff..) {
-                        stmt.execute(params![
-                            &sym_owned,
-                            date,
-                            bar.close,
-                            &updated.observed,
-                            bar.open,
-                            bar.high,
-                            bar.low,
-                            bar.volume,
-                        ])?;
-                    }
-                }
-                updated.save(&tx, &key_owned)?;
-                tx.commit()
-            })
-            .await?;
-        } else {
-            w.with(|c| updated.save(c, &key))?;
-        }
+        let parsed = match text {
+            Some(csv) => {
+                let rows = parse_stooq_csv(canonical_symbol, &csv)?;
+                sources.access(epoch)?;
+                Some(rows)
+            }
+            None => None,
+        };
+        let recent_cutoff = (today - Months::new(24)).to_string();
+        let sym_owned = canonical_symbol.to_owned();
+        w.commit_sync(&key, &updated, parsed, move |tx, rows, observed| {
+            let mut stmt = tx.prepare(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'stooq')
+                 ON CONFLICT(symbol,trade_date) DO UPDATE SET
+                   close=excluded.close, observed_at=excluded.observed_at,
+                   open=excluded.open, high=excluded.high, low=excluded.low,
+                   volume=excluded.volume, source='stooq'
+                 WHERE (close,open,high,low,volume,source) IS NOT (excluded.close,excluded.open,excluded.high,excluded.low,excluded.volume,'stooq')",
+            )?;
+            for (date, bar) in rows.range(recent_cutoff..) {
+                stmt.execute(params![
+                    &sym_owned,
+                    date,
+                    bar.close,
+                    observed,
+                    bar.open,
+                    bar.high,
+                    bar.low,
+                    bar.volume,
+                ])?;
+            }
+            Ok(())
+        })
+        .await?;
     }
     sources.local_bars_for_source(canonical_symbol, since, Some("stooq"))
 }

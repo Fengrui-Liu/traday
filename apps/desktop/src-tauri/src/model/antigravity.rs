@@ -3,13 +3,14 @@
 //! Reuses the same ACP transport for interactive chats, dashboard/method tools,
 //! and structured table-schema design (`submit_table_schema`).
 use super::{
-    agent_tools::{AgentTools, Outcome},
+    accept_structured_call,
+    agent_tools::AgentTools,
     cli::{self, CliChat},
     codex::links_for,
     mcp_bridge::{McpBridge, MCP_SERVER_NAME},
     strip_fences, Request, Result,
 };
-use crate::{sources::Sources, store::Store, warehouse::dataset::Plan};
+use crate::store::Store;
 use serde_json::{json, Value};
 use std::{
     collections::{hash_map::DefaultHasher, HashSet},
@@ -32,7 +33,6 @@ const FOLDER: &str = "Antigravity";
 const AGY_IDLE: Duration = Duration::from_secs(180);
 const WARM_TTL: Duration = Duration::from_secs(300);
 const UNAVAILABLE: &str = "此对话不在当前 Antigravity 会话列表中，请检查登录状态";
-pub const SCHEMA_TOOL: &str = "submit_table_schema";
 
 pub fn executable() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
@@ -50,50 +50,6 @@ fn agy_command(exe: &Path, cwd: &Path) -> Command {
         .stderr(Stdio::null());
     cli::apply_cli_env(&mut command, cwd, &[".antigravity/bin"]);
     command
-}
-
-// ---------------------------------------------------------------------------
-// Persistent chat links (backed by unified `provider_chats`)
-// ---------------------------------------------------------------------------
-
-pub struct Chat(CliChat);
-
-impl Chat {
-    pub fn open(
-        db: &Store,
-        root: &Path,
-        sources: &Sources,
-        req: &Request,
-        id: Uuid,
-    ) -> Result<Self> {
-        Ok(Self(CliChat::open(
-            PROVIDER, FOLDER, db, root, sources, req, id,
-        )?))
-    }
-
-    pub fn bind(&self, session: &str, default_title: &str) -> Result<()> {
-        self.0.bind(session, default_title)
-    }
-
-    pub fn session(&self) -> Option<&str> {
-        self.0.session.as_deref()
-    }
-
-    pub fn cwd(&self) -> &Path {
-        &self.0.cwd
-    }
-}
-
-pub fn create(db: &Store, key: &str) -> Result<Uuid> {
-    cli::create(PROVIDER, db, key)
-}
-
-pub fn forget(db: &Store, key: &str, id: Uuid) -> Result<()> {
-    cli::forget(PROVIDER, db, key, id)
-}
-
-pub fn rename(db: &Store, key: &str, id: Uuid, title: String) -> Result<()> {
-    cli::rename(PROVIDER, db, key, id, title)
 }
 
 pub async fn list(db: &Store, root: &Path, key: &str) -> Result<Value> {
@@ -394,7 +350,7 @@ pub(super) async fn reply(
     req: &Request,
     tools: &mut AgentTools<'_>,
     stop: &mut watch::Receiver<bool>,
-    chat: Option<&Chat>,
+    chat: Option<&CliChat>,
 ) -> Result<String> {
     let temp_dir = if chat.is_none() {
         Some(tempfile::tempdir().map_err(|_| "无法创建独立会话目录")?)
@@ -402,13 +358,13 @@ pub(super) async fn reply(
         None
     };
     let cwd = chat
-        .map(Chat::cwd)
+        .map(CliChat::cwd)
         .or_else(|| temp_dir.as_ref().map(|d| d.path()))
         .ok_or("无法确定 Antigravity 工作目录")?;
 
     let mcp_tools = tools.mcp_tools();
     let fp = fingerprint(system, &mcp_tools);
-    let prior = chat.and_then(Chat::session);
+    let prior = chat.and_then(CliChat::session);
 
     // Try reusing the warm ACP process for follow-up turns on the same session.
     let reused = if let Some(sid) = prior {
@@ -722,23 +678,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
             _ = sleep_until(deadline) => return Err("AI 响应超时".into()),
             maybe_call = mcp_rx.recv() => {
                 if let Some(call) = maybe_call {
-                    let outcome = if call.name == tool_name {
-                        match serde_json::from_value::<T>(call.args) {
-                            Ok(val) => {
-                                submitted = Some(val);
-                                Outcome { success: true, data: json!({"accepted": true}) }
-                            }
-                            Err(err) => Outcome {
-                                success: false,
-                                data: json!({"error": format!("参数不符合 schema: {err}")}),
-                            },
-                        }
-                    } else {
-                        Outcome {
-                            success: false,
-                            data: json!({"error": "未知工具"}),
-                        }
-                    };
+                    let outcome = accept_structured_call(&call.name, tool_name, call.args, &mut submitted);
                     let _ = call.reply.send(outcome);
                     deadline = Instant::now() + Duration::from_secs(85);
                 }
@@ -781,30 +721,10 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Design a SQLite table schema using Antigravity ACP with a single strictly-typed
-/// MCP tool (`submit_table_schema`) whose `inputSchema` is `Plan`'s JSON schema.
-pub async fn design_table_schema(
-    system: &str,
-    prompt: &str,
-    output_schema: Value,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<Plan> {
-    structured_tool(
-        SCHEMA_TOOL,
-        "提交设计好的本机 SQLite 表结构方案。所有字段必须严格符合参数 schema。",
-        system,
-        prompt,
-        output_schema,
-        stop,
-        "模型返回的表结构无效，未接入数据",
-    )
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store;
+    use crate::{sources::Sources, store, warehouse::dataset::Plan};
 
     #[test]
     fn permission_allows_only_traday_mcp_and_declines_others() {
@@ -868,23 +788,23 @@ mod tests {
         let key = crate::codex::Scope::new(0, String::new(), false)
             .key(&sources)
             .unwrap();
-        let id = create(&db, &key).unwrap();
+        let id = cli::create(PROVIDER, &db, &key).unwrap();
         let req: Request = serde_json::from_value(json!({
             "provider":"antigravity","question":"测试","guide":"","current":"",
             "runId":Uuid::new_v4(),"history":"","workspace":{"boards":[]},"date":"","epoch":0
         }))
         .unwrap();
-        let chat = Chat::open(&db, root.path(), &sources, &req, id).unwrap();
+        let chat = CliChat::open(PROVIDER, &db, root.path(), &sources, &req, id).unwrap();
         assert!(chat.session().is_none());
         chat.bind("sess-1", "默认标题").unwrap();
         assert!(chat.bind("sess-2", "二次绑定").is_err());
-        let again = Chat::open(&db, root.path(), &sources, &req, id).unwrap();
+        let again = CliChat::open(PROVIDER, &db, root.path(), &sources, &req, id).unwrap();
         assert_eq!(again.session(), Some("sess-1"));
-        rename(&db, &key, id, "自定义标题".into()).unwrap();
+        cli::rename(PROVIDER, &db, &key, id, "自定义标题".into()).unwrap();
         let map = links_for(&db, PROVIDER, &key, Some(id)).unwrap();
         assert_eq!(map.get("sess-1").unwrap().1, "自定义标题");
-        forget(&db, &key, id).unwrap();
-        assert!(Chat::open(&db, root.path(), &sources, &req, id).is_err());
+        cli::forget(PROVIDER, &db, &key, id).unwrap();
+        assert!(CliChat::open(PROVIDER, &db, root.path(), &sources, &req, id).is_err());
     }
 
     #[tokio::test]
@@ -899,9 +819,17 @@ mod tests {
         ])
         .to_string();
         let (_tx, mut stop) = watch::channel(false);
-        let plan = design_table_schema(&system, &prompt, output, &mut stop)
-            .await
-            .unwrap();
+        let plan: Plan = structured_tool(
+            "submit_table_schema",
+            "提交设计好的本机 SQLite 表结构方案。所有字段必须严格符合参数 schema。",
+            &system,
+            &prompt,
+            output,
+            &mut stop,
+            "模型返回的表结构无效，未接入数据",
+        )
+        .await
+        .unwrap();
         assert_eq!(plan.columns.len(), 3);
         assert_eq!(plan.time_column, "date");
         assert!(plan.history);
@@ -916,7 +844,7 @@ mod tests {
         let key = crate::codex::Scope::new(0, String::new(), false)
             .key(&sources)
             .unwrap();
-        let id = create(&db, &key).unwrap();
+        let id = cli::create(PROVIDER, &db, &key).unwrap();
         let (_tx, mut stop) = watch::channel(false);
 
         let req1: Request = serde_json::from_value(json!({
@@ -927,10 +855,10 @@ mod tests {
             "date":"","epoch":0
         }))
         .unwrap();
-        let chat1 = Chat::open(&db, root.path(), &sources, &req1, id).unwrap();
+        let chat1 = CliChat::open(PROVIDER, &db, root.path(), &sources, &req1, id).unwrap();
         let r1 = super::super::reply(
             &req1,
-            Some(super::super::ChatSession::Antigravity(&chat1)),
+            Some(super::super::ChatSession::Cli(&chat1)),
             &sources,
             &mut stop,
             |_| {},
@@ -949,12 +877,12 @@ mod tests {
             "date":"","epoch":0
         }))
         .unwrap();
-        let chat2 = Chat::open(&db, root.path(), &sources, &req2, id).unwrap();
+        let chat2 = CliChat::open(PROVIDER, &db, root.path(), &sources, &req2, id).unwrap();
         assert!(chat2.session().is_some());
         let t_warm = Instant::now();
         let r2 = super::super::reply(
             &req2,
-            Some(super::super::ChatSession::Antigravity(&chat2)),
+            Some(super::super::ChatSession::Cli(&chat2)),
             &sources,
             &mut stop,
             |_| {},

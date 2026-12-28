@@ -73,14 +73,9 @@ pub(crate) fn news_status(
 ) -> Result<news::NewsStatus> {
     let cfg = db.news_config()?;
     let saved = db.saved_news()?;
-    let (configured, source, hint) = match news_rt.resolve_finnhub_key(&dir) {
-        Some((_, src, masked)) => (true, src, masked),
-        None => (false, String::new(), String::new()),
-    };
+    let configured = news_rt.resolve_finnhub_key(&dir).is_some();
     Ok(news::NewsStatus {
         finnhub_configured: configured,
-        finnhub_source: source,
-        finnhub_hint: hint,
         feeds: cfg.feeds,
         saved,
     })
@@ -137,19 +132,6 @@ pub(crate) fn save_news_feeds(
     feeds: Vec<news::CustomFeed>,
 ) -> Result<Vec<news::CustomFeed>> {
     Ok(db.save_news_config(news::NewsConfig { feeds })?.feeds)
-}
-#[tauri::command]
-pub(crate) async fn set_finnhub_key(
-    news_rt: State<'_, news::NewsRuntime>,
-    key: Option<String>,
-) -> Result<()> {
-    match key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-        None => news_rt.set_session_key(None),
-        Some(k) => {
-            news::verify_finnhub_key(k).await?;
-            news_rt.set_session_key(Some(k.to_owned()))
-        }
-    }
 }
 #[tauri::command]
 pub(crate) fn get_change(state: State<store::Store>, operation_id: String) -> Result<Option<i64>> {

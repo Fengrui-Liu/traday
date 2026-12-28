@@ -38,7 +38,6 @@ fn main() {
                 "translate_news",
                 "save_news_item",
                 "save_news_feeds",
-                "set_finnhub_key",
                 "get_change",
                 "apply_board_change",
             ],

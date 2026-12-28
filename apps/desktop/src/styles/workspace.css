@@ -657,13 +657,6 @@
   width: auto;
   font: inherit;
 }
-.settings-buttons {
-  display: flex;
-  align-items: center;
-  flex-direction: column;
-  flex: none;
-  gap: 3px;
-}
 .settings-group > div > button,
 .settings-group .wp-select-wrap {
   flex: none;
@@ -1183,9 +1176,5 @@
   .settings-group > div:not(:has(.openui-switch-item-container)) {
     flex-wrap: wrap;
     gap: 8px;
-  }
-  .settings-buttons {
-    flex-direction: row;
-    flex-wrap: wrap;
   }
 }

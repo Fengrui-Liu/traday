@@ -140,6 +140,14 @@ pub fn ensure_chat_dir(root: &Path, folder: &str) -> Result<PathBuf> {
     Ok(cwd)
 }
 
+pub fn folder(provider: &str) -> Result<&'static str> {
+    match provider {
+        "claude" => Ok("Claude"),
+        "antigravity" => Ok("Antigravity"),
+        _ => Err("不支持的对话提供商".into()),
+    }
+}
+
 /// Shared persistent chat binding handle for CLI providers (Antigravity, Claude Code).
 pub struct CliChat {
     provider: &'static str,
@@ -153,7 +161,6 @@ pub struct CliChat {
 impl CliChat {
     pub fn open(
         provider: &'static str,
-        folder: &str,
         db: &Store,
         root: &Path,
         sources: &Sources,
@@ -163,7 +170,7 @@ impl CliChat {
         let scope = Scope::new(req.epoch, req.date.clone(), req.research.enabled()).key(sources)?;
         let id = id.to_string();
         let session = lookup_remote(db, provider, &scope, &id)?;
-        let cwd = ensure_chat_dir(root, folder)?;
+        let cwd = ensure_chat_dir(root, folder(provider)?)?;
         Ok(Self {
             provider,
             db: db.clone(),
@@ -172,6 +179,18 @@ impl CliChat {
             session,
             cwd,
         })
+    }
+
+    pub fn provider(&self) -> &'static str {
+        self.provider
+    }
+
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
     }
 
     pub fn bind(&self, session: &str, default_title: &str) -> Result<()> {

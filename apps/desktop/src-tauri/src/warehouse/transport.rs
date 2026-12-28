@@ -3,80 +3,18 @@ use super::*;
 use crate::sources::Sources;
 use reqwest::{header, RequestBuilder, StatusCode};
 use serde_json::Value;
-use std::{
-    future::{poll_fn, Future},
-    pin::Pin,
-    task::Poll,
-    time::Duration,
-};
+use std::{future::Future, pin::Pin, time::Duration};
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Run borrowed async tasks concurrently while preserving result order and dropping
-/// completed tasks immediately so locks and permits are released as soon as possible.
 pub(crate) async fn try_join_all<'a, T, E>(
     futures: Vec<BoxFuture<'a, std::result::Result<T, E>>>,
 ) -> std::result::Result<Vec<T>, E> {
-    let mut active: Vec<_> = futures.into_iter().map(Some).collect();
-    let mut results: Vec<Option<T>> = (0..active.len()).map(|_| None).collect();
-    poll_fn(|cx| {
-        let mut pending = false;
-        for i in 0..active.len() {
-            if let Some(fut) = active[i].as_mut() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(val)) => {
-                        active[i] = None;
-                        results[i] = Some(val);
-                    }
-                    Poll::Ready(Err(err)) => {
-                        active.clear();
-                        return Poll::Ready(Err(err));
-                    }
-                    Poll::Pending => pending = true,
-                }
-            }
-        }
-        if pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(Ok(std::mem::take(&mut results)
-                .into_iter()
-                .map(Option::unwrap)
-                .collect()))
-        }
-    })
-    .await
+    futures_util::future::try_join_all(futures).await
 }
 
-/// Run borrowed async tasks concurrently to completion while preserving result order.
 pub(crate) async fn join_all<'a, T>(futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
-    let mut active: Vec<_> = futures.into_iter().map(Some).collect();
-    let mut results: Vec<Option<T>> = (0..active.len()).map(|_| None).collect();
-    poll_fn(|cx| {
-        let mut pending = false;
-        for i in 0..active.len() {
-            if let Some(fut) = active[i].as_mut() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(val) => {
-                        active[i] = None;
-                        results[i] = Some(val);
-                    }
-                    Poll::Pending => pending = true,
-                }
-            }
-        }
-        if pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(
-                std::mem::take(&mut results)
-                    .into_iter()
-                    .map(Option::unwrap)
-                    .collect(),
-            )
-        }
-    })
-    .await
+    futures_util::future::join_all(futures).await
 }
 
 fn sec_host(host: &str) -> bool {

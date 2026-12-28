@@ -2,6 +2,7 @@ import { useMemo } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@openuidev/react-ui"
 import { ArrowLeft, ChevronLeft, ChevronRight, MessageSquareText, Pencil } from "lucide-react"
+import { PageHeader } from "../../components/Controls"
 import {
   daysUntil,
   formatPrice,
@@ -44,8 +45,9 @@ export function DailyLayeredView({
 
   return (
     <div className="wp-page jd-root">
-      <header className="wp-header">
-        <div className="wp-title-group jday-title-group">
+      <PageHeader
+        titleGroupClassName="jday-title-group"
+        leading={
           <Button
             size="small"
             variant="secondary"
@@ -54,41 +56,42 @@ export function DailyLayeredView({
           >
             {t("journal.day.backMatrix")}
           </Button>
-          <h1>{t("journal.day.title", { date: sessionDate })}</h1>
-        </div>
-
-        <div className="wp-actions">
-          <Button
-            size="small"
-            variant="secondary"
-            disabled={!olderDate}
-            iconLeft={<ChevronLeft size={13} />}
-            onClick={() => olderDate && journal.openDay(olderDate)}
-          >
-            {olderDate ? formatShortMonthDay(olderDate) : t("journal.day.older")}
-          </Button>
-          <Button
-            size="small"
-            variant="secondary"
-            disabled={!newerDate}
-            iconRight={<ChevronRight size={13} />}
-            onClick={() => newerDate && journal.openDay(newerDate)}
-          >
-            {newerDate ? formatShortMonthDay(newerDate) : t("common.latest")}
-          </Button>
-          <Button
-            size="small"
-            variant="secondary"
-            iconLeft={<Pencil size={13} />}
-            onClick={() => journal.setDayEditor({ ...day })}
-          >
-            {t("journal.day.editLayered")}
-          </Button>
-          <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
-            {t("journal.day.aiReviewToday")}
-          </Button>
-        </div>
-      </header>
+        }
+        title={t("journal.day.title", { date: sessionDate })}
+        actions={
+          <>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={!olderDate}
+              iconLeft={<ChevronLeft size={13} />}
+              onClick={() => olderDate && journal.openDay(olderDate)}
+            >
+              {olderDate ? formatShortMonthDay(olderDate) : t("journal.day.older")}
+            </Button>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={!newerDate}
+              iconRight={<ChevronRight size={13} />}
+              onClick={() => newerDate && journal.openDay(newerDate)}
+            >
+              {newerDate ? formatShortMonthDay(newerDate) : t("common.latest")}
+            </Button>
+            <Button
+              size="small"
+              variant="secondary"
+              iconLeft={<Pencil size={13} />}
+              onClick={() => journal.setDayEditor({ ...day })}
+            >
+              {t("journal.day.editLayered")}
+            </Button>
+            <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
+              {t("journal.day.aiReviewToday")}
+            </Button>
+          </>
+        }
+      />
 
       <div className="wp-bar">
         <p className="jday-note secondary">

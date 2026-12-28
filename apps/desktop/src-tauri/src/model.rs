@@ -63,8 +63,7 @@ pub struct Request {
 
 pub enum ChatSession<'a> {
     Codex(&'a Chat),
-    Claude(&'a claude::Chat),
-    Antigravity(&'a antigravity::Chat),
+    Cli(&'a cli::CliChat),
 }
 
 fn instructions(req: &Request, tools: &Value, public_data: bool) -> String {
@@ -310,6 +309,128 @@ fn codex_turn_error(turn: &Value) -> String {
     }
 }
 
+struct StructuredToolSpec<'a> {
+    tool_name: &'a str,
+    tool_desc: &'a str,
+    system: &'a str,
+    prompt: &'a str,
+    schema: Value,
+    timeout: Duration,
+    timeout_msg: &'a str,
+    invalid_msg: &'a str,
+    missing_endpoint_msg: &'a str,
+    unconfigured_msg: &'a str,
+}
+
+fn accept_structured_call<T: serde::de::DeserializeOwned>(
+    called: &str,
+    expected: &str,
+    args: Value,
+    submitted: &mut Option<T>,
+) -> agent_tools::Outcome {
+    if called != expected {
+        return agent_tools::Outcome {
+            success: false,
+            data: json!({"error": format!("只允许调用 {expected} 工具")}),
+        };
+    }
+    let normalized = match args {
+        Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
+        value => value,
+    };
+    match serde_json::from_value::<T>(normalized) {
+        Ok(val) => {
+            *submitted = Some(val);
+            agent_tools::Outcome {
+                success: true,
+                data: json!({"accepted": true}),
+            }
+        }
+        Err(err) => agent_tools::Outcome {
+            success: false,
+            data: json!({"error": format!("参数校验失败，请修正后重新调用 {expected}：{err}")}),
+        },
+    }
+}
+
+async fn run_structured_tool<T: serde::de::DeserializeOwned>(
+    provider: &str,
+    endpoint: Option<&Endpoint>,
+    spec: StructuredToolSpec<'_>,
+    check: impl Fn() -> Result<()>,
+) -> Result<T> {
+    let (_stop, mut stop) = watch::channel(false);
+    let result = match provider {
+        "claude" => tokio::time::timeout(
+            spec.timeout,
+            claude::structured_tool(
+                spec.tool_name,
+                spec.tool_desc,
+                spec.system,
+                spec.prompt,
+                spec.schema,
+                &mut stop,
+                spec.invalid_msg,
+            ),
+        )
+        .await
+        .map_err(|_| spec.timeout_msg.to_owned())??,
+        "antigravity" => tokio::time::timeout(
+            spec.timeout,
+            antigravity::structured_tool(
+                spec.tool_name,
+                spec.tool_desc,
+                spec.system,
+                spec.prompt,
+                spec.schema,
+                &mut stop,
+                spec.invalid_msg,
+            ),
+        )
+        .await
+        .map_err(|_| spec.timeout_msg.to_owned())??,
+        "http" => {
+            let endpoint = endpoint.ok_or(spec.missing_endpoint_msg)?;
+            let http_timeout = spec
+                .timeout
+                .saturating_sub(Duration::from_secs(5))
+                .max(Duration::from_secs(30));
+            tokio::time::timeout(
+                spec.timeout,
+                endpoint.complete_json(
+                    spec.tool_name,
+                    spec.tool_desc,
+                    spec.system,
+                    spec.prompt,
+                    spec.schema,
+                    http_timeout,
+                    spec.invalid_msg,
+                    &check,
+                ),
+            )
+            .await
+            .map_err(|_| spec.timeout_msg.to_owned())??
+        }
+        "codex" => tokio::time::timeout(
+            spec.timeout,
+            codex_structured_tool(
+                spec.tool_name,
+                spec.tool_desc,
+                spec.system,
+                spec.prompt,
+                spec.schema,
+                &mut stop,
+                spec.invalid_msg,
+            ),
+        )
+        .await
+        .map_err(|_| spec.timeout_msg.to_owned())??,
+        _ => return Err(spec.unconfigured_msg.into()),
+    };
+    check()?;
+    Ok(result)
+}
+
 async fn codex_structured_tool<T: serde::de::DeserializeOwned>(
     tool_name: &str,
     tool_desc: &str,
@@ -389,30 +510,12 @@ async fn codex_structured_tool<T: serde::de::DeserializeOwned>(
                 && p["namespace"].is_null()
             {
                 let called = p["tool"].as_str().unwrap_or_default();
-                let outcome = if called == tool_name {
-                    let args = match &p["arguments"] {
-                        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-                        value => value.clone(),
-                    };
-                    match serde_json::from_value::<T>(args) {
-                        Ok(val) => {
-                            submitted = Some(val);
-                            agent_tools::Outcome {
-                                success: true,
-                                data: json!({"accepted": true}),
-                            }
-                        }
-                        Err(err) => agent_tools::Outcome {
-                            success: false,
-                            data: json!({"error": format!("参数校验失败，请修正后重新调用 {tool_name}：{err}")}),
-                        },
-                    }
-                } else {
-                    agent_tools::Outcome {
-                        success: false,
-                        data: json!({"error": format!("只允许调用 {tool_name} 工具")}),
-                    }
-                };
+                let outcome = accept_structured_call(
+                    called,
+                    tool_name,
+                    p["arguments"].clone(),
+                    &mut submitted,
+                );
                 write(
                     stdin,
                     json!({
@@ -647,17 +750,15 @@ pub async fn reply(
     tools.emit = &emit;
     let public_data = sources.access(req.epoch)?;
     let system = instructions(req, &tools.definitions, public_data);
-    let mut response = match req.provider.as_str() {
+    let text = match req.provider.as_str() {
         "codex" => {
             let codex_chat = match chat {
                 Some(ChatSession::Codex(c)) => Some(c),
                 None => None,
-                Some(ChatSession::Claude(_) | ChatSession::Antigravity(_)) => {
-                    return Err("会话类型不匹配".into())
-                }
+                Some(ChatSession::Cli(_)) => return Err("会话类型不匹配".into()),
             };
             let session = CodexSession::for_chat(public_data);
-            let text = codex(
+            codex(
                 session,
                 &system,
                 &req.question,
@@ -666,59 +767,38 @@ pub async fn reply(
                 None,
                 codex_chat,
             )
-            .await?;
-            let mut response = tools.presentation.take().unwrap_or_else(
-                || json!({"action":"answer","library":"intelligent-ui","title":"","source":""}),
-            );
-            response["text"] = json!(text);
-            response
+            .await?
         }
         "claude" => {
             let claude_chat = match chat {
-                Some(ChatSession::Claude(c)) => Some(c),
+                Some(ChatSession::Cli(c)) if c.provider() == "claude" => Some(c),
                 None => None,
-                Some(ChatSession::Codex(_) | ChatSession::Antigravity(_)) => {
-                    return Err("会话类型不匹配".into())
-                }
+                Some(_) => return Err("会话类型不匹配".into()),
             };
-            let text =
-                claude::reply(&system, req, &mut tools, public_data, stop, claude_chat).await?;
-            let mut response = tools.presentation.take().unwrap_or_else(
-                || json!({"action":"answer","library":"intelligent-ui","title":"","source":""}),
-            );
-            response["text"] = json!(text);
-            response
+            claude::reply(&system, req, &mut tools, public_data, stop, claude_chat).await?
         }
         "antigravity" => {
             let agy_chat = match chat {
-                Some(ChatSession::Antigravity(c)) => Some(c),
+                Some(ChatSession::Cli(c)) if c.provider() == "antigravity" => Some(c),
                 None => None,
-                Some(ChatSession::Codex(_) | ChatSession::Claude(_)) => {
-                    return Err("会话类型不匹配".into())
-                }
+                Some(_) => return Err("会话类型不匹配".into()),
             };
-            let text = antigravity::reply(&system, req, &mut tools, stop, agy_chat).await?;
-            let mut response = tools.presentation.take().unwrap_or_else(
-                || json!({"action":"answer","library":"intelligent-ui","title":"","source":""}),
-            );
-            response["text"] = json!(text);
-            response
+            antigravity::reply(&system, req, &mut tools, stop, agy_chat).await?
         }
         "http" => {
             let prompt = input(req);
-            let text = tokio::select! {
+            tokio::select! {
                 _=stop.changed()=>return Err("已停止".into()),
                 _=tokio::time::sleep(Duration::from_secs(180))=>return Err("响应超时".into()),
                 r=async {req.endpoint.as_ref().ok_or("请在基础设置中重新检测兼容 API")?.complete(&system,&prompt,&mut tools).await}=>r?
-            };
-            let mut response = tools.presentation.take().unwrap_or_else(
-                || json!({"action":"answer","library":"intelligent-ui","title":"","source":""}),
-            );
-            response["text"] = json!(text);
-            response
+            }
         }
         _ => return Err("连接未注册".into()),
     };
+    let mut response = tools.presentation.take().unwrap_or_else(
+        || json!({"action":"answer","library":"intelligent-ui","title":"","source":""}),
+    );
+    response["text"] = json!(text);
     tools.check()?;
     if !response.is_object() {
         return Err("模型没有返回有效的回复对象".into());

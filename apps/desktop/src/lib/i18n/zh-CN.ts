@@ -273,8 +273,6 @@ export const zhCN = {
   "settings.publicDataLabel": "公开数据访问",
   "settings.enabledConnections": "{{count}} 个已启用的连接",
   "settings.publicDataOff": "公开数据已关闭",
-  "settings.sourcesDefaultDesc": "管理公开行情、财报和自己的公开 JSON 表。",
-  "settings.manageConnections": "管理数据连接",
   "settings.filingsDateLabel": "财报披露截止日",
   "settings.filingsDateDesc": "仅筛选本次会话中的 SEC 财报，不影响行情日期。",
   "settings.sourcesAdvanced": "高级 · 历史回测设置",

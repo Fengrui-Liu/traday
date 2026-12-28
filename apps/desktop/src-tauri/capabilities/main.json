@@ -28,7 +28,6 @@
     "allow-translate-news",
     "allow-save-news-item",
     "allow-save-news-feeds",
-    "allow-set-finnhub-key",
     "allow-open-external-url",
     "allow-edit-connection",
     "allow-save-http-connection",

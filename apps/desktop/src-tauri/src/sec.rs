@@ -1351,83 +1351,123 @@ async fn fetch_company_facts_context(
     }))
 }
 
-fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let rest = &xml[start..];
-    let end = rest.find(&close)?;
-    Some(rest[..end].trim())
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Form4Doc {
+    #[serde(rename = "reportingOwner")]
+    owners: Vec<Form4Owner>,
+    non_derivative_table: Form4Table,
 }
-
-fn xml_nested_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let block = xml_tag(xml, tag)?;
-    xml_tag(block, "value").or(Some(block))
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Form4Owner {
+    reporting_owner_id: Form4OwnerId,
+    reporting_owner_relationship: Form4Rel,
 }
-
-fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find(&open) {
-        let after = &rest[start + open.len()..];
-        let Some(end) = after.find(&close) else {
-            break;
-        };
-        out.push(&after[..end]);
-        rest = &after[end + close.len()..];
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Form4OwnerId {
+    rpt_owner_name: String,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Form4Rel {
+    is_director: String,
+    is_officer: String,
+    officer_title: String,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Form4Table {
+    #[serde(rename = "nonDerivativeTransaction")]
+    txs: Vec<Form4Tx>,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Form4Tx {
+    transaction_date: Form4Val,
+    transaction_coding: Form4Coding,
+    transaction_amounts: Form4Amounts,
+    post_transaction_amounts: Form4Post,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Form4Coding {
+    transaction_code: String,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Form4Amounts {
+    transaction_shares: Form4Val,
+    transaction_price_per_share: Form4Val,
+    transaction_acquired_disposed_code: Form4Val,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Form4Post {
+    shares_owned_following_transaction: Form4Val,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Form4Val {
+    #[serde(rename = "$text")]
+    text: String,
+    value: String,
+}
+impl Form4Val {
+    fn as_str(&self) -> &str {
+        let v = self.value.trim();
+        if v.is_empty() {
+            self.text.trim()
+        } else {
+            v
+        }
     }
-    out
+    fn parse_f64(&self, positive_only: bool) -> Option<f64> {
+        self.as_str()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && if positive_only { *v > 0.0 } else { *v >= 0.0 })
+    }
 }
 
 pub(crate) fn parse_form4_xml(xml: &str) -> Vec<Value> {
-    let owner_block = xml_tag(xml, "reportingOwner").unwrap_or("");
-    let insider_name = xml_tag(owner_block, "rptOwnerName").unwrap_or("Unknown");
-    let insider_title = xml_tag(owner_block, "officerTitle").unwrap_or("");
-    let is_director = matches!(
-        xml_tag(owner_block, "isDirector").unwrap_or("0"),
-        "1" | "true" | "True"
-    );
-    let is_officer = matches!(
-        xml_tag(owner_block, "isOfficer").unwrap_or("0"),
-        "1" | "true" | "True"
-    );
+    let Ok(doc) = quick_xml::de::from_str::<Form4Doc>(xml) else {
+        return Vec::new();
+    };
+    let owner = doc.owners.first();
+    let insider_name = owner
+        .map(|o| o.reporting_owner_id.rpt_owner_name.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Unknown");
+    let insider_title = owner
+        .map(|o| o.reporting_owner_relationship.officer_title.trim())
+        .unwrap_or("");
+    let flag = |s: &str| matches!(s.trim(), "1" | "true" | "True");
+    let is_director = owner.is_some_and(|o| flag(&o.reporting_owner_relationship.is_director));
+    let is_officer = owner.is_some_and(|o| flag(&o.reporting_owner_relationship.is_officer));
 
-    let mut out = Vec::new();
-    for block in xml_blocks(xml, "nonDerivativeTransaction") {
-        let tx_date = xml_nested_value(block, "transactionDate").unwrap_or("");
-        if date(tx_date).is_none() {
-            continue;
-        }
-        let code = xml_tag(block, "transactionCode").unwrap_or("");
-        let Some(shares) = xml_nested_value(block, "transactionShares")
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-        else {
-            continue;
-        };
-        let price = xml_nested_value(block, "transactionPricePerShare")
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        let ad = xml_nested_value(block, "transactionAcquiredDisposedCode").unwrap_or("");
-        let shares_after = xml_nested_value(block, "sharesOwnedFollowingTransaction")
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        out.push(json!({
-            "transaction_date": tx_date,
-            "insider_name": insider_name,
-            "insider_title": insider_title,
-            "is_director": is_director,
-            "is_officer": is_officer,
-            "transaction_code": code,
-            "shares": shares,
-            "price": price,
-            "acquired_disposed": ad,
-            "shares_after": shares_after,
-        }));
-    }
-    out
+    doc.non_derivative_table
+        .txs
+        .into_iter()
+        .filter_map(|tx| {
+            let tx_date = tx.transaction_date.as_str();
+            date(tx_date)?;
+            let shares = tx.transaction_amounts.transaction_shares.parse_f64(true)?;
+            Some(json!({
+                "transaction_date": tx_date,
+                "insider_name": insider_name,
+                "insider_title": insider_title,
+                "is_director": is_director,
+                "is_officer": is_officer,
+                "transaction_code": tx.transaction_coding.transaction_code.trim(),
+                "shares": shares,
+                "price": tx.transaction_amounts.transaction_price_per_share.parse_f64(false),
+                "acquired_disposed": tx.transaction_amounts.transaction_acquired_disposed_code.as_str(),
+                "shares_after": tx.post_transaction_amounts.shares_owned_following_transaction.parse_f64(false),
+            }))
+        })
+        .collect()
 }
 
 fn strip_xslt_prefix(doc: &str) -> &str {

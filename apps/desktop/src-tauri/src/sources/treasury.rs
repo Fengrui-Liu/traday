@@ -160,8 +160,7 @@ async fn sync_dataset(sources: &Sources, dataset: TreasuryDataset, epoch: u64) -
     if stamp.fresh() {
         return Ok(());
     }
-    let now = Utc::now();
-    let today = now.date_naive();
+    let today = Utc::now().date_naive();
     let last_local: Option<chrono::NaiveDate> = w.with(|c| {
         c.query_row(
             "SELECT MAX(record_date) FROM treasury_data WHERE dataset=?1",
@@ -171,17 +170,7 @@ async fn sync_dataset(sources: &Sources, dataset: TreasuryDataset, epoch: u64) -
     })?;
     // Already have today's record locally: skip HTTP and advance next_check.
     if last_local.is_some_and(|d| d >= today) {
-        let renewed = crate::warehouse::Stamp {
-            observed: if stamp.observed.is_empty() {
-                now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            } else {
-                stamp.observed
-            },
-            next_check: now.timestamp() + CACHE_TTL,
-            ..stamp
-        };
-        w.with(|c| renewed.save(c, &key))?;
-        return Ok(());
+        return w.renew_stamp(&key, &stamp, CACHE_TTL);
     }
     let incremental = last_local.is_some();
     let url = dataset.incremental_url(last_local);
@@ -201,40 +190,38 @@ async fn sync_dataset(sources: &Sources, dataset: TreasuryDataset, epoch: u64) -
         )
         .await
         .map_err(|e| format!("US Treasury · {e}"))?;
-    if let Some(payload) = data {
-        let parsed = parse_treasury_rows(dataset.key(), &payload, incremental)?;
-        sources.access(epoch)?;
-        let dataset_key = dataset.key().to_owned();
-        let key_owned = key.clone();
-        w.with_blocking(move |c| {
-            let tx = c.transaction()?;
-            if !parsed.is_empty() {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO treasury_data(dataset,record_date,label,value,unit,observed_at)
-                     VALUES(?1,?2,?3,?4,?5,?6)
-                     ON CONFLICT(dataset,record_date,label) DO UPDATE SET
-                       value=excluded.value, unit=excluded.unit, observed_at=excluded.observed_at
-                     WHERE value!=excluded.value OR unit!=excluded.unit",
-                )?;
-                for (record_date, label, value, unit) in parsed {
-                    stmt.execute(params![
-                        &dataset_key,
-                        record_date,
-                        label,
-                        value,
-                        unit,
-                        &updated.observed
-                    ])?;
-                }
+    let parsed = match data {
+        Some(payload) => {
+            let rows = parse_treasury_rows(dataset.key(), &payload, incremental)?;
+            sources.access(epoch)?;
+            Some(rows)
+        }
+        None => None,
+    };
+    let dataset_key = dataset.key().to_owned();
+    w.commit_sync(&key, &updated, parsed, move |tx, rows, observed| {
+        if !rows.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO treasury_data(dataset,record_date,label,value,unit,observed_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(dataset,record_date,label) DO UPDATE SET
+                   value=excluded.value, unit=excluded.unit, observed_at=excluded.observed_at
+                 WHERE value!=excluded.value OR unit!=excluded.unit",
+            )?;
+            for (record_date, label, value, unit) in rows {
+                stmt.execute(params![
+                    &dataset_key,
+                    record_date,
+                    label,
+                    value,
+                    unit,
+                    observed
+                ])?;
             }
-            updated.save(&tx, &key_owned)?;
-            tx.commit()
-        })
-        .await?;
-    } else {
-        w.with(|c| updated.save(c, &key))?;
-    }
-    Ok(())
+        }
+        Ok(())
+    })
+    .await
 }
 
 fn read_rows(

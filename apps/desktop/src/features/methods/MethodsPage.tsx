@@ -3,19 +3,8 @@ import { tagsOf } from "../../lib/tags"
 import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Button, Input, IconButton, TextArea } from "@openuidev/react-ui"
-import {
-  BookOpen,
-  History,
-  Pencil,
-  Plus,
-  Search,
-  Sparkles,
-  Trash2,
-  UserRound,
-  ListChecks,
-  Quote,
-} from "lucide-react"
-import { Checkbox, Select } from "../../components/Controls"
+import { BookOpen, History, Pencil, Plus, Sparkles, Trash2, UserRound, ListChecks, Quote } from "lucide-react"
+import { Checkbox, EmptyState, PageHeader, SearchInput, Select } from "../../components/Controls"
 import { getResolvedLocale } from "../../lib/i18n"
 import { fresh, matchesMethod, type Method, type MethodLibrary, type MethodEditorState } from "./methods"
 import { Modal } from "../../components/Modal"
@@ -417,14 +406,12 @@ export function MethodsPage({
   return (
     <div className="wp-page methods-page">
       {/* Row 1: Unified Workspace Title & Primary CTA */}
-      <header className="wp-header work-title">
-        <div className="wp-title-group">
-          <h1>{t("methods.title")}</h1>
-          <span className="wp-subtitle">{subtitle}</span>
-        </div>
-
-        <div className="wp-actions">
-          {(!profile || !group.length) && (
+      <PageHeader
+        className="work-title"
+        title={t("methods.title")}
+        subtitle={subtitle}
+        actions={
+          !profile || !group.length ? (
             <Button
               size="small"
               disabled={loading || !!error}
@@ -433,9 +420,9 @@ export function MethodsPage({
             >
               {t(`methods.create.${kind}`)}
             </Button>
-          )}
-        </div>
-      </header>
+          ) : undefined
+        }
+      />
 
       {/* Row 2: Unified Flush Category Tabs, Status Filter & Search Bar */}
       <div className="wp-bar">
@@ -471,19 +458,15 @@ export function MethodsPage({
               <option value="disabled">{t("common.disabled")}</option>
             </Select>
 
-            <label className="wp-search">
-              <Search size={12.5} aria-hidden="true" />
-              <input
-                type="search"
-                aria-label={t("methods.searchAria")}
-                placeholder={t("methods.searchPlaceholder")}
-                value={term}
-                onChange={(e) => {
-                  search(e.target.value)
-                  refer(undefined)
-                }}
-              />
-            </label>
+            <SearchInput
+              aria-label={t("methods.searchAria")}
+              placeholder={t("methods.searchPlaceholder")}
+              value={term}
+              onChange={(e) => {
+                search(e.target.value)
+                refer(undefined)
+              }}
+            />
           </div>
         )}
       </div>
@@ -508,20 +491,18 @@ export function MethodsPage({
             </Button>
           </div>
         ) : !group.length ? (
-          <div className="jm-empty-card">
-            <div className="jm-empty-icon">
-              <Icon size={20} strokeWidth={1.7} />
-            </div>
-            <h2>
-              {profile ? t("methods.profileEmptyHeading") : t("methods.emptyHeading", { kind: kindLabel })}
-            </h2>
-            <p>{t(`methods.empty.${kind}`)}</p>
-            <div className="jm-empty-actions">
+          <EmptyState
+            icon={<Icon size={20} strokeWidth={1.7} />}
+            title={
+              profile ? t("methods.profileEmptyHeading") : t("methods.emptyHeading", { kind: kindLabel })
+            }
+            description={t(`methods.empty.${kind}`)}
+            actions={
               <Button size="small" variant="secondary" onClick={ask} iconLeft={<Sparkles size={14} />}>
                 {t("methods.chatWithAssistant")}
               </Button>
-            </div>
-          </div>
+            }
+          />
         ) : (
           <div className={"method-layout" + (profile ? " single" : "")}>
             {!profile && (
@@ -556,14 +537,14 @@ export function MethodsPage({
                 notify={notify}
               />
             ) : (
-              <div className="jm-empty-card">
-                <p>{t("methods.noMatch")}</p>
-                <div className="jm-empty-actions">
+              <EmptyState
+                description={t("methods.noMatch")}
+                actions={
                   <Button size="small" variant="secondary" onClick={() => library.select(kind)}>
                     {t("methods.clearFilter")}
                   </Button>
-                </div>
-              </div>
+                }
+              />
             )}
           </div>
         )}

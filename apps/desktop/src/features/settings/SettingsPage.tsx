@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { Button, Input, SwitchItem } from "@openuidev/react-ui"
 import { Database, LockKeyhole, Monitor, Plus, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react"
-import { Checkbox, Select } from "../../components/Controls"
+import { Checkbox, PageHeader, Select } from "../../components/Controls"
 import { AIRuntimePicker } from "./AIRuntimePicker"
 import { ConnectionsPanel } from "./Connections"
 import { activeRuntimeId, runtimeCopy } from "./runtime"
@@ -253,12 +253,11 @@ export function SettingsPage({
 
   return (
     <div className="wp-page settings-root">
-      <header className="wp-header work-title settings-header-row">
-        <div className="wp-title-group">
-          <h1>{t("settings.title")}</h1>
-          <span className="wp-subtitle">{t("settings.subtitle")}</span>
-        </div>
-      </header>
+      <PageHeader
+        className="work-title settings-header-row"
+        title={t("settings.title")}
+        subtitle={t("settings.subtitle")}
+      />
       <div className="wp-scroll">
         <div className="settings-page">
           <div className="settings-accordion" aria-label={t("settings.title")}>

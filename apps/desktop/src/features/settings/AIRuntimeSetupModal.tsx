@@ -11,6 +11,7 @@ import {
   type ProvidersSnapshot,
 } from "../../lib/ipc"
 import { Modal } from "../../components/Modal"
+import { SegmentedSwitch } from "../../components/Controls"
 import {
   cliDetection,
   runtimeCopy,
@@ -218,22 +219,21 @@ export function AIRuntimeSetupModal({
         </div>
 
         {isLocal && (
-          <div className="wp-seg" role="group" aria-label={t("ai.setup.localServiceGroup")}>
-            {LOCAL_PRESETS.map((preset) => (
-              <button
-                type="button"
-                key={preset.id}
-                className={"wp-seg-btn" + (localService === preset.id ? " is-surface" : "")}
-                onClick={() => {
-                  setLocalService(preset.id)
-                  setBaseUrl(preset.endpoint)
-                  setResult(null)
-                }}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
+          <SegmentedSwitch
+            ariaLabel={t("ai.setup.localServiceGroup")}
+            value={localService}
+            options={LOCAL_PRESETS.map((preset) => ({
+              value: preset.id,
+              label: preset.label,
+              activeTone: "surface",
+            }))}
+            onChange={(next) => {
+              const preset = LOCAL_PRESETS.find((p) => p.id === next)
+              setLocalService(next)
+              if (preset) setBaseUrl(preset.endpoint)
+              setResult(null)
+            }}
+          />
         )}
 
         <div className="ai-setup-fields">
