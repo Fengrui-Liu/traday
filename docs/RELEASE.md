@@ -41,6 +41,6 @@ The workflow uses GitHub’s built-in token. No Apple certificates or API keys a
 
 Update `apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/src-tauri/Cargo.toml`, the Cargo lockfile and [the changelog](../CHANGELOG.md). Run `node scripts/check-version.mjs v0.1.0` with the intended tag, complete CI and smoke-test a clean install and a prior workspace using disposable data.
 
-The tag applies only to the desktop app. The landing page keeps its own package version and [deploys from main](../.github/workflows/pages.yml) when the site, shared brand assets, workspace configuration or Pages workflow changes.
+The tag applies only to the desktop app. The landing page keeps its own package version and [deploys from main](../.github/workflows/deploy-landing.yml) to Cloud Run (`https://traday.cloud.run/`) when the site, shared brand assets, workspace configuration or deployment workflow changes.
 
 Pushing a `vMAJOR.MINOR.PATCH` tag triggers [the release workflow](../.github/workflows/release.yml). The macOS job runs tests and packages the app using the same commands as a local build. Only the publish job has write access. It verifies the checksum and attaches the DMG and `SHA256SUMS` to a GitHub release for the existing tag. Inspect both files before announcing the release.

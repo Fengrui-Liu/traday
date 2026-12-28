@@ -88,4 +88,4 @@ Traday 用于个人研究与记录，不提供下单或券商账户接入功能�
 
 从[贡献指南](CONTRIBUTING.zh-CN.md)、[开发与测试](docs/DEVELOPMENT.md)、[架构图](docs/ARCHITECTURE.md)或[适合首次贡献的任务](ROADMAP.md#starter-tasks)开始。另见[扩展数据源与模型](docs/EXTENDING.md)、[更新记录](CHANGELOG.md)和[安全问题反馈](SECURITY.md)。
 
-[Apache-2.0 许可](LICENSE) · [第三方许可](apps/desktop/src-tauri/THIRD_PARTY_NOTICES.txt) · [官网预览](https://fengrui-liu.github.io/traday/)（[源码](apps/landing-page/README.md)）
+[Apache-2.0 许可](LICENSE) · [第三方许可](apps/desktop/src-tauri/THIRD_PARTY_NOTICES.txt) · [官网预览](https://traday.cloud.run/)（[源码](apps/landing-page/README.md)）

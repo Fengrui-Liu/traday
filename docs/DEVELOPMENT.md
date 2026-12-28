@@ -63,4 +63,4 @@ pnpm build:landing
 pnpm dev:landing
 ```
 
-The landing page builds to `apps/landing-page/dist/` and deploys automatically to GitHub Pages via [pages.yml](../.github/workflows/pages.yml). See [landing page development](../apps/landing-page/README.md) for language and theme checks.
+The landing page builds to `apps/landing-page/dist/` and deploys automatically to Cloud Run (`https://traday.cloud.run/`) via [deploy-landing.yml](../.github/workflows/deploy-landing.yml). See [landing page development](../apps/landing-page/README.md) for language and theme checks.
