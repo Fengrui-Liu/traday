@@ -357,7 +357,8 @@ export function App({ setup }: { setup: Setup }) {
                     catalog={catalog}
                     date={date}
                     setDate={setDate}
-                    access={() => open("market")}
+                    configure={configure}
+                    onKeysChanged={() => void news.refreshStatus()}
                     notify={notify}
                   />
                 </Suspense>
@@ -379,8 +380,6 @@ export function App({ setup }: { setup: Setup }) {
                   start={start}
                   copy={copy}
                   remove={() => open("delete")}
-                  newBoard={() => dialog("new")}
-                  settings={nav.settings}
                   focus={focus}
                   ask={(b) => {
                     refer(b.id)

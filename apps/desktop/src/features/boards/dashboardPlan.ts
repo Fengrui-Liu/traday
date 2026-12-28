@@ -17,9 +17,7 @@ const planSchema = z
   .nullish()
 
 export type Preview =
-  | { connect: TableInput }
-  | { p: Proposal }
-  | { remove: { id: string; title: string; snapshot: string } }
+  { connect: TableInput } | { p: Proposal } | { remove: { id: string; title: string; snapshot: string } }
 
 // Resolve identifiers against the turn's original snapshot, not the current
 // selection. The Rust adapter overwrites "plan" with the actual tool result.

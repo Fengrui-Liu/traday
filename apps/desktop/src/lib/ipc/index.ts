@@ -63,6 +63,18 @@ export const testConnection = (
     message: result.ok ? tr("ai.testOk", { detail: result.message }) : result.message,
   }))
 export const openExternalUrl = (url: string) => invoke<void>("open_external_url", { url })
+export type DataSourceKeysStatus = {
+  finnhub: { configured: boolean; source: string; hint: string }
+  sec: { configured: boolean; source: string; value: string }
+}
+export const getDataSourceKeys = () => invoke<DataSourceKeysStatus>("data_source_keys")
+export const saveDataSourceKey = (source: "finnhub" | "sec", value: string | null) =>
+  invoke<DataSourceKeysStatus>("save_data_source_key", { source, value })
+export const testDataSourceKey = (source: "finnhub", draft?: string) =>
+  invoke<ConnectionTestResult>("test_data_source_key", {
+    source,
+    draft: draft?.trim() ? draft.trim() : null,
+  })
 export type Quote = {
   symbol: string
   currency: string
@@ -100,3 +112,8 @@ export function query(
 }
 
 export const editConnection = () => invoke<void>("edit_connection")
+export const undoFinancialsBatch = (batchId: string) =>
+  invoke<{ undone: boolean; batchId: string; removedRows: number; restoredRows: number }>(
+    "undo_financials_batch",
+    { batchId },
+  )

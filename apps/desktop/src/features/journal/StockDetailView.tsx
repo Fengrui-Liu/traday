@@ -624,22 +624,16 @@ export function StockDetailView({
                   >
                     {t("journal.verdict.defer")}
                   </Button>
-                  <Button
-                    size="small"
-                    variant="secondary"
-                    disabled={journal.busy}
-                    onClick={() => void applyVerdict("reopen")}
-                  >
-                    {t("journal.verdict.reopen")}
-                  </Button>
-                  <Button
-                    size="small"
-                    variant="secondary"
-                    disabled={journal.busy}
-                    onClick={() => void applyVerdict("revise")}
-                  >
-                    {t("journal.verdict.revise")}
-                  </Button>
+                  {entry.stance === "abandoned" && (
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      disabled={journal.busy}
+                      onClick={() => void applyVerdict("reopen")}
+                    >
+                      {t("journal.verdict.reopen")}
+                    </Button>
+                  )}
                   <Button
                     size="small"
                     className="jm-primary-btn"

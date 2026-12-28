@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next"
 import * as Menu from "@radix-ui/react-dropdown-menu"
 import { Button, IconButton, SwitchItem } from "@openuidev/react-ui"
-import { Columns2, Copy, LayoutDashboard, MessageCircle, Plus, Undo2 } from "lucide-react"
+import { Copy, LayoutDashboard, MessageCircle, Undo2 } from "lucide-react"
 import type { RefObject } from "react"
 import { setAutoArrange } from "./board"
 import type { Board, Program } from "../../lib/workspace"
@@ -26,8 +26,6 @@ export function BoardView({
   start,
   copy,
   remove,
-  newBoard,
-  settings,
   focus,
   ask,
   edit,
@@ -49,8 +47,6 @@ export function BoardView({
   start: () => void
   copy: () => void
   remove: () => void
-  newBoard: () => void
-  settings: () => void
   focus: () => void
   ask: (card: CardInfo) => void
   edit: (card: CardInfo) => void
@@ -102,14 +98,6 @@ export function BoardView({
                 <Undo2 />
                 {t("board.undoLast")}
                 <kbd>⌘Z</kbd>
-              </Menu.Item>
-              <Menu.Item onSelect={newBoard}>
-                <Plus />
-                {t("nav.newBoard")}
-              </Menu.Item>
-              <Menu.Item onSelect={settings}>
-                <Columns2 />
-                {t("nav.settings")}
               </Menu.Item>
             </DashboardMenu>
           )

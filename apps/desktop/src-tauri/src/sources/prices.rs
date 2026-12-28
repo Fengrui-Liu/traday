@@ -1,9 +1,154 @@
 use super::*;
 use crate::warehouse::Stamp;
 use chrono::{Datelike, Days, Months, NaiveDate, Weekday};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 const HOST: &str = "query1.finance.yahoo.com";
+
+pub(crate) const YAHOO_INDICES: [&str; 12] = [
+    "^VIX", "^TNX", "^IRX", "^FVX", "^TYX", "^GSPC", "^NDX", "^DJI", "^IXIC", "^RUT", "^SOX",
+    "DX-Y.NYB",
+];
+
+const STOOQ_INDICES: [&str; 10] = [
+    "^HSI",
+    "^NKX",
+    "^DAX",
+    "^UKX",
+    "^CAC",
+    "^KOSPI",
+    "^TWSE",
+    "^SHC",
+    "^SMI",
+    "^STOXX50E",
+];
+
+const STOOQ_SPOT: [&str; 11] = [
+    "XAUUSD", "XAGUSD", "EURUSD", "USDJPY", "GBPUSD", "USDCNY", "USDCHF", "AUDUSD", "USDCAD",
+    "EURGBP", "EURJPY",
+];
+
+const STOOQ_EXCHANGES: [&str; 17] = [
+    "HK", "JP", "UK", "DE", "FR", "NL", "IT", "ES", "CH", "SE", "PL", "HU", "CA", "AU", "SG", "KR",
+    "TW",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarketRoute {
+    /// US equities, ETFs, or Yahoo-allowlisted indices (primary: Yahoo, optional fallback: Stooq).
+    Yahoo,
+    /// Global equities (.HK/.JP/.UK/.DE/etc.), global indices (^HSI/^NKX/^DAX), commodities & FX (XAUUSD/CL.F).
+    Stooq,
+}
+
+pub(crate) fn is_yahoo_index(symbol: &str) -> bool {
+    YAHOO_INDICES.contains(&symbol)
+}
+
+fn is_plain_us_ticker(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && s.as_bytes()[0].is_ascii_uppercase()
+        && s.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+}
+
+/// Validate and normalize any supported ticker, returning its canonical symbol and primary route.
+/// Normalizes `.US` (e.g. `NVDA.US` -> `NVDA`), `^SPX` -> `^GSPC`, and US share classes (`BRK.B` -> `BRK-B`)
+/// so `stock_daily` never splits one asset across duplicate symbol keys.
+pub(crate) fn classify_market_symbol(raw: &str) -> Result<(String, MarketRoute)> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() || s.len() > 20 || s.contains("..") {
+        return Err("请提供有效的股票、指数或商品代码（示例：NVDA、^VIX、^GSPC、0700.HK、7203.JP、XAUUSD、CL.F）".into());
+    }
+    if s == "^SPX" {
+        return Ok(("^GSPC".into(), MarketRoute::Yahoo));
+    }
+    if is_yahoo_index(&s) {
+        return Ok((s, MarketRoute::Yahoo));
+    }
+    if STOOQ_INDICES.contains(&s.as_str()) || STOOQ_SPOT.contains(&s.as_str()) {
+        return Ok((s, MarketRoute::Stooq));
+    }
+    if let Some((base, suffix)) = s.split_once('.') {
+        if suffix.is_empty() || suffix.contains('.') {
+            return Err("请提供有效的股票、指数或商品代码（示例：NVDA、BRK-B、0700.HK、7203.JP、XAUUSD、CL.F）".into());
+        }
+        if suffix == "US" && is_plain_us_ticker(base) {
+            return Ok((base.to_owned(), MarketRoute::Yahoo));
+        }
+        if suffix == "F"
+            && (1..=4).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return Ok((s, MarketRoute::Stooq));
+        }
+        if matches!(suffix, "A" | "B" | "C" | "D")
+            && (1..=5).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return Ok((format!("{base}-{suffix}"), MarketRoute::Yahoo));
+        }
+        if STOOQ_EXCHANGES.contains(&suffix)
+            && (1..=10).contains(&base.len())
+            && base.as_bytes()[0].is_ascii_alphanumeric()
+            && base.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+        {
+            return Ok((s, MarketRoute::Stooq));
+        }
+        return Err(
+            "请提供有效的股票、指数或商品代码（示例：NVDA、BRK-B、0700.HK、7203.JP、XAUUSD、CL.F）"
+                .into(),
+        );
+    }
+    if is_plain_us_ticker(&s) {
+        return Ok((s, MarketRoute::Yahoo));
+    }
+    Err("请提供有效的股票、指数或商品代码（示例：NVDA、^VIX、^GSPC、0700.HK、7203.JP、XAUUSD、CL.F）".into())
+}
+
+pub(crate) fn symbol_currency(symbol: &str) -> &'static str {
+    if symbol.starts_with('^') || symbol == "DX-Y.NYB" {
+        return "";
+    }
+    if let Some((_, suffix)) = symbol.rsplit_once('.') {
+        return match suffix {
+            "HK" => "HKD",
+            "JP" => "JPY",
+            "UK" => "GBP",
+            "DE" | "FR" | "NL" | "IT" | "ES" => "EUR",
+            "CH" => "CHF",
+            "SE" => "SEK",
+            "PL" => "PLN",
+            "HU" => "HUF",
+            "CA" => "CAD",
+            "AU" => "AUD",
+            "SG" => "SGD",
+            "KR" => "KRW",
+            "TW" => "TWD",
+            "F" => "USD",
+            _ => "USD",
+        };
+    }
+    match symbol {
+        "USDJPY" | "EURJPY" => "JPY",
+        "USDCNY" => "CNY",
+        "USDCHF" => "CHF",
+        "USDCAD" => "CAD",
+        "EURGBP" => "GBP",
+        _ => "USD",
+    }
+}
+
 fn next_weekday(mut d: NaiveDate) -> NaiveDate {
     while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
         d = d + Days::new(1)
@@ -42,14 +187,20 @@ fn next_poll(data: &Value, last: NaiveDate, now: chrono::DateTime<Utc>) -> i64 {
     now.timestamp() + 3600
 }
 
+fn url_encode_symbol(symbol: &str) -> String {
+    symbol.replace('^', "%5E")
+}
+
 impl Sources {
     pub(crate) fn validated_symbol(symbol: String) -> Result<String> {
-        SingleStock {
-            symbol,
-            days: Period::default(),
+        classify_market_symbol(&symbol).map(|(sym, _)| sym)
+    }
+    pub(crate) fn validated_equity_symbol(symbol: String) -> Result<String> {
+        let (sym, route) = classify_market_symbol(&symbol)?;
+        if route != MarketRoute::Yahoo || is_yahoo_index(&sym) {
+            return Err("请提供美股股票或 ETF 代码（不支持市场指数或非美代码）".into());
         }
-        .parameters()
-        .map(|p| p.0)
+        Ok(sym)
     }
     async fn bars(
         &self,
@@ -65,8 +216,9 @@ impl Sources {
                 Utc::now().timestamp()
             ),
         };
+        let encoded = url_encode_symbol(symbol);
         let url =
-            format!("https://{HOST}/v8/finance/chart/{symbol}?{range}&interval=1d&events=splits");
+            format!("https://{HOST}/v8/finance/chart/{encoded}?{range}&interval=1d&events=splits");
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
@@ -85,32 +237,93 @@ impl Sources {
             .await
             .map_err(|e| {
                 if e.contains("HTTP 404") {
-                    format!("未找到 {symbol} 的日线，请检查美股代码")
+                    format!("未找到 {symbol} 的日线，请检查美股或指数代码")
                 } else {
                     format!("Yahoo Finance · {e}")
                 }
             })?;
         Ok((data.ok_or("缺少行情")?, stamp))
     }
+
     pub(super) async fn sync_history(&self, symbol: &str, epoch: u64) -> Result<History> {
+        let (canonical, route) = classify_market_symbol(symbol)?;
+        match route {
+            MarketRoute::Stooq => {
+                if !self.source_enabled("stooq", epoch)? {
+                    return Err("Stooq 数据源未启用，无法查询非美股票或大宗商品（请在连接管理中启用 Stooq）".into());
+                }
+                stooq::sync_into_stock_daily(self, &canonical, &canonical, epoch).await
+            }
+            MarketRoute::Yahoo => {
+                let yahoo_enabled = self.source_enabled("yahoo", epoch)?;
+                let stooq_enabled = self.source_enabled("stooq", epoch)?;
+                if yahoo_enabled {
+                    match self.sync_yahoo_history(&canonical, epoch).await {
+                        Ok(hist) => Ok(hist),
+                        Err(yahoo_err) => {
+                            if self.source_enabled("stooq", epoch).unwrap_or(false) {
+                                if let Some(fallback_sym) = stooq::fallback_symbol(&canonical) {
+                                    if let Ok(hist) = stooq::sync_into_stock_daily(
+                                        self,
+                                        &canonical,
+                                        &fallback_sym,
+                                        epoch,
+                                    )
+                                    .await
+                                    {
+                                        return Ok(hist);
+                                    }
+                                }
+                            }
+                            Err(yahoo_err)
+                        }
+                    }
+                } else if stooq_enabled {
+                    let Some(fallback_sym) = stooq::fallback_symbol(&canonical) else {
+                        return Err(format!(
+                            "Yahoo Finance 数据源未启用，且 Stooq 不支持 {canonical} 的日线行情"
+                        ));
+                    };
+                    stooq::sync_into_stock_daily(self, &canonical, &fallback_sym, epoch).await
+                } else {
+                    Err("Yahoo Finance 与 Stooq 行情数据源均未启用".into())
+                }
+            }
+        }
+    }
+
+    async fn sync_yahoo_history(&self, symbol: &str, epoch: u64) -> Result<History> {
         let w = &self.warehouse;
         let key = format!("yahoo/{symbol}");
+        let backfill_key = format!("yahoo/{symbol}:ohlcv");
         let _lock = w.lock(&key).await;
         let now = Utc::now();
         let since = now.date_naive() - Months::new(12);
-        let last: Option<NaiveDate> = w.with(|c| {
-            c.query_row(
-                "SELECT MAX(trade_date) FROM stock_daily WHERE symbol=?1",
+        let (last, missing_ohlcv): (Option<NaiveDate>, bool) = w.with(|c| {
+            let last: Option<NaiveDate> = c.query_row(
+                "SELECT MAX(trade_date) FROM stock_daily WHERE symbol=?1 AND source='yahoo'",
                 [symbol],
                 |r| r.get(0),
-            )
+            )?;
+            let missing_ohlcv: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stock_daily WHERE symbol=?1 AND source='yahoo' AND trade_date>=?2 AND open IS NULL)",
+                params![symbol, since],
+                |r| r.get(0),
+            )?;
+            Ok((last, missing_ohlcv))
         })?;
-        if last.is_none() || !w.stamp(&key)?.fresh() {
-            let start = last.map(|d| next_weekday(d + Days::new(1)));
+        let needs_backfill =
+            last.is_some() && missing_ohlcv && w.stamp(&backfill_key)?.observed.is_empty();
+        if last.is_none() || needs_backfill || !w.stamp(&key)?.fresh() {
+            let start = if needs_backfill {
+                None
+            } else {
+                last.map(|d| next_weekday(d + Days::new(1)))
+            };
             // A manual clock change or an expired cursor cannot produce an
             // inverted date range during a weekend or before a session closes.
             if start.is_some_and(|day| day > now.date_naive()) {
-                return self.local_bars(symbol, since);
+                return self.local_bars_for_source(symbol, since, Some("yahoo"));
             }
             let (mut data, mut stamp) = self.bars(symbol, start, epoch).await?;
             let splits = &data["chart"]["result"][0]["events"]["splits"];
@@ -119,6 +332,7 @@ impl Sources {
                 (data, stamp) = self.bars(symbol, None, epoch).await?;
             }
             let bars = if last.is_some()
+                && !needs_backfill
                 && data["chart"]["result"][0]["meta"]["symbol"] == symbol
                 && data["chart"]["result"][0]["timestamp"].is_null()
             {
@@ -137,30 +351,107 @@ impl Sources {
                 let tx = c.transaction()?;
                 {
                     let mut insert = tx.prepare(
-                        "INSERT INTO stock_daily VALUES(?1,?2,?3,?4)
+                        "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'yahoo')
                          ON CONFLICT(symbol,trade_date) DO UPDATE SET
-                           close=excluded.close, observed_at=excluded.observed_at
-                         WHERE close!=excluded.close",
+                           close=excluded.close,
+                           observed_at=excluded.observed_at,
+                           open=excluded.open,
+                           high=excluded.high,
+                           low=excluded.low,
+                           volume=excluded.volume,
+                           source='yahoo'
+                         WHERE (close,open,high,low,volume,source) IS NOT (excluded.close,excluded.open,excluded.high,excluded.low,excluded.volume,'yahoo')",
                     )?;
-                    for (date, price) in bars {
-                        insert.execute(params![symbol, date, price, stamp.observed])?;
+                    for (date, bar) in bars {
+                        insert.execute(params![
+                            symbol,
+                            date,
+                            bar.close,
+                            stamp.observed,
+                            bar.open,
+                            bar.high,
+                            bar.low,
+                            bar.volume
+                        ])?;
                     }
                 }
                 stamp.save(&tx, &key)?;
+                if needs_backfill || start.is_none() {
+                    let marker = Stamp {
+                        observed: stamp.observed.clone(),
+                        next_check: i64::MAX / 2,
+                        ..Default::default()
+                    };
+                    marker.save(&tx, &backfill_key)?;
+                }
                 tx.commit()
             })?;
         }
-        self.local_bars(symbol, since)
+        self.local_bars_for_source(symbol, since, Some("yahoo"))
     }
+
+    pub(super) fn provider_for_symbol(&self, symbol: &str) -> &'static str {
+        let stored: Option<String> = self
+            .warehouse
+            .with(|c| {
+                c.query_row(
+                    "SELECT source FROM stock_daily WHERE symbol=?1 ORDER BY trade_date DESC LIMIT 1",
+                    [symbol],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten();
+        match stored.as_deref() {
+            Some("stooq") => "Stooq",
+            Some("yahoo") => "Yahoo Finance",
+            _ => match classify_market_symbol(symbol) {
+                Ok((_, MarketRoute::Stooq)) => "Stooq",
+                _ => "Yahoo Finance",
+            },
+        }
+    }
+
     pub(super) fn local_bars(&self, symbol: &str, since: NaiveDate) -> Result<History> {
+        self.local_bars_for_source(symbol, since, None)
+    }
+
+    pub(super) fn local_bars_for_source(
+        &self,
+        symbol: &str,
+        since: NaiveDate,
+        source: Option<&str>,
+    ) -> Result<History> {
         self.warehouse.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT trade_date,close FROM stock_daily
-                 WHERE symbol=?1 AND trade_date>=?2 ORDER BY trade_date",
-            )?;
-            let rows =
-                stmt.query_map(params![symbol, since], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            rows.collect()
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, Bar)> {
+                Ok((
+                    row.get(0)?,
+                    Bar {
+                        open: row.get(1)?,
+                        high: row.get(2)?,
+                        low: row.get(3)?,
+                        close: row.get(4)?,
+                        volume: row.get(5)?,
+                    },
+                ))
+            };
+            if let Some(src) = source {
+                let mut stmt = c.prepare(
+                    "SELECT trade_date,open,high,low,close,volume FROM stock_daily
+                     WHERE symbol=?1 AND trade_date>=?2 AND source=?3 ORDER BY trade_date",
+                )?;
+                let rows = stmt.query_map(params![symbol, since, src], map_row)?;
+                rows.collect()
+            } else {
+                let mut stmt = c.prepare(
+                    "SELECT trade_date,open,high,low,close,volume FROM stock_daily
+                     WHERE symbol=?1 AND trade_date>=?2 ORDER BY trade_date",
+                )?;
+                let rows = stmt.query_map(params![symbol, since], map_row)?;
+                rows.collect()
+            }
         })
     }
 }
@@ -177,5 +468,59 @@ mod tests {
             next_poll(&Value::Null, friday, monday - chrono::TimeDelta::days(1)),
             monday.timestamp()
         );
+    }
+
+    #[test]
+    fn classifies_and_normalizes_us_global_indices_and_commodities() {
+        assert_eq!(
+            classify_market_symbol("nvda").unwrap(),
+            ("NVDA".into(), MarketRoute::Yahoo)
+        );
+        // Normalizes .US and ^SPX so stock_daily never creates duplicate keys
+        assert_eq!(
+            classify_market_symbol("nvda.us").unwrap(),
+            ("NVDA".into(), MarketRoute::Yahoo)
+        );
+        assert_eq!(
+            classify_market_symbol("^spx").unwrap(),
+            ("^GSPC".into(), MarketRoute::Yahoo)
+        );
+        assert_eq!(
+            classify_market_symbol("brk.b").unwrap(),
+            ("BRK-B".into(), MarketRoute::Yahoo)
+        );
+        assert_eq!(
+            classify_market_symbol("^vix").unwrap(),
+            ("^VIX".into(), MarketRoute::Yahoo)
+        );
+        // Global equities, global indices, commodities & FX route to Stooq
+        assert_eq!(
+            classify_market_symbol("0700.hk").unwrap(),
+            ("0700.HK".into(), MarketRoute::Stooq)
+        );
+        assert_eq!(
+            classify_market_symbol("7203.jp").unwrap(),
+            ("7203.JP".into(), MarketRoute::Stooq)
+        );
+        assert_eq!(
+            classify_market_symbol("xauusd").unwrap(),
+            ("XAUUSD".into(), MarketRoute::Stooq)
+        );
+        assert_eq!(
+            classify_market_symbol("cl.f").unwrap(),
+            ("CL.F".into(), MarketRoute::Stooq)
+        );
+        assert_eq!(
+            classify_market_symbol("^hsi").unwrap(),
+            ("^HSI".into(), MarketRoute::Stooq)
+        );
+        assert_eq!(symbol_currency("0700.HK"), "HKD");
+        assert_eq!(symbol_currency("7203.JP"), "JPY");
+        assert_eq!(symbol_currency("^GSPC"), "");
+        assert_eq!(symbol_currency("NVDA"), "USD");
+
+        for bad in ["foo?x=1", "./NFLX", "../etc", "a/b", "0700.ZZ", "123"] {
+            assert!(classify_market_symbol(bad).is_err(), "{bad}");
+        }
     }
 }

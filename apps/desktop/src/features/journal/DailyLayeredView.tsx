@@ -55,19 +55,18 @@ export function DailyLayeredView({
             >
               {t("journal.day.backMatrix")}
             </Button>
-            <span className="jday-eyebrow">DAILY RESEARCH RECORD</span>
             <div className="jday-counters">
               <span>
-                EVENTS <b>{day.sharedEvents.length}</b>
+                {t("journal.day.cntEvents")} <b>{day.sharedEvents.length}</b>
               </span>
               <span>
-                MACRO <b>{day.macroJudgments.length}</b>
+                {t("journal.day.cntMacro")} <b>{day.macroJudgments.length}</b>
               </span>
               <span>
-                CHANGES <b>{entries.length}</b>
+                {t("journal.day.cntChanges")} <b>{entries.length}</b>
               </span>
               <span>
-                REVIEW <b className="jday-bronze">{reviewCount}</b>
+                {t("journal.day.cntReview")} <b className="jday-bronze">{reviewCount}</b>
               </span>
             </div>
           </div>

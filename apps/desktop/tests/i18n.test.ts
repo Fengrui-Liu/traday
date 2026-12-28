@@ -30,11 +30,13 @@ describe("bilingual i18n dictionary and locale switching", () => {
     syncAppLocale("en")
     expect(getResolvedLocale()).toBe("en")
     expect(tr("settings.title")).toBe("Settings")
+    expect(tr("conn.name.financials")).toBe("Company Financials")
     expect(tr("nav.componentsCount", { count: 4 })).toBe("4 cards")
 
     syncAppLocale("zh-CN")
     expect(getResolvedLocale()).toBe("zh-CN")
     expect(tr("settings.title")).toBe("基础设置")
+    expect(tr("conn.name.financials")).toBe("公司财报库")
     expect(tr("nav.componentsCount", { count: 4 })).toBe("4 个组件")
   })
 })

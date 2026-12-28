@@ -275,7 +275,9 @@ async function realStock() {
   if (sessionStorage.getItem("stock-check")) {
     await checkStock(newTile, 20)
     await openConnections()
-    await inArea(".host-dialog", "关闭公开数据")
+    const publicToggle = get(".settings-page .connections [role=switch]")!
+    publicToggle.click()
+    await sleep(150)
     await returnToBoard()
     const blocked = await wait(".tile .notice")
     assert(blocked.innerText.includes("已关闭"), "撤权后未提示已关闭")
@@ -343,13 +345,21 @@ async function returnToBoard() {
   get(".board-links .nav-link")!.click()
   await wait(".board-page .dashboard-title")
 }
+async function openSettingsSection(id: string) {
+  const details = (await wait(`.settings-page details[data-settings-section="${id}"]`)) as HTMLDetailsElement
+  if (!details.open) {
+    details.querySelector<HTMLElement>(":scope > summary")?.click()
+    await sleep(80)
+  }
+}
 async function openConnections() {
   await inArea(".nav", "基础设置")
-  await inArea(".settings-page", "管理数据连接")
-  await wait(".connections")
+  await openSettingsSection("sources")
+  await wait(".settings-page .connections")
 }
 async function setFilingDate(date: string) {
   await inArea(".nav", "基础设置")
+  await openSettingsSection("sources")
   const field = (await wait(".settings-page input[type=date]")) as HTMLInputElement
   if (date) fill(field, date)
   else await inArea(".settings-page", "最新")
@@ -999,12 +1009,14 @@ async function tableFlow() {
   status("table verified " + info.count)
   await openConnections()
   const row = get(".connections section:nth-of-type(3)")!
-  row.querySelectorAll("button")[1].click()
+  const toggleBtn = [...row.querySelectorAll("button")].find((b) =>
+    ["停用", "启用"].includes(b.textContent?.trim() ?? ""),
+  )!
+  toggleBtn.click()
   // Wait for the UI to consume the updated catalog, not just the Rust commit.
   for (let n = 0; n < 160 && !row.innerText.includes("启用"); n++) await sleep(50)
   assert(row.innerText.includes("启用"), "未在界面停用数据源")
-  await wait(".connections > .actions button:last-child:not(:disabled)")
-  await inArea(".host-dialog", "完成")
+  await sleep(100)
   await returnToBoard()
   const denied = await wait('.scroller .surface [role="alert"]', 400)
   const remaining = await listTools()
@@ -1616,20 +1628,25 @@ async function workspaceFlow() {
   checkSystemTheme()
   assert(!/工作区外观|看板外观|主题色/.test(get(".settings-page")!.innerText), "基础设置仍显示外观选项")
   await checkLayout(".settings-page")
+  await openSettingsSection("ai")
   await inArea(".settings-page", "重新检测")
-  const toggles = document.querySelectorAll<HTMLElement>(".settings-page [role=switch]")
+  await openSettingsSection("assistant")
+  const toggles = document.querySelectorAll<HTMLElement>(
+    '.settings-page [data-settings-section="assistant"] [role=switch]',
+  )
   assert(toggles.length === 2, "未展示两项研究授权")
   for (const toggle of toggles) {
     toggle.click()
     await sleep(120)
     assert(toggle.getAttribute("aria-checked") === "false", "研究授权未关闭")
   }
+  await openSettingsSection("general")
   const start = (await wait('select[aria-label="启动时打开"]')) as HTMLSelectElement
   start.value = "methods"
   start.dispatchEvent(new Event("change", { bubbles: true }))
   await sleep(100)
-  await inArea(".settings-page", "管理数据连接")
-  await inArea(".host-dialog", "完成")
+  await openSettingsSection("sources")
+  await wait(".settings-page .connections")
   get(".board-links .nav-link")!.click()
   await sleep(200)
   await arrangement(true)
@@ -1661,7 +1678,7 @@ async function liveMethods() {
   await wait(".method-suggestion", 3000)
   assert((await listMethods()).length === 0, "建议未经确认就写入")
   await inArea(".method-suggestion", "加入研究方法")
-  await inArea(".host-dialog", "保存并启用")
+  await inArea(".host-dialog", "保存")
   const [m] = await listMethods()
   assert(m?.enabled && m.quote.includes("库存"), "没有保留用户引文")
   await inArea(".nav", "新对话")

@@ -57,6 +57,7 @@ impl Warehouse {
         }
         c.execute_batch(include_str!("../sql/datasets.sql"))
             .map_err(db)?;
+        migrate(&c).map_err(db)?;
         Ok(Self {
             path: path.into(),
             writer: Mutex::new(c),
@@ -125,3 +126,205 @@ impl Warehouse {
 }
 #[cfg(test)]
 mod tests;
+
+const SCHEMA_VERSION: i64 = 3;
+
+fn table_columns(
+    c: &Connection,
+    table: &str,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(cols)
+}
+
+fn migrate(c: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 2 {
+        let cols = table_columns(c, "stock_daily")?;
+        for (name, ddl) in [
+            (
+                "open",
+                "ALTER TABLE stock_daily ADD COLUMN open REAL CHECK(open IS NULL OR open > 0)",
+            ),
+            (
+                "high",
+                "ALTER TABLE stock_daily ADD COLUMN high REAL CHECK(high IS NULL OR high > 0)",
+            ),
+            (
+                "low",
+                "ALTER TABLE stock_daily ADD COLUMN low REAL CHECK(low IS NULL OR low > 0)",
+            ),
+            (
+                "volume",
+                "ALTER TABLE stock_daily ADD COLUMN volume INTEGER CHECK(volume IS NULL OR volume >= 0)",
+            ),
+            (
+                "source",
+                "ALTER TABLE stock_daily ADD COLUMN source TEXT NOT NULL DEFAULT 'yahoo' CHECK(source IN ('yahoo', 'stooq'))",
+            ),
+        ] {
+            if !cols.contains(name) {
+                c.execute(ddl, [])?;
+            }
+        }
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS stock_daily_source ON stock_daily(source, symbol, trade_date)",
+            [],
+        )?;
+
+        // Migrate any rows from early global_daily table into unified stock_daily, then drop it.
+        let has_global: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='global_daily')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_global {
+            c.execute_batch(
+                "INSERT OR IGNORE INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+                 SELECT symbol,trade_date,close,observed_at,open,high,low,volume,'stooq' FROM global_daily;
+                 DROP TABLE global_daily;",
+            )?;
+        }
+
+        // Remove redundant as_of column from early finnhub_metrics cache table if present.
+        let fh_cols = table_columns(c, "finnhub_metrics")?;
+        if fh_cols.contains("as_of") {
+            c.execute_batch(
+                "DROP TABLE finnhub_metrics;
+                 CREATE TABLE finnhub_metrics (
+                   symbol TEXT PRIMARY KEY,
+                   market_cap_m REAL,
+                   pe_ttm REAL,
+                   ps_ttm REAL,
+                   pb_quarterly REAL,
+                   beta REAL,
+                   week52_high REAL,
+                   week52_low REAL,
+                   dividend_yield_pct REAL,
+                   revenue_growth_ttm_yoy REAL,
+                   eps_growth_ttm_yoy REAL,
+                   gross_margin_ttm REAL,
+                   operating_margin_ttm REAL,
+                   net_margin_ttm REAL,
+                   roe_ttm REAL,
+                   roa_ttm REAL,
+                   observed_at TEXT NOT NULL
+                 ) STRICT, WITHOUT ROWID;
+                 DELETE FROM _sync WHERE resource LIKE 'finnhub/metrics/%';",
+            )?;
+        }
+    }
+    if version < 3 {
+        // Align legacy _company_financials source_type CHECK constraint with Rust SourceType enum.
+        let ddl: Option<String> = c
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='_company_financials'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ddl
+            .as_deref()
+            .is_some_and(|sql| !sql.contains("'sec_xbrl'"))
+        {
+            c.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE _company_financials_v3 (
+                   symbol TEXT NOT NULL,
+                   fiscal_year INTEGER NOT NULL CHECK(fiscal_year BETWEEN 1990 AND 2100),
+                   fiscal_period TEXT NOT NULL CHECK(fiscal_period IN ('Q1','Q2','Q3','Q4','FY')),
+                   basis TEXT NOT NULL CHECK(basis IN ('GAAP','Non-GAAP','IFRS')),
+                   period_start TEXT,
+                   period_end TEXT NOT NULL,
+                   filed_date TEXT NOT NULL,
+                   currency TEXT NOT NULL,
+                   form TEXT NOT NULL,
+                   revenue REAL,
+                   cost_of_revenue REAL,
+                   gross_profit REAL,
+                   r_and_d REAL,
+                   sga REAL,
+                   operating_income REAL,
+                   ebitda REAL,
+                   net_income REAL,
+                   eps_basic REAL,
+                   eps_diluted REAL,
+                   sbc REAL,
+                   operating_cash_flow REAL,
+                   capex REAL,
+                   free_cash_flow REAL,
+                   share_buybacks REAL,
+                   dividends_paid REAL,
+                   cash_and_short_term_investments REAL,
+                   total_debt REAL,
+                   accounts_receivable REAL,
+                   inventory REAL,
+                   deferred_revenue REAL,
+                   total_assets REAL,
+                   total_liabilities REAL,
+                   stockholders_equity REAL,
+                   shares_diluted REAL,
+                   gross_margin_pct REAL,
+                   operating_margin_pct REAL,
+                   net_margin_pct REAL,
+                   fcf_margin_pct REAL,
+                   guidance_revenue_low REAL,
+                   guidance_revenue_high REAL,
+                   guidance_eps_low REAL,
+                   guidance_eps_high REAL,
+                   accession TEXT NOT NULL,
+                   source_url TEXT NOT NULL,
+                   source_type TEXT NOT NULL CHECK(source_type IN ('sec_xbrl','sec_filing','earnings_release','investor_presentation','web_verified')),
+                   reported_by TEXT NOT NULL,
+                   verification TEXT NOT NULL CHECK(verification IN ('sec_matched','ai_extracted')),
+                   notes TEXT NOT NULL,
+                   batch_id TEXT NOT NULL,
+                   observed_at TEXT NOT NULL,
+                   CHECK(filed_date >= period_end),
+                   PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis)
+                 ) STRICT, WITHOUT ROWID;
+                 INSERT INTO _company_financials_v3(
+                   symbol,fiscal_year,fiscal_period,basis,period_start,period_end,filed_date,currency,form,
+                   revenue,cost_of_revenue,gross_profit,r_and_d,sga,operating_income,ebitda,net_income,
+                   eps_basic,eps_diluted,sbc,operating_cash_flow,capex,free_cash_flow,share_buybacks,
+                   dividends_paid,cash_and_short_term_investments,total_debt,accounts_receivable,
+                   inventory,deferred_revenue,total_assets,total_liabilities,stockholders_equity,
+                   shares_diluted,gross_margin_pct,operating_margin_pct,net_margin_pct,fcf_margin_pct,
+                   guidance_revenue_low,guidance_revenue_high,guidance_eps_low,guidance_eps_high,
+                   accession,source_url,source_type,reported_by,verification,notes,batch_id,observed_at
+                 )
+                 SELECT
+                   symbol,fiscal_year,fiscal_period,basis,period_start,period_end,filed_date,currency,form,
+                   revenue,cost_of_revenue,gross_profit,r_and_d,sga,operating_income,ebitda,net_income,
+                   eps_basic,eps_diluted,sbc,operating_cash_flow,capex,free_cash_flow,share_buybacks,
+                   dividends_paid,cash_and_short_term_investments,total_debt,accounts_receivable,
+                   inventory,deferred_revenue,total_assets,total_liabilities,stockholders_equity,
+                   shares_diluted,gross_margin_pct,operating_margin_pct,net_margin_pct,fcf_margin_pct,
+                   guidance_revenue_low,guidance_revenue_high,guidance_eps_low,guidance_eps_high,
+                   accession,source_url,
+                   CASE source_type
+                     WHEN 'sec_xbrl' THEN 'sec_xbrl'
+                     WHEN 'sec_filing' THEN 'sec_filing'
+                     WHEN 'earnings_release' THEN 'earnings_release'
+                     WHEN 'investor_presentation' THEN 'investor_presentation'
+                     WHEN 'web_verified' THEN 'web_verified'
+                     ELSE 'web_verified'
+                   END,
+                   reported_by,verification,notes,batch_id,observed_at
+                 FROM _company_financials;
+                 DROP TABLE _company_financials;
+                 ALTER TABLE _company_financials_v3 RENAME TO _company_financials;
+                 CREATE INDEX IF NOT EXISTS company_financials_date ON _company_financials(symbol, filed_date, period_end);
+                 CREATE INDEX IF NOT EXISTS company_financials_batch ON _company_financials(batch_id);
+                 COMMIT;",
+            )?;
+        }
+    }
+    if version < SCHEMA_VERSION {
+        c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    Ok(())
+}

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod connection_env;
+mod financials;
 mod installation;
 mod journal;
 mod menu;
@@ -77,6 +78,7 @@ fn main() {
             let db = store::open(&root.join("traday.sqlite")).map_err(std::io::Error::other)?;
             let warehouse = warehouse::Warehouse::open(&root.join("datasets.sqlite"))
                 .map_err(std::io::Error::other)?;
+            let news_rt = news::NewsRuntime::default();
             app.manage(Arc::new(
                 sources::Sources::with_warehouse(
                     db.public_quotes().map_err(std::io::Error::other)?,
@@ -84,13 +86,14 @@ fn main() {
                     warehouse,
                     &root,
                 )
-                .map_err(std::io::Error::other)?,
+                .map_err(std::io::Error::other)?
+                .with_news(news_rt.clone()),
             ));
             app.manage(db);
             app.manage(root);
             app.manage(Runs::default());
             app.manage(model::Connections::default());
-            app.manage(news::NewsRuntime::default());
+            app.manage(news_rt);
             #[cfg(feature = "native-test")]
             {
                 let handle = app.handle().clone();

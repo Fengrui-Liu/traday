@@ -53,6 +53,9 @@ fn main() {
                 "connections",
                 "save_http_connection",
                 "test_connection",
+                "data_source_keys",
+                "save_data_source_key",
+                "test_data_source_key",
             ],
         ),
         (
@@ -67,6 +70,7 @@ fn main() {
                 "set_source",
                 "query_data",
                 "cancel_query",
+                "undo_financials_batch",
             ],
         ),
     ];

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import test from "node:test"
@@ -18,9 +18,13 @@ function fixture(t) {
 
 // Exercise Git's real file selection in a disposable repository. Only record
 // package commands so these tests also work with a single app installed.
-function push(t, files, installed) {
+function push(t, files, installed, { cargoAudit = false, includeCargo = false } = {}) {
   const { cwd, write } = fixture(t)
-  const env = { PATH: join(cwd, "bin") + ":" + process.env.PATH, HOME: cwd, TMPDIR: tmpdir() }
+  const basePath = (process.env.PATH || "")
+    .split(":")
+    .filter((dir) => dir && !existsSync(join(dir, "cargo-audit")))
+    .join(":")
+  const env = { PATH: join(cwd, "bin") + ":" + basePath, HOME: cwd, TMPDIR: tmpdir() }
   const git = (...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim()
   git("init", "-q")
   for (const file of files) write(file)
@@ -38,6 +42,8 @@ function push(t, files, installed) {
   if (installed.includes("desktop")) write("apps/desktop/node_modules/.bin/tsc")
   if (installed.includes("landing")) write("apps/landing-page/node_modules/.bin/esbuild")
   write("bin/pnpm", '#!/bin/sh\n[ "$pnpm_config_verify_deps_before_run" = warn ] || exit 1\necho "pnpm $*"\n')
+  write("bin/cargo", '#!/bin/sh\necho "cargo $*"\n')
+  if (cargoAudit) write("bin/cargo-audit", "#!/bin/sh\nexit 0\n")
   const input = `refs/heads/main ${sha} refs/heads/main ${"0".repeat(40)}\n`
   return execFileSync("bash", [join(import.meta.dirname, "../.githooks/pre-push")], {
     cwd,
@@ -46,20 +52,51 @@ function push(t, files, installed) {
     encoding: "utf8",
   })
     .split("\n")
-    .filter((line) => line.startsWith("pnpm "))
+    .filter((line) => line.startsWith("pnpm ") || (includeCargo && line.startsWith("cargo ")))
 }
 
 test("a landing-only install can push a package and lockfile change", (t) => {
   assert.deepEqual(push(t, ["apps/landing-page/package.json", "pnpm-lock.yaml"], ["landing"]), [
     "pnpm test:landing",
+    "pnpm audit --audit-level=high --ignore-registry-errors",
   ])
 })
 
 test("shared configuration checks only installed apps", (t) => {
   const calls = push(t, ["pnpm-workspace.yaml"], ["desktop"])
   assert.ok(calls.some((line) => line.includes("tsc --noEmit")))
-  assert.ok(calls.every((line) => line.includes("traday-desktop")))
-  assert.deepEqual(push(t, ["package.json"], ["landing"]), ["pnpm test:landing"])
+  assert.ok(calls.includes("pnpm audit --audit-level=high --ignore-registry-errors"))
+  assert.ok(calls.every((line) => line.includes("traday-desktop") || line.startsWith("pnpm audit ")))
+  assert.deepEqual(push(t, ["package.json"], ["landing"]), [
+    "pnpm test:landing",
+    "pnpm audit --audit-level=high --ignore-registry-errors",
+  ])
+})
+
+test("source-only edits skip dependency audits", (t) => {
+  const desktopCalls = push(t, ["apps/desktop/src/main.tsx"], ["desktop"])
+  assert.ok(!desktopCalls.some((line) => line.startsWith("pnpm audit")))
+  const rustCalls = push(t, ["apps/desktop/src-tauri/src/main.rs"], [], {
+    cargoAudit: true,
+    includeCargo: true,
+  })
+  assert.ok(rustCalls.some((line) => line.startsWith("cargo test ")))
+  assert.ok(!rustCalls.some((line) => line.startsWith("cargo audit ")))
+})
+
+test("Cargo manifest and lockfile edits run cargo audit when installed", (t) => {
+  const withAudit = push(t, ["apps/desktop/src-tauri/Cargo.lock"], [], {
+    cargoAudit: true,
+    includeCargo: true,
+  })
+  assert.ok(withAudit.includes("cargo audit --file apps/desktop/src-tauri/Cargo.lock"))
+
+  const withoutAudit = push(t, ["apps/desktop/src-tauri/Cargo.toml"], [], {
+    cargoAudit: false,
+    includeCargo: true,
+  })
+  assert.ok(withoutAudit.some((line) => line.startsWith("cargo test ")))
+  assert.ok(!withoutAudit.some((line) => line.startsWith("cargo audit ")))
 })
 
 test("shared brand changes build both installed frontends", (t) => {

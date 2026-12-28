@@ -102,7 +102,7 @@ impl Warehouse {
     }
 }
 impl Sources {
-    pub(crate) async fn download(
+    pub(crate) async fn download_bytes(
         &self,
         epoch: u64,
         host: &str,
@@ -110,13 +110,15 @@ impl Sources {
         old: &Stamp,
         ttl: i64,
         max: usize,
-    ) -> Result<(Option<Value>, Stamp)> {
+    ) -> Result<(Option<Vec<u8>>, Stamp)> {
         let w = &self.warehouse;
         let _gate = w.lock(&format!("http:{host}")).await;
         let _slot = w.downloads.acquire().await.map_err(|_| "下载队列已关闭")?;
         let interval = match host {
             "data.sec.gov" => 200,
-            "query1.finance.yahoo.com" => 300,
+            "query1.finance.yahoo.com" | "api.fiscaldata.treasury.gov" => 300,
+            "fred.stlouisfed.org" => 500,
+            "finnhub.io" => 1100,
             _ => 1000,
         };
         // A deployment may configure a lower per-host daily allowance.
@@ -243,12 +245,49 @@ impl Sources {
             buf.extend_from_slice(&bytes)
         }
         self.access(epoch)?;
-        let data = tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&buf))
-            .await
-            .map_err(|_| "解析数据失败")?
-            .map_err(|_| "接口未返回有效 JSON")?;
         w.success(host)?;
-        Ok((Some(data), stamp))
+        Ok((Some(buf), stamp))
+    }
+
+    pub(crate) async fn download_text(
+        &self,
+        epoch: u64,
+        host: &str,
+        req: RequestBuilder,
+        old: &Stamp,
+        ttl: i64,
+        max: usize,
+    ) -> Result<(Option<String>, Stamp)> {
+        let (buf, stamp) = self.download_bytes(epoch, host, req, old, ttl, max).await?;
+        let text = match buf {
+            Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| "来源未返回有效 UTF-8 文本")?),
+            None => None,
+        };
+        Ok((text, stamp))
+    }
+
+    pub(crate) async fn download(
+        &self,
+        epoch: u64,
+        host: &str,
+        req: RequestBuilder,
+        old: &Stamp,
+        ttl: i64,
+        max: usize,
+    ) -> Result<(Option<Value>, Stamp)> {
+        let (buf, stamp) = self.download_bytes(epoch, host, req, old, ttl, max).await?;
+        let data = match buf {
+            Some(bytes) => {
+                let value =
+                    tokio::task::spawn_blocking(move || serde_json::from_slice::<Value>(&bytes))
+                        .await
+                        .map_err(|_| "解析数据失败")?
+                        .map_err(|_| "接口未返回有效 JSON")?;
+                Some(value)
+            }
+            None => None,
+        };
+        Ok((data, stamp))
     }
 }
 

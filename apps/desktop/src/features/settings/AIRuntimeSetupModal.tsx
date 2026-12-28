@@ -270,21 +270,26 @@ export function AIRuntimeSetupModal({
         </div>
 
         <p className="ai-setup-note">
-          {keyConfigured ? t("ai.setup.keyConfigured") : t("ai.setup.envNote")} {t("ai.setup.testNote")}
+          {!isLocal && `${keyConfigured ? t("ai.setup.keyConfigured") : t("ai.setup.envNote")} `}
+          {t("ai.setup.testNote")}
         </p>
 
         <div className="ai-setup-links">
-          <button
-            type="button"
-            className="ai-inline-link"
-            onClick={() => void editConnection().catch((e) => notify(String(e)))}
-          >
-            <ExternalLink size={12} />
-            <span>{t("ai.setup.openEnv")}</span>
-          </button>
-          <span className="ai-link-sep" aria-hidden="true">
-            ·
-          </span>
+          {!isLocal && (
+            <>
+              <button
+                type="button"
+                className="ai-inline-link"
+                onClick={() => void editConnection().catch((e) => notify(String(e)))}
+              >
+                <ExternalLink size={12} />
+                <span>{t("ai.setup.openEnv")}</span>
+              </button>
+              <span className="ai-link-sep" aria-hidden="true">
+                ·
+              </span>
+            </>
+          )}
           <button
             type="button"
             className="ai-inline-link"

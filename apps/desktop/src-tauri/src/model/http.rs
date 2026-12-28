@@ -829,7 +829,7 @@ mod tests {
             .unwrap();
         assert!(r.success);
         assert_eq!(r.data["connected"], false);
-        assert_eq!(s.catalog()["connections"].as_array().unwrap().len(), 3);
+        assert_eq!(s.catalog()["connections"].as_array().unwrap().len(), 7);
         assert_eq!(tools.builder.plan.unwrap()["op"], "connect");
     }
     #[tokio::test]

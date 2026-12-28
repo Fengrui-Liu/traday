@@ -192,6 +192,21 @@ pub(crate) fn start_turn(
                                 json!({"type":"TOOL_CALL_RESULT","messageId":format!("{tool}-result"),"toolCallId":tool,"content":v["journal"].to_string()}),
                             );
                         }
+                        if let Some(receipts) = v["financials"].as_array() {
+                            for (idx, receipt) in receipts.iter().enumerate() {
+                                let tool = format!("{run}-financials-{idx}");
+                                send(
+                                    json!({"type":"TOOL_CALL_START","toolCallId":tool,"toolCallName":"render_financials_receipt"}),
+                                );
+                                send(
+                                    json!({"type":"TOOL_CALL_ARGS","toolCallId":tool,"delta":"{}"}),
+                                );
+                                send(json!({"type":"TOOL_CALL_END","toolCallId":tool}));
+                                send(
+                                    json!({"type":"TOOL_CALL_RESULT","messageId":format!("{tool}-result"),"toolCallId":tool,"content":receipt.to_string()}),
+                                );
+                            }
+                        }
                         send(json!({"type":"RUN_FINISHED","runId":run}));
                     }
                 }

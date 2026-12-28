@@ -60,6 +60,7 @@ export function MethodEditor({
   const [item, set] = useState(state.value)
   const sep = getResolvedLocale() === "en" ? ", " : "、"
   const [tags, tag] = useState(item.tags.join(sep))
+  const [enableOnSave, setEnableOnSave] = useState(() => (original ? original.enabled : true))
   const [error, report] = useState("")
   const [discard, confirmDiscard] = useState(false)
   const profile = item.kind === "profile"
@@ -186,6 +187,15 @@ export function MethodEditor({
               </div>
             </>
           )}
+          <label className="method-enable-check">
+            <input
+              type="checkbox"
+              checked={enableOnSave}
+              disabled={library.busy}
+              onChange={(e) => setEnableOnSave(e.target.checked)}
+            />
+            <span>{t("methods.editor.enableAfterSave")}</span>
+          </label>
           <p className="secondary">{t("methods.editor.enabledNote")}</p>
           {error && (
             <p role="alert" className="notice">
@@ -196,13 +206,8 @@ export function MethodEditor({
             <Button size="small" variant="tertiary" disabled={library.busy} onClick={cancel}>
               {t("common.cancel")}
             </Button>
-            {!original?.enabled && (
-              <Button size="small" variant="secondary" disabled={invalid} onClick={() => void submit(true)}>
-                {t("methods.editor.saveAndEnable")}
-              </Button>
-            )}
-            <Button size="small" disabled={invalid} onClick={() => void submit(!!original?.enabled)}>
-              {original?.enabled ? t("methods.editor.saveKeepEnabled") : t("common.save")}
+            <Button size="small" disabled={invalid} onClick={() => void submit(enableOnSave)}>
+              {t("common.save")}
             </Button>
           </div>
         </div>

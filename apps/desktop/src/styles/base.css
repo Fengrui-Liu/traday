@@ -718,6 +718,27 @@ main {
     monospace;
   color: var(--ink);
 }
+.editor-advanced {
+  margin-top: 8px;
+  border-top: 1px solid var(--hair);
+  padding-top: 10px;
+}
+.editor-advanced > summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+.editor-advanced > summary:hover {
+  color: var(--accent);
+}
+.editor-advanced-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .preview,
 .big-chart {
   overflow: auto;

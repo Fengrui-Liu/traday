@@ -34,6 +34,7 @@ export function Editor({
 }) {
   const { t } = useTranslation()
   const [source, update] = useState(board.program.openUI)
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const { catalog } = useContext(DataContext)
   const result = useMemo(() => {
     try {
@@ -70,28 +71,37 @@ export function Editor({
               }}
             />
           </label>
-          {Object.entries(result.fields ?? {}).map(([k, v]) => (
-            <label key={k}>
-              {t("board.initialValue", { key: k })}
-              <Input
-                defaultValue={JSON.stringify(v)}
-                key={JSON.stringify(v)}
-                onBlur={(e) => {
-                  try {
-                    const value = JSON.parse(e.target.value)
-                    if (typeof value !== typeof v) throw Error()
-                    update(mergeStatements(source, k + " = " + JSON.stringify(value)))
-                  } catch {
-                    e.target.value = JSON.stringify(v)
-                  }
-                }}
-              />
-            </label>
-          ))}
-          <label>
-            {t("board.wholeBoardOpenUI")}
-            <TextArea value={source} spellCheck={false} onChange={(e) => update(e.target.value)} />
-          </label>
+          <details
+            className="editor-advanced"
+            open={advancedOpen || Boolean(result.error)}
+            onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+          >
+            <summary>{t("board.advancedEdit")}</summary>
+            <div className="editor-advanced-body">
+              {Object.entries(result.fields ?? {}).map(([k, v]) => (
+                <label key={k}>
+                  {t("board.initialValue", { key: k })}
+                  <Input
+                    defaultValue={JSON.stringify(v)}
+                    key={JSON.stringify(v)}
+                    onBlur={(e) => {
+                      try {
+                        const value = JSON.parse(e.target.value)
+                        if (typeof value !== typeof v) throw Error()
+                        update(mergeStatements(source, k + " = " + JSON.stringify(value)))
+                      } catch {
+                        e.target.value = JSON.stringify(v)
+                      }
+                    }}
+                  />
+                </label>
+              ))}
+              <label>
+                {t("board.wholeBoardOpenUI")}
+                <TextArea value={source} spellCheck={false} onChange={(e) => update(e.target.value)} />
+              </label>
+            </div>
+          </details>
         </section>
         <section className="preview">
           {result.preview ? (

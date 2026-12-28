@@ -20,7 +20,6 @@ import {
   formatShortMonthDay,
   formatSignedPct,
   formatTargetPrice,
-  freshDay,
   freshEntry,
   freshTicker,
   hasPendingReview,
@@ -549,20 +548,6 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
                 })}
               </tbody>
             </table>
-          </div>
-          <div className="jm-matrix-footer">
-            <span>{t("journal.matrix.footerHint")}</span>
-            <button
-              type="button"
-              className="jm-link-btn"
-              onClick={() =>
-                journal.setDayEditor(
-                  matrix.daysByDate.get(matrix.dates[0] ?? today) ?? freshDay(matrix.dates[0] ?? today),
-                )
-              }
-            >
-              {t("journal.matrix.editLatestDay")}
-            </button>
           </div>
         </div>
       )}

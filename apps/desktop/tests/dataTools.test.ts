@@ -150,9 +150,42 @@ describe("OpenDashboards adapter and OpenUI interpreter", () => {
     })
     expect(marketDesc).toMatchObject({
       kind: "Yahoo Finance",
-      table: "日线行情",
+      table: "日线行情 OHLCV",
       codeLabel: "Query",
     })
+
+    const expandedCatalog: Catalog = {
+      ...richCatalog,
+      connections: [
+        ...richCatalog.connections,
+        { id: "fred", name: "FRED 宏观数据", type: "macro", external: true },
+        { id: "treasury", name: "美国财政部", type: "macro", external: true },
+        { id: "finnhub", name: "Finnhub", type: "finnhub", external: true },
+        { id: "financials", name: "财报与指引库", type: "financials", external: true },
+        { id: "sec", name: "SEC EDGAR", type: "filings", external: true },
+      ],
+      tools: [
+        ...richCatalog.tools,
+        { ...tool, name: "macro_series", connection: "fred" },
+        { ...tool, name: "treasury_data", connection: "treasury" },
+        { ...tool, name: "finnhub_metrics", connection: "finnhub" },
+        { ...tool, name: "company_financials", connection: "financials" },
+        { ...tool, name: "sec_insider_trades", connection: "sec" },
+      ],
+    }
+    expect(describeSource(expandedCatalog, "macro_series", { series: "DGS10" })?.table).toBe("FRED 宏观序列")
+    expect(describeSource(expandedCatalog, "treasury_data", { dataset: "tga_cash_balance" })?.table).toBe(
+      "美国财政部数据",
+    )
+    expect(describeSource(expandedCatalog, "finnhub_metrics", { symbols: ["AAPL"] })?.table).toBe(
+      "Finnhub 估值与盈利比率",
+    )
+    expect(describeSource(expandedCatalog, "company_financials", { symbols: ["NVDA"] })?.table).toBe(
+      "公司财报库",
+    )
+    expect(describeSource(expandedCatalog, "sec_insider_trades", { symbol: "NVDA" })?.table).toBe(
+      "SEC Form 4 内部人交易",
+    )
 
     const mcpCatalog: Catalog = {
       ...richCatalog,

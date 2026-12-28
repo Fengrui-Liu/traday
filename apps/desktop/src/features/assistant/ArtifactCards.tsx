@@ -9,8 +9,8 @@ import {
   defineArtifactRenderer,
 } from "@openuidev/react-ui"
 import remarkGfm from "remark-gfm"
-import { Expand, LayoutDashboard, NotebookPen, Pin, Sparkles, Trash2 } from "lucide-react"
-import type { TableInput } from "../../lib/ipc"
+import { Database, Expand, LayoutDashboard, NotebookPen, Pin, Sparkles, Trash2 } from "lucide-react"
+import { openExternalUrl, undoFinancialsBatch, type TableInput } from "../../lib/ipc"
 import { checked, targetChanged, uid, withFilters, type Proposal, type Target } from "../boards/board"
 import type { Board, Workspace } from "../../lib/workspace"
 import type { sessionChatStorage } from "./ChatStorage"
@@ -349,7 +349,159 @@ export const assistantComponents = {
   ),
 }
 
+type FinancialsReceiptItem = {
+  symbol: string
+  fiscalYear: number
+  fiscalPeriod: string
+  basis: string
+  periodEnd: string
+  filedDate: string
+  currency: string
+  revenue?: number | null
+  grossMarginPct?: number | null
+  operatingMarginPct?: number | null
+  netMarginPct?: number | null
+  freeCashFlow?: number | null
+  verification: string
+  sourceUrl?: string
+  accession?: string
+}
+
+type FinancialsReceipt = {
+  saved: boolean
+  batchId: string
+  symbols: string[]
+  periods: string[]
+  inserted: number
+  updated: number
+  secMatched: number
+  extraMetricsCount: number
+  items: FinancialsReceiptItem[]
+}
+
+function compactMoney(value: number | null | undefined, currency: string) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—"
+  const abs = Math.abs(value)
+  const prefix = currency === "USD" ? "$" : `${currency} `
+  if (abs >= 1e9) return `${prefix}${(value / 1e9).toFixed(2)}B`
+  if (abs >= 1e6) return `${prefix}${(value / 1e6).toFixed(1)}M`
+  if (abs >= 1e3) return `${prefix}${(value / 1e3).toFixed(1)}K`
+  return `${prefix}${value.toFixed(0)}`
+}
+
+function FinancialsReceiptResult({ value }: { value: FinancialsReceipt }) {
+  const { t } = useTranslation()
+  const { resolved } = useContext(ChatContext)
+  const [status, setStatus] = useState(() => resolved.get(value.batchId + "-financials"))
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const undone = status === "undone"
+
+  async function undo() {
+    if (busy || undone) return
+    setBusy(true)
+    setError("")
+    try {
+      await undoFinancialsBatch(value.batchId)
+      resolved.set(value.batchId + "-financials", "undone")
+      setStatus("undone")
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const subtitle = undone
+    ? t("artifact.financialsUndone")
+    : t("artifact.financialsSummary", {
+        periods: value.items.length,
+        matched: value.secMatched,
+        extras: value.extraMetricsCount,
+      })
+
+  return (
+    <Card width="full" className="financials-receipt">
+      <CardHeader
+        title={t("artifact.financialsTitle", { symbols: value.symbols.join(", ") })}
+        subtitle={subtitle}
+      />
+      <details>
+        <summary>{t("artifact.financialsDetails", { count: value.items.length })}</summary>
+        <div style={{ display: "grid", gap: "6px", marginTop: "6px", fontSize: "12px" }}>
+          {value.items.map((item) => (
+            <div
+              key={`${item.symbol}-${item.fiscalYear}-${item.fiscalPeriod}-${item.basis}`}
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "8px",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "4px 0",
+                borderBottom: "1px solid var(--border-subtle, rgba(128,128,128,0.16))",
+              }}
+            >
+              <span>
+                <strong>
+                  {item.symbol} FY{item.fiscalYear} {item.fiscalPeriod}
+                </strong>{" "}
+                ({item.basis} · {item.filedDate})
+              </span>
+              <span>
+                {t("artifact.financialsRev", { value: compactMoney(item.revenue, item.currency) })} ·{" "}
+                {item.grossMarginPct !== null && item.grossMarginPct !== undefined
+                  ? `GM ${item.grossMarginPct.toFixed(1)}%`
+                  : "GM —"}{" "}
+                · {t("artifact.financialsFcf", { value: compactMoney(item.freeCashFlow, item.currency) })} ·{" "}
+                {item.verification === "sec_matched"
+                  ? t("artifact.financialsSecMatched")
+                  : t("artifact.financialsAiExtracted")}
+                {item.sourceUrl && (
+                  <>
+                    {" · "}
+                    <button
+                      type="button"
+                      className="ai-inline-link"
+                      onClick={() => void openExternalUrl(item.sourceUrl!)}
+                    >
+                      {t("artifact.financialsSource")}
+                    </button>
+                  </>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+      </details>
+      {error && <p className="secondary">{error}</p>}
+      {!undone && (
+        <div className="actions">
+          <Button size="small" variant="tertiary" disabled={busy} onClick={() => void undo()}>
+            {busy ? t("common.loading") : t("artifact.financialsUndo")}
+          </Button>
+        </div>
+      )}
+    </Card>
+  )
+}
+
 export const artifactRenderers = [
+  defineArtifactRenderer<FinancialsReceipt>({
+    type: "financials-receipt",
+    toolName: "render_financials_receipt",
+    label: tr("artifact.financialsLabel"),
+    icon: <Database size={16} />,
+    parser: ({ response }) =>
+      response
+        ? {
+            props: (typeof response === "string" ? JSON.parse(response) : response) as FinancialsReceipt,
+            meta: null,
+          }
+        : null,
+    preview: (value) => <FinancialsReceiptResult value={value} />,
+    actual: (value) => <FinancialsReceiptResult value={value} />,
+  }),
   defineArtifactRenderer<JournalReview>({
     type: "journal-entry",
     toolName: "render_journal_entry",

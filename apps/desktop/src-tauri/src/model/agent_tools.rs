@@ -44,6 +44,7 @@ pub(super) struct AgentTools<'a> {
     pub builder: dashboards::Builder,
     pub method: Option<crate::methods::Suggestion>,
     pub journal: Option<crate::journal::JournalProposal>,
+    pub financials_receipts: Vec<Value>,
 }
 pub(super) struct Outcome {
     pub success: bool,
@@ -94,6 +95,15 @@ impl<'a> AgentTools<'a> {
             .as_array_mut()
             .unwrap()
             .extend(request.news.tools());
+        if sources
+            .authorized(request.epoch)
+            .is_ok_and(|t| t.contains_key("company_financials"))
+        {
+            definitions
+                .as_array_mut()
+                .unwrap()
+                .push(crate::financials::save_tool_definition());
+        }
         // All providers submit OpenUI previews & patches via traday_present so the host
         // validates syntax/AST/tool-authorization immediately and returns autofix feedback.
         definitions.as_array_mut().unwrap().push(json!({
@@ -126,6 +136,7 @@ impl<'a> AgentTools<'a> {
             builder: Default::default(),
             method: None,
             journal: None,
+            financials_receipts: Vec::new(),
             presentation: None,
             calls: HashSet::new(),
             queried: Default::default(),
@@ -268,6 +279,20 @@ impl<'a> AgentTools<'a> {
             self.request.journal.read(args)
         } else if name == "read_news" {
             self.request.news.read(args)
+        } else if name == "save_company_financials" {
+            if !self
+                .sources
+                .authorized(self.request.epoch)
+                .is_ok_and(|t| t.contains_key("company_financials"))
+            {
+                Err("公司财报库未启用".into())
+            } else {
+                crate::financials::save_batch(&self.sources.warehouse, args, &self.request.provider)
+                    .inspect(|receipt| {
+                        self.queried.insert("company_financials".into());
+                        self.financials_receipts.push(receipt.clone());
+                    })
+            }
         } else if name == "propose_journal_entry" {
             self.request
                 .journal

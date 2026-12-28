@@ -13,6 +13,8 @@ type Result<T> = std::result::Result<T, String>;
 
 const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FEEDS: usize = 12;
+const YAHOO_MARKET_RSS_URL: &str =
+    "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC,%5EDJI&region=US&lang=en-US";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -89,10 +91,10 @@ fn default_days() -> u8 {
 }
 
 /// In-memory session state for optional Finnhub key and latest fetched stories.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct NewsRuntime {
-    session_key: Mutex<Option<String>>,
-    latest: Mutex<Vec<NewsStory>>,
+    session_key: std::sync::Arc<Mutex<Option<String>>>,
+    latest: std::sync::Arc<Mutex<Vec<NewsStory>>>,
 }
 
 impl NewsRuntime {
@@ -165,7 +167,7 @@ fn mask_key(key: &str, source: &str) -> String {
     }
 }
 
-fn valid_api_key(key: &str) -> bool {
+pub(crate) fn valid_api_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 512 && key.bytes().all(|b| (33..=126).contains(&b))
 }
 
@@ -180,7 +182,10 @@ fn canonical_link(raw: &str) -> String {
         .query_pairs()
         .filter(|(k, _)| {
             let lower = k.to_ascii_lowercase();
-            !lower.starts_with("utm_") && lower != "guccounter" && lower != "guce_referrer"
+            !lower.starts_with("utm_")
+                && lower != "guccounter"
+                && lower != "guce_referrer"
+                && lower != ".tsrc"
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
@@ -499,13 +504,13 @@ pub async fn fetch_batch(
 
     // 3. Built-in free Market RSS when include_market is on
     if input.include_market {
-        match fetch_text(&client, "https://finance.yahoo.com/news/rssindex").await {
+        match fetch_text(&client, YAHOO_MARKET_RSS_URL).await {
             Ok(xml) => {
                 let parsed = parse_rss(&xml, "宏观", "Yahoo Finance");
                 yahoo_hits += parsed.len();
                 raw.extend(parsed.into_iter().take(25));
             }
-            Err(_) => warnings.push("Yahoo 宏观资讯源暂不可用".into()),
+            Err(e) => warnings.push(format!("Yahoo 宏观资讯源暂不可用（{e}）")),
         }
     }
     if yahoo_hits > 0 {
@@ -630,7 +635,8 @@ pub fn parse_rss(xml: &str, default_tag: &str, default_provider: &str) -> Vec<Ne
                 entry
                     .authors
                     .first()
-                    .map(|a| a.name.trim())
+                    .and_then(|a| a.name.as_deref())
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
             .or_else(|| rss_sources.get(idx).and_then(|s| s.as_deref()))
@@ -639,7 +645,7 @@ pub fn parse_rss(xml: &str, default_tag: &str, default_provider: &str) -> Vec<Ne
         let published_at = entry
             .published
             .or(entry.updated)
-            .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+            .map(|dt| dt.timestamp().to_string())
             .unwrap_or_default();
         out.push(NewsStory {
             id: link.clone(),
@@ -807,7 +813,7 @@ mod tests {
         <rss version="2.0"><channel>
           <item>
             <title><![CDATA[NVIDIA &amp; TSMC expand Blackwell capacity]]></title>
-            <link>https://finance.yahoo.com/news/nvda-tsmc-123.html?utm_source=rss&amp;guccounter=1#top</link>
+            <link>https://finance.yahoo.com/news/nvda-tsmc-123.html?utm_source=rss&amp;guccounter=1&amp;.tsrc=rss#top</link>
             <description><![CDATA[<p>Strong <b>AI demand</b> drives 2027 orders.</p>]]></description>
             <pubDate>Wed, 23 Dec 2026 14:30:00 GMT</pubDate>
             <source>Reuters</source>

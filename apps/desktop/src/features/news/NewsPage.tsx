@@ -21,17 +21,16 @@ import type { NewsStore } from "./useNews"
 
 function NewsSourcesModal({
   news,
+  openSettings,
   close,
   notify,
 }: {
   news: NewsStore
+  openSettings: () => void
   close: () => void
   notify: (msg: string) => void
 }) {
   const { t } = useTranslation()
-  const [keyDraft, setKeyDraft] = useState("")
-  const [keyBusy, setKeyBusy] = useState(false)
-  const [keyErr, setKeyErr] = useState("")
 
   const [feeds, setFeeds] = useState<CustomFeed[]>(news.status.feeds)
   const [newName, setNewName] = useState("")
@@ -39,33 +38,9 @@ function NewsSourcesModal({
   const [feedBusy, setFeedBusy] = useState(false)
   const [feedErr, setFeedErr] = useState("")
 
-  async function saveKey() {
-    if (!keyDraft.trim()) return
-    setKeyBusy(true)
-    setKeyErr("")
-    try {
-      await news.updateFinnhubKey(keyDraft.trim())
-      setKeyDraft("")
-      notify(t("news.modal.finnhubSaved"))
-    } catch (e) {
-      setKeyErr(String(e))
-    } finally {
-      setKeyBusy(false)
-    }
-  }
-
-  async function clearKey() {
-    setKeyBusy(true)
-    setKeyErr("")
-    try {
-      await news.updateFinnhubKey(null)
-      notify(t("news.modal.finnhubCleared"))
-    } catch (e) {
-      setKeyErr(String(e))
-    } finally {
-      setKeyBusy(false)
-    }
-  }
+  useEffect(() => {
+    void news.refreshStatus()
+  }, [news.refreshStatus])
 
   async function addFeed() {
     if (!newName.trim() || !newUrl.trim()) return
@@ -117,27 +92,20 @@ function NewsSourcesModal({
             </span>
           </div>
           <p className="secondary">{t("news.modal.finnhubDesc")}</p>
-          {news.status.finnhubSource === "env" || news.status.finnhubSource === "file" ? (
-            <p className="secondary">{t("news.modal.finnhubAutoLoaded")}</p>
-          ) : (
-            <div className="nf-key-row">
-              <Input
-                type="password"
-                placeholder={t("news.modal.finnhubPlaceholder")}
-                value={keyDraft}
-                onChange={(e) => setKeyDraft(e.target.value)}
-              />
-              <Button size="small" disabled={keyBusy || !keyDraft.trim()} onClick={() => void saveKey()}>
-                {keyBusy ? t("news.modal.verifying") : t("news.modal.verifyAndUse")}
-              </Button>
-              {news.status.finnhubSource === "session" && (
-                <Button size="small" variant="tertiary" disabled={keyBusy} onClick={() => void clearKey()}>
-                  {t("common.remove")}
-                </Button>
-              )}
-            </div>
-          )}
-          {keyErr && <p className="danger">{keyErr}</p>}
+          <div>
+            <Button
+              size="small"
+              variant="secondary"
+              onClick={() => {
+                close()
+                openSettings()
+              }}
+            >
+              {news.status.finnhubConfigured
+                ? t("news.modal.manageInSettings")
+                : t("news.modal.configureInSettings")}
+            </Button>
+          </div>
         </section>
 
         <section className="nf-sec">
@@ -475,7 +443,8 @@ export function NewsPage({
 
                   <h2 className="nf-card-title">
                     <button type="button" onClick={() => handleOpenLink(story.link)}>
-                      {story.title}
+                      <span>{story.title}</span>
+                      <ExternalLink size={12} className="nf-title-ext" aria-hidden="true" />
                     </button>
                   </h2>
 
@@ -504,15 +473,6 @@ export function NewsPage({
                       {story.saved ? <BookmarkCheck size={13} /> : <Bookmark size={13} />}
                       <span>{story.saved ? t("news.savedBtn") : t("news.saveBtn")}</span>
                     </button>
-
-                    <button
-                      type="button"
-                      className="nf-act-btn nf-act-right"
-                      onClick={() => handleOpenLink(story.link)}
-                    >
-                      <span>{t("news.sourceLink")}</span>
-                      <ExternalLink size={12} />
-                    </button>
                   </div>
                 </article>
               )
@@ -522,7 +482,12 @@ export function NewsPage({
       </div>
 
       {news.configOpen && (
-        <NewsSourcesModal news={news} close={() => news.setConfigOpen(false)} notify={notify} />
+        <NewsSourcesModal
+          news={news}
+          openSettings={openSettings}
+          close={() => news.setConfigOpen(false)}
+          notify={notify}
+        />
       )}
     </div>
   )

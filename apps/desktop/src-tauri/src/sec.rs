@@ -5,14 +5,17 @@ use crate::warehouse::Stamp;
 use crate::{
     model::Result,
     sources::Sources,
-    tools::{ConnectionSource, SourceTool, SHARED},
+    tools::{Caller, ConnectionSource, SourceTool, SHARED},
 };
 use chrono::{Datelike, NaiveDate, Utc};
-use rusqlite::params;
+use rusqlite::{named_params, params, OptionalExtension};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 fn example_symbols() -> Vec<String> {
     vec!["MU".into(), "NVDA".into()]
@@ -20,11 +23,9 @@ fn example_symbols() -> Vec<String> {
 fn symbols(input: Vec<String>) -> Result<Vec<String>> {
     let list = input
         .into_iter()
-        .map(|s| Sources::validated_symbol(s.trim().replace('.', "-")))
+        .map(|s| Sources::validated_equity_symbol(s.trim().replace('.', "-")))
         .collect::<Result<Vec<_>>>()?;
-    if !(1..=6).contains(&list.len())
-        || list.iter().collect::<std::collections::BTreeSet<_>>().len() != list.len()
-    {
+    if !(1..=6).contains(&list.len()) || list.iter().collect::<BTreeSet<_>>().len() != list.len() {
         return Err("sec.symbols".into());
     }
     Ok(list)
@@ -51,27 +52,191 @@ enum Quarters {
     Eight = 8,
 }
 
+fn default_forms() -> Vec<String> {
+    vec![
+        "10-K".into(),
+        "10-Q".into(),
+        "20-F".into(),
+        "6-K".into(),
+        "8-K".into(),
+        "4".into(),
+    ]
+}
+fn default_filings_limit() -> usize {
+    20
+}
+fn default_insiders_limit() -> usize {
+    15
+}
+fn default_facts_periods() -> usize {
+    6
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FilingsListArgs {
+    symbol: String,
+    #[serde(default = "default_forms")]
+    #[schemars(length(min = 1, max = 12))]
+    forms: Vec<String>,
+    #[serde(default = "default_filings_limit")]
+    #[schemars(range(min = 1, max = 50))]
+    limit: usize,
+}
+
+#[derive(Deserialize, JsonSchema, Default, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FactGroup {
+    Income,
+    Cashflow,
+    Balance,
+    #[default]
+    All,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CompanyFactsArgs {
+    symbol: String,
+    #[serde(default)]
+    group: FactGroup,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    concepts: Vec<String>,
+    #[serde(default = "default_facts_periods")]
+    #[schemars(range(min = 1, max = 12))]
+    periods: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InsiderArgs {
+    symbol: String,
+    #[serde(default = "default_insiders_limit")]
+    #[schemars(range(min = 1, max = 30))]
+    limit: usize,
+}
+
 pub fn source() -> ConnectionSource {
     ConnectionSource {
-        id:"sec".into(), kind:"edgar", name:"SEC EDGAR".into(), external:true,
-        summary:"SEC EDGAR · 10-Q / 10-K · USD",
-        probe:json!({"name":"reports","arguments":{"quarters":"4"}}),
-        tools:vec![SourceTool::new("reports",
-            "查询 1 到 6 家美股发行人的 SEC 季报，symbols 为指定代码数组，省略时仅示例 MU、NVDA。比较最近四季或八季，返回以大写代码为列名的单季毛利率（百分比）及代码_end 列。quarter 是财季结束日所在的自然季度，各公司财季截止日不同。缺报为 null。filings 保留营收、毛利额（美元）、财季起止、申报编号、申报日期和计算依据。财报披露截止日由宿主提供，默认最新。", SHARED,
-            json!({"asOf":"披露日","rows":[{"quarter":"自然季度","MU":"number | null","NVDA":"number | null","MU_end":"date | null","NVDA_end":"date | null"}],"filings":"申报明细数组"}),
-            |ctx, params: Reports| Box::pin(async move {
-                let cutoff = if ctx.date.is_empty() {Utc::now().date_naive()} else {
-                    date(ctx.date).filter(|d| *d <= Utc::now().date_naive()).ok_or("请选择有效的财报披露截止日")?
-                };
-                let tickers=symbols(params.symbols)?;
-                let reports = fetch(ctx.sources,ctx.epoch,&tickers).await?;
-                let mut result = compare(&reports.companies,&tickers,cutoff,params.quarters as usize)?;
-                if let Some(cache) = reports.cache {
-                    result["secCache"] = cache;
-                }
-                Ok(result)
-            }))
-        ]
+        id: "sec".into(),
+        kind: "edgar",
+        name: "SEC EDGAR".into(),
+        external: true,
+        summary: "SEC EDGAR · 10-Q / 10-K / 20-F / 8-K / Form 4",
+        probe: json!({"name":"reports","arguments":{"quarters":"4"}}),
+        tools: vec![
+            SourceTool::new(
+                "reports",
+                "查询 1 到 6 家美股发行人的 SEC 季报，symbols 为指定代码数组，省略时仅示例 MU、NVDA。比较最近四季或八季，返回以大写代码为列名的单季毛利率（百分比）及代码_end 列。quarter 是财季结束日所在的自然季度，各公司财季截止日不同。缺报为 null。filings 保留营收、毛利额（美元）、财季起止、申报编号、申报日期和计算依据。财报披露截止日由宿主提供，默认最新。",
+                SHARED,
+                json!({"asOf":"披露日","rows":[{"quarter":"自然季度","MU":"number | null","NVDA":"number | null","MU_end":"date | null","NVDA_end":"date | null"}],"filings":"申报明细数组"}),
+                |ctx, params: Reports| {
+                    Box::pin(async move {
+                        let cutoff = parse_cutoff(ctx.date)?;
+                        let tickers = symbols(params.symbols)?;
+                        let reports = fetch(ctx.sources, ctx.epoch, &tickers).await?;
+                        let mut result = compare(
+                            &reports.companies,
+                            &tickers,
+                            cutoff,
+                            params.quarters as usize,
+                        )?;
+                        if let Some(cache) = reports.cache {
+                            result["secCache"] = cache;
+                        }
+                        Ok(result)
+                    })
+                },
+            ),
+            SourceTool::new(
+                "sec_filings_list",
+                "查询指定美股/ADR 在 SEC EDGAR 的申报清单（支持 10-K、10-Q、20-F、6-K、8-K、Form 4），返回申报编号 accession、表格类型、披露日、报告期、8-K 条款代码（如 2.02 业绩公告、5.02 高管变动）及原文链接。严格按截止日过滤。",
+                SHARED,
+                json!({
+                    "asOf": "date",
+                    "rows": [{"symbol": "string", "accession": "string", "form": "string", "filed_date": "date", "report_date": "string", "items": "string", "description": "string", "doc_url": "string"}]
+                }),
+                |ctx, args: FilingsListArgs| {
+                    Box::pin(async move {
+                        let cutoff = parse_cutoff(ctx.date)?;
+                        let sym = Sources::validated_equity_symbol(args.symbol.trim().replace('.', "-"))?;
+                        let forms: Vec<String> = args
+                            .forms
+                            .into_iter()
+                            .map(|f| f.trim().to_ascii_uppercase())
+                            .filter(|f| !f.is_empty() && f.len() <= 12)
+                            .collect();
+                        if forms.is_empty() {
+                            return Err("请至少指定一种 SEC 申报表格类型".into());
+                        }
+                        let limit = args.limit.clamp(1, 50);
+                        fetch_submissions_list(ctx.sources, ctx.epoch, &sym, &forms, cutoff, limit)
+                            .await
+                    })
+                },
+            ),
+            SourceTool::new(
+                "sec_company_facts",
+                "AI 财报取证工具：读取指定美股/ADR 在 SEC Company Facts (US-GAAP / IFRS-full / DEI) 中的真实三表科目原始数值（含营收、成本、毛利、研发、销管、营业利润、净利、EPS、SBC、经营现金流、CapEx、回购、分红、现金、负债、应收、存货、递延收入、总资产/权益、股本），严格按截止日过滤。供 AI 核实后调用 save_company_financials 入仓。",
+                &[Caller::Agent],
+                json!({
+                    "asOf": "date",
+                    "symbol": "string",
+                    "cik": "integer",
+                    "rows": [{"field": "string", "tag": "string", "taxonomy": "string", "unit": "string", "form": "string", "fy": "integer", "fp": "string", "start": "string | null", "end": "date", "filed": "date", "accession": "string", "val": "number"}]
+                }),
+                |ctx, args: CompanyFactsArgs| {
+                    Box::pin(async move {
+                        let cutoff = parse_cutoff(ctx.date)?;
+                        let sym = Sources::validated_equity_symbol(args.symbol.trim().replace('.', "-"))?;
+                        fetch_company_facts_context(
+                            ctx.sources,
+                            ctx.epoch,
+                            &sym,
+                            args.group,
+                            &args.concepts,
+                            args.periods.clamp(1, 12),
+                            cutoff,
+                        )
+                        .await
+                    })
+                },
+            ),
+            SourceTool::new(
+                "sec_insider_trades",
+                "查询指定美股在 SEC EDGAR 最近披露的 Form 4 内部人交易记录（高管/董事买入 P、卖出 S、授予 A 等，含姓名、职位、股数、价格、金额与交易后持股）。严格按披露日过滤并本地缓存。",
+                SHARED,
+                json!({
+                    "asOf": "date",
+                    "rows": [{"symbol": "string", "accession": "string", "filed_date": "date", "transaction_date": "date", "insider_name": "string", "insider_title": "string", "is_director": "boolean", "is_officer": "boolean", "transaction_code": "string", "shares": "number", "price": "number | null", "total_value": "number | null", "acquired_disposed": "string", "shares_after": "number | null"}]
+                }),
+                |ctx, args: InsiderArgs| {
+                    Box::pin(async move {
+                        let cutoff = parse_cutoff(ctx.date)?;
+                        let sym = Sources::validated_equity_symbol(args.symbol.trim().replace('.', "-"))?;
+                        fetch_insider_trades(
+                            ctx.sources,
+                            ctx.epoch,
+                            &sym,
+                            cutoff,
+                            args.limit.clamp(1, 30),
+                        )
+                        .await
+                    })
+                },
+            ),
+        ],
+    }
+}
+
+fn parse_cutoff(raw: &str) -> Result<NaiveDate> {
+    if raw.is_empty() {
+        Ok(Utc::now().date_naive())
+    } else {
+        date(raw)
+            .filter(|d| *d <= Utc::now().date_naive())
+            .ok_or_else(|| "请选择有效的财报披露截止日".into())
     }
 }
 
@@ -482,28 +647,39 @@ async fn refresh(sources: &Sources, epoch: u64, tickers: &[String]) -> Result<Ve
 }
 
 fn read(db: &rusqlite::Connection, symbol: &str) -> rusqlite::Result<Company> {
-    let mut q=db.prepare("SELECT accession,filed,period_end,fy,fp,period_start,revenue,gross_profit,revenue_tag,cumulative_start,cumulative_revenue,cumulative_gross_profit,cumulative_tag,observed_at FROM _filings WHERE symbol=?1 ORDER BY filed,period_end,accession")?;
+    let mut q = db.prepare(
+        "SELECT accession,filed,period_end,fy,fp,period_start,revenue,gross_profit,revenue_tag,
+                cumulative_start,cumulative_revenue,cumulative_gross_profit,cumulative_tag,observed_at
+         FROM _filings WHERE symbol=?1 ORDER BY filed,period_end,accession",
+    )?;
     let rows = q.query_map([symbol], |r| {
-        let amount = |i: usize| -> rusqlite::Result<Option<Amounts>> {
-            let Some(start) = r.get(i)? else {
-                return Ok(None);
-            };
-            Ok(Some(Amounts {
+        let direct = match r.get::<_, Option<NaiveDate>>("period_start")? {
+            Some(start) => Some(Amounts {
                 start,
-                revenue: r.get(i + 1)?,
-                profit: r.get(i + 2)?,
-                tag: r.get(i + 3)?,
-            }))
+                revenue: r.get("revenue")?,
+                profit: r.get("gross_profit")?,
+                tag: r.get("revenue_tag")?,
+            }),
+            None => None,
+        };
+        let cumulative = match r.get::<_, Option<NaiveDate>>("cumulative_start")? {
+            Some(start) => Some(Amounts {
+                start,
+                revenue: r.get("cumulative_revenue")?,
+                profit: r.get("cumulative_gross_profit")?,
+                tag: r.get("cumulative_tag")?,
+            }),
+            None => None,
         };
         Ok(Filing {
-            accession: r.get(0)?,
-            filed: r.get(1)?,
-            end: r.get(2)?,
-            fy: r.get(3)?,
-            fp: r.get(4)?,
-            direct: amount(5)?,
-            cumulative: amount(9)?,
-            observed: r.get(13)?,
+            accession: r.get("accession")?,
+            filed: r.get("filed")?,
+            end: r.get("period_end")?,
+            fy: r.get("fy")?,
+            fp: r.get("fp")?,
+            direct,
+            cumulative,
+            observed: r.get("observed_at")?,
         })
     })?;
     Ok(Company {
@@ -520,31 +696,44 @@ fn save(
 ) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     {
-        let mut stmt=tx.prepare("INSERT INTO _filings VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-            ON CONFLICT(symbol,accession) DO UPDATE SET
-            (filed,period_end,fy,fp,period_start,revenue,gross_profit,revenue_tag,cumulative_start,cumulative_revenue,cumulative_gross_profit,cumulative_tag,observed_at)=(?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-            WHERE (filed,period_end,fy,fp,period_start,revenue,gross_profit,revenue_tag,cumulative_start,cumulative_revenue,cumulative_gross_profit,cumulative_tag)
-            IS NOT (?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)")?;
+        let mut stmt = tx.prepare(
+            "INSERT INTO _filings(
+                symbol,accession,filed,period_end,fy,fp,
+                period_start,revenue,gross_profit,revenue_tag,
+                cumulative_start,cumulative_revenue,cumulative_gross_profit,cumulative_tag,
+                observed_at
+             ) VALUES(
+                :symbol,:accession,:filed,:period_end,:fy,:fp,
+                :period_start,:revenue,:gross_profit,:revenue_tag,
+                :cumulative_start,:cumulative_revenue,:cumulative_gross_profit,:cumulative_tag,
+                :observed_at
+             )
+             ON CONFLICT(symbol,accession) DO UPDATE SET
+               (filed,period_end,fy,fp,period_start,revenue,gross_profit,revenue_tag,cumulative_start,cumulative_revenue,cumulative_gross_profit,cumulative_tag,observed_at)
+               =(excluded.filed,excluded.period_end,excluded.fy,excluded.fp,excluded.period_start,excluded.revenue,excluded.gross_profit,excluded.revenue_tag,excluded.cumulative_start,excluded.cumulative_revenue,excluded.cumulative_gross_profit,excluded.cumulative_tag,excluded.observed_at)
+             WHERE (filed,period_end,fy,fp,period_start,revenue,gross_profit,revenue_tag,cumulative_start,cumulative_revenue,cumulative_gross_profit,cumulative_tag)
+               IS NOT (excluded.filed,excluded.period_end,excluded.fy,excluded.fp,excluded.period_start,excluded.revenue,excluded.gross_profit,excluded.revenue_tag,excluded.cumulative_start,excluded.cumulative_revenue,excluded.cumulative_gross_profit,excluded.cumulative_tag)",
+        )?;
         for f in &company.filings {
             let d = f.direct.as_ref();
             let t = f.cumulative.as_ref();
-            stmt.execute(params![
-                symbol,
-                f.accession,
-                f.filed,
-                f.end,
-                f.fy,
-                f.fp,
-                d.map(|a| a.start),
-                d.map(|a| a.revenue),
-                d.map(|a| a.profit),
-                d.map(|a| &a.tag),
-                t.map(|a| a.start),
-                t.map(|a| a.revenue),
-                t.map(|a| a.profit),
-                t.map(|a| &a.tag),
-                stamp.observed
-            ])?;
+            stmt.execute(named_params! {
+                ":symbol": symbol,
+                ":accession": f.accession,
+                ":filed": f.filed,
+                ":period_end": f.end,
+                ":fy": f.fy,
+                ":fp": f.fp,
+                ":period_start": d.map(|a| a.start),
+                ":revenue": d.map(|a| a.revenue),
+                ":gross_profit": d.map(|a| a.profit),
+                ":revenue_tag": d.map(|a| &a.tag),
+                ":cumulative_start": t.map(|a| a.start),
+                ":cumulative_revenue": t.map(|a| a.revenue),
+                ":cumulative_gross_profit": t.map(|a| a.profit),
+                ":cumulative_tag": t.map(|a| &a.tag),
+                ":observed_at": stamp.observed,
+            })?;
         }
     }
     stamp.save(&tx, key)?;
@@ -628,6 +817,749 @@ async fn get(
     w.with(|db| {
         save(db, &key, symbol, &company, &updated)?;
         read(db, symbol)
+    })
+}
+
+fn sec_http_client(sources: &Sources) -> Result<reqwest::Client> {
+    let id = client_id(
+        &sources.connection_dir,
+        std::env::var("TRADAY_SEC_USER_AGENT").ok(),
+    )?;
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(22))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(id)
+        .build()
+        .map_err(|_| "error.secClient".into())
+}
+
+async fn resolve_cik(
+    http: &reqwest::Client,
+    sources: &Sources,
+    epoch: u64,
+    symbol: &str,
+) -> Result<u32> {
+    if !sources.authorized(epoch)?.contains_key("sec_filings") {
+        return Err("sec.disabled".into());
+    }
+    sync_index(http, sources, epoch).await?;
+    sources
+        .warehouse
+        .with(|db| {
+            db.query_row(
+                "SELECT cik FROM _sec_issuers WHERE symbol=?1",
+                [symbol],
+                |row| row.get::<_, u32>(0),
+            )
+            .optional()
+        })?
+        .ok_or_else(|| format!("SEC EDGAR · {symbol} · CIK unavailable"))
+}
+
+pub(crate) fn parse_submissions_json(
+    symbol: &str,
+    cik: u32,
+    manifest: &Value,
+    observed: &str,
+) -> Result<Vec<Value>> {
+    let recent = &manifest["filings"]["recent"];
+    let accns = recent["accessionNumber"]
+        .as_array()
+        .ok_or("error.secCatalog")?;
+    let forms = recent["form"].as_array().ok_or("error.secCatalog")?;
+    let filed = recent["filingDate"].as_array().ok_or("error.secCatalog")?;
+    let report = recent["reportDate"].as_array();
+    let docs = recent["primaryDocument"].as_array();
+    let items = recent["items"].as_array();
+    let descs = recent["primaryDocDescription"].as_array();
+
+    let mut rows = Vec::new();
+    let len = accns.len().min(forms.len()).min(filed.len()).min(200);
+    for i in 0..len {
+        let (Some(accn), Some(form), Some(filed_date)) =
+            (accns[i].as_str(), forms[i].as_str(), filed[i].as_str())
+        else {
+            continue;
+        };
+        if date(filed_date).is_none() {
+            continue;
+        }
+        let report_date = report
+            .and_then(|a| a.get(i))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let primary_doc = docs
+            .and_then(|a| a.get(i))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let item_str = match items.and_then(|a| a.get(i)) {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
+            Some(Value::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let description = descs
+            .and_then(|a| a.get(i))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let clean_accn = accn.replace('-', "");
+        let doc_url = if primary_doc.is_empty() {
+            format!("https://www.sec.gov/Archives/edgar/data/{cik}/{clean_accn}/")
+        } else {
+            format!("https://www.sec.gov/Archives/edgar/data/{cik}/{clean_accn}/{primary_doc}")
+        };
+        rows.push(json!({
+            "symbol": symbol,
+            "accession": accn,
+            "form": form,
+            "filed_date": filed_date,
+            "report_date": report_date,
+            "primary_document": primary_doc,
+            "items": item_str,
+            "description": description,
+            "doc_url": doc_url,
+            "observed_at": observed,
+        }));
+    }
+    Ok(rows)
+}
+
+async fn sync_submissions(
+    http: &reqwest::Client,
+    sources: &Sources,
+    epoch: u64,
+    cik: u32,
+    symbol: &str,
+) -> Result<()> {
+    const HOST: &str = "data.sec.gov";
+    let w = &sources.warehouse;
+    let key = format!("sec/submissions/{symbol}");
+    let _guard = w.lock(&key).await;
+    let stamp = w.stamp(&key)?;
+    if stamp.fresh() {
+        return Ok(());
+    }
+    let req = http.get(format!("https://{HOST}/submissions/CIK{cik:010}.json"));
+    let (body, updated) = sources
+        .download(epoch, HOST, req, &stamp, 3600, 6_000_000)
+        .await
+        .map_err(|e| {
+            if e.starts_with("sec.") {
+                e
+            } else {
+                format!("{symbol} SEC · {e}")
+            }
+        })?;
+    if let Some(manifest) = body {
+        let rows = parse_submissions_json(symbol, cik, &manifest, &updated.observed)?;
+        sources.access(epoch)?;
+        w.with(|db| {
+            let tx = db.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO _sec_submissions(
+                       symbol,accession,form,filed_date,report_date,primary_document,items,description,doc_url,observed_at
+                     ) VALUES(
+                       :symbol,:accession,:form,:filed_date,:report_date,:primary_document,:items,:description,:doc_url,:observed_at
+                     )
+                     ON CONFLICT(symbol,accession) DO UPDATE SET
+                       form=excluded.form, filed_date=excluded.filed_date, report_date=excluded.report_date,
+                       primary_document=excluded.primary_document, items=excluded.items,
+                       description=excluded.description, doc_url=excluded.doc_url, observed_at=excluded.observed_at",
+                )?;
+                for r in &rows {
+                    stmt.execute(named_params! {
+                        ":symbol": r["symbol"].as_str().unwrap_or(symbol),
+                        ":accession": r["accession"].as_str().unwrap_or(""),
+                        ":form": r["form"].as_str().unwrap_or(""),
+                        ":filed_date": r["filed_date"].as_str().unwrap_or(""),
+                        ":report_date": r["report_date"].as_str().unwrap_or(""),
+                        ":primary_document": r["primary_document"].as_str().unwrap_or(""),
+                        ":items": r["items"].as_str().unwrap_or(""),
+                        ":description": r["description"].as_str().unwrap_or(""),
+                        ":doc_url": r["doc_url"].as_str().unwrap_or(""),
+                        ":observed_at": updated.observed,
+                    })?;
+                }
+            }
+            updated.save(&tx, &key)?;
+            tx.commit()
+        })?;
+    } else {
+        w.with(|db| updated.save(db, &key))?;
+    }
+    Ok(())
+}
+
+async fn fetch_submissions_list(
+    sources: &Sources,
+    epoch: u64,
+    symbol: &str,
+    forms: &[String],
+    cutoff: NaiveDate,
+    limit: usize,
+) -> Result<Value> {
+    let http = sec_http_client(sources)?;
+    let cik = resolve_cik(&http, sources, epoch, symbol).await?;
+    sync_submissions(&http, sources, epoch, cik, symbol).await?;
+    let cutoff_s = cutoff.to_string();
+    let form_set: BTreeSet<String> = forms.iter().cloned().collect();
+    sources.warehouse.with(|db| {
+        let mut stmt = db.prepare(
+            "SELECT symbol,accession,form,filed_date,report_date,items,description,doc_url
+             FROM _sec_submissions
+             WHERE symbol=?1 AND filed_date<=?2
+             ORDER BY filed_date DESC, accession DESC LIMIT 200",
+        )?;
+        let mut rows = Vec::new();
+        let mut cursor = stmt.query(params![symbol, cutoff_s])?;
+        while let Some(r) = cursor.next()? {
+            let form: String = r.get("form")?;
+            let upper = form.to_ascii_uppercase();
+            if !form_set.contains(&upper)
+                && !form_set
+                    .iter()
+                    .any(|f| upper == format!("{f}/A") || f == &upper)
+            {
+                continue;
+            }
+            rows.push(json!({
+                "symbol": r.get::<_, String>("symbol")?,
+                "accession": r.get::<_, String>("accession")?,
+                "form": form,
+                "filed_date": r.get::<_, String>("filed_date")?,
+                "report_date": r.get::<_, String>("report_date")?,
+                "items": r.get::<_, String>("items")?,
+                "description": r.get::<_, String>("description")?,
+                "doc_url": r.get::<_, String>("doc_url")?,
+            }));
+            if rows.len() >= limit {
+                break;
+            }
+        }
+        let as_of = rows
+            .first()
+            .and_then(|r| r["filed_date"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        Ok(json!({"asOf": as_of, "rows": rows}))
+    })
+}
+
+const PRESET_CONCEPTS: &[(&str, &str, &[&str])] = &[
+    (
+        "income",
+        "revenue",
+        &[
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "Revenues",
+            "SalesRevenueNet",
+            "Revenue",
+        ],
+    ),
+    (
+        "income",
+        "cost_of_revenue",
+        &["CostOfGoodsAndServicesSold", "CostOfRevenue", "CostOfSales"],
+    ),
+    ("income", "gross_profit", &["GrossProfit"]),
+    (
+        "income",
+        "r_and_d",
+        &[
+            "ResearchAndDevelopmentExpense",
+            "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost",
+        ],
+    ),
+    (
+        "income",
+        "sga",
+        &[
+            "SellingGeneralAndAdministrativeExpense",
+            "GeneralAndAdministrativeExpense",
+        ],
+    ),
+    (
+        "income",
+        "operating_income",
+        &["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"],
+    ),
+    ("income", "net_income", &["NetIncomeLoss", "ProfitLoss"]),
+    (
+        "income",
+        "eps_basic",
+        &["EarningsPerShareBasic", "BasicEarningsLossPerShare"],
+    ),
+    (
+        "income",
+        "eps_diluted",
+        &["EarningsPerShareDiluted", "DilutedEarningsLossPerShare"],
+    ),
+    (
+        "income",
+        "sbc",
+        &[
+            "ShareBasedCompensation",
+            "AllocatedShareBasedCompensationExpense",
+        ],
+    ),
+    (
+        "cashflow",
+        "operating_cash_flow",
+        &[
+            "NetCashProvidedByUsedInOperatingActivities",
+            "CashFlowsFromUsedInOperatingActivities",
+        ],
+    ),
+    (
+        "cashflow",
+        "capex",
+        &[
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            "PaymentsToAcquireProductiveAssets",
+            "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+        ],
+    ),
+    (
+        "cashflow",
+        "share_buybacks",
+        &["PaymentsForRepurchaseOfCommonStock"],
+    ),
+    (
+        "cashflow",
+        "dividends_paid",
+        &["PaymentsOfDividends", "PaymentsOfDividendsCommonStock"],
+    ),
+    (
+        "balance",
+        "cash_and_short_term_investments",
+        &[
+            "CashCashEquivalentsAndShortTermInvestments",
+            "CashAndCashEquivalentsAtCarryingValue",
+            "CashAndCashEquivalents",
+        ],
+    ),
+    (
+        "balance",
+        "total_debt",
+        &[
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebt",
+            "DebtCurrent",
+        ],
+    ),
+    (
+        "balance",
+        "accounts_receivable",
+        &[
+            "AccountsReceivableNetCurrent",
+            "TradeAndOtherCurrentReceivables",
+        ],
+    ),
+    ("balance", "inventory", &["InventoryNet", "Inventories"]),
+    (
+        "balance",
+        "deferred_revenue",
+        &[
+            "ContractWithCustomerLiabilityCurrent",
+            "DeferredRevenueCurrent",
+            "ContractWithCustomerLiability",
+        ],
+    ),
+    ("balance", "total_assets", &["Assets"]),
+    ("balance", "total_liabilities", &["Liabilities"]),
+    (
+        "balance",
+        "stockholders_equity",
+        &["StockholdersEquity", "Equity"],
+    ),
+    (
+        "balance",
+        "shares_diluted",
+        &[
+            "WeightedAverageNumberOfDilutedSharesOutstanding",
+            "EntityCommonStockSharesOutstanding",
+        ],
+    ),
+];
+
+pub(crate) fn extract_company_facts(
+    data: &Value,
+    group: FactGroup,
+    custom_concepts: &[String],
+    periods: usize,
+    cutoff: NaiveDate,
+) -> Vec<Value> {
+    let cutoff_s = cutoff.to_string();
+    let mut rows = Vec::new();
+    let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+    if !custom_concepts.is_empty() {
+        for c in custom_concepts {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 128 {
+                targets.push((trimmed.to_owned(), vec![trimmed.to_owned()]));
+            }
+        }
+    } else {
+        for &(grp, field, tags) in PRESET_CONCEPTS {
+            let include = match group {
+                FactGroup::All => true,
+                FactGroup::Income => grp == "income",
+                FactGroup::Cashflow => grp == "cashflow",
+                FactGroup::Balance => grp == "balance",
+            };
+            if include {
+                targets.push((
+                    field.to_owned(),
+                    tags.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+            }
+        }
+    }
+
+    for (field, tags) in targets {
+        let mut found_for_field = Vec::new();
+        for tag in &tags {
+            for taxonomy in ["us-gaap", "ifrs-full", "dei"] {
+                let Some(units) = data["facts"][taxonomy][tag]["units"].as_object() else {
+                    continue;
+                };
+                for (unit, list) in units {
+                    let Some(arr) = list.as_array() else {
+                        continue;
+                    };
+                    let mut candidates: Vec<&Value> = arr
+                        .iter()
+                        .filter(|item| {
+                            let form = item["form"].as_str().unwrap_or("");
+                            let filed = item["filed"].as_str().unwrap_or("");
+                            matches!(
+                                form,
+                                "10-Q" | "10-Q/A" | "10-K" | "10-K/A" | "20-F" | "20-F/A" | "6-K"
+                            ) && !filed.is_empty()
+                                && filed <= cutoff_s.as_str()
+                                && item["end"].is_string()
+                                && item["val"].is_number()
+                        })
+                        .collect();
+                    candidates.sort_by(|a, b| {
+                        let ka = (
+                            a["end"].as_str().unwrap_or(""),
+                            a["filed"].as_str().unwrap_or(""),
+                        );
+                        let kb = (
+                            b["end"].as_str().unwrap_or(""),
+                            b["filed"].as_str().unwrap_or(""),
+                        );
+                        kb.cmp(&ka)
+                    });
+                    // Deduplicate by (start, end, fp) keeping latest filing
+                    let mut seen = BTreeSet::new();
+                    for item in candidates {
+                        let start = item["start"].as_str().unwrap_or("").to_owned();
+                        let end = item["end"].as_str().unwrap_or("").to_owned();
+                        let fp = item["fp"].as_str().unwrap_or("").to_owned();
+                        if !seen.insert((start.clone(), end.clone(), fp.clone())) {
+                            continue;
+                        }
+                        found_for_field.push(json!({
+                            "field": field,
+                            "tag": tag,
+                            "taxonomy": taxonomy,
+                            "unit": unit,
+                            "form": item["form"],
+                            "fy": item["fy"],
+                            "fp": fp,
+                            "start": item["start"],
+                            "end": end,
+                            "filed": item["filed"],
+                            "accession": item["accn"],
+                            "val": item["val"],
+                        }));
+                        if found_for_field.len() >= periods {
+                            break;
+                        }
+                    }
+                    if !found_for_field.is_empty() {
+                        break;
+                    }
+                }
+                if !found_for_field.is_empty() {
+                    break;
+                }
+            }
+            if !found_for_field.is_empty() {
+                break;
+            }
+        }
+        rows.extend(found_for_field);
+    }
+    rows
+}
+
+async fn fetch_company_facts_context(
+    sources: &Sources,
+    epoch: u64,
+    symbol: &str,
+    group: FactGroup,
+    custom_concepts: &[String],
+    periods: usize,
+    cutoff: NaiveDate,
+) -> Result<Value> {
+    const HOST: &str = "data.sec.gov";
+    let http = sec_http_client(sources)?;
+    let cik = resolve_cik(&http, sources, epoch, symbol).await?;
+    let key = format!("sec/facts-raw/{symbol}");
+    let _guard = sources.warehouse.lock(&key).await;
+    let req = http.get(format!(
+        "https://{HOST}/api/xbrl/companyfacts/CIK{cik:010}.json"
+    ));
+    let (body, _stamp) = sources
+        .download(epoch, HOST, req, &Stamp::default(), 3600, 24 * 1024 * 1024)
+        .await
+        .map_err(|e| {
+            if e.starts_with("sec.") {
+                e
+            } else {
+                format!("{symbol} SEC · {e}")
+            }
+        })?;
+    let data = body.ok_or("error.secMissing")?;
+    let custom = custom_concepts.to_vec();
+    let rows = tokio::task::spawn_blocking(move || {
+        extract_company_facts(&data, group, &custom, periods, cutoff)
+    })
+    .await
+    .map_err(|_| "error.secParse")?;
+    let as_of = rows
+        .iter()
+        .filter_map(|r| r["filed"].as_str())
+        .max()
+        .unwrap_or("")
+        .to_owned();
+    Ok(json!({
+        "symbol": symbol,
+        "cik": cik,
+        "asOf": as_of,
+        "rows": rows,
+    }))
+}
+
+fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(rest[..end].trim())
+}
+
+fn xml_nested_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let block = xml_tag(xml, tag)?;
+    xml_tag(block, "value").or(Some(block))
+}
+
+fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(end) = after.find(&close) else {
+            break;
+        };
+        out.push(&after[..end]);
+        rest = &after[end + close.len()..];
+    }
+    out
+}
+
+pub(crate) fn parse_form4_xml(xml: &str) -> Vec<Value> {
+    let owner_block = xml_tag(xml, "reportingOwner").unwrap_or("");
+    let insider_name = xml_tag(owner_block, "rptOwnerName").unwrap_or("Unknown");
+    let insider_title = xml_tag(owner_block, "officerTitle").unwrap_or("");
+    let is_director = matches!(
+        xml_tag(owner_block, "isDirector").unwrap_or("0"),
+        "1" | "true" | "True"
+    );
+    let is_officer = matches!(
+        xml_tag(owner_block, "isOfficer").unwrap_or("0"),
+        "1" | "true" | "True"
+    );
+
+    let mut out = Vec::new();
+    for block in xml_blocks(xml, "nonDerivativeTransaction") {
+        let tx_date = xml_nested_value(block, "transactionDate").unwrap_or("");
+        if date(tx_date).is_none() {
+            continue;
+        }
+        let code = xml_tag(block, "transactionCode").unwrap_or("");
+        let Some(shares) = xml_nested_value(block, "transactionShares")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            continue;
+        };
+        let price = xml_nested_value(block, "transactionPricePerShare")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let ad = xml_nested_value(block, "transactionAcquiredDisposedCode").unwrap_or("");
+        let shares_after = xml_nested_value(block, "sharesOwnedFollowingTransaction")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        out.push(json!({
+            "transaction_date": tx_date,
+            "insider_name": insider_name,
+            "insider_title": insider_title,
+            "is_director": is_director,
+            "is_officer": is_officer,
+            "transaction_code": code,
+            "shares": shares,
+            "price": price,
+            "acquired_disposed": ad,
+            "shares_after": shares_after,
+        }));
+    }
+    out
+}
+
+fn strip_xslt_prefix(doc: &str) -> &str {
+    // Submissions primaryDocument for Form 4 often has "xslF345X05/form4.xml".
+    match doc.rsplit_once('/') {
+        Some((_, filename)) if filename.to_ascii_lowercase().ends_with(".xml") => filename,
+        _ => doc,
+    }
+}
+
+async fn fetch_insider_trades(
+    sources: &Sources,
+    epoch: u64,
+    symbol: &str,
+    cutoff: NaiveDate,
+    limit: usize,
+) -> Result<Value> {
+    let http = sec_http_client(sources)?;
+    let cik = resolve_cik(&http, sources, epoch, symbol).await?;
+    sync_submissions(&http, sources, epoch, cik, symbol).await?;
+    let cutoff_s = cutoff.to_string();
+
+    // Find up to 10 most recent Form 4 filings not yet parsed into _sec_insiders
+    let pending: Vec<(String, String, String)> = sources.warehouse.with(|db| {
+        let mut stmt = db.prepare(
+            "SELECT s.accession, s.filed_date, s.primary_document
+             FROM _sec_submissions s
+             WHERE s.symbol=?1 AND s.form='4' AND s.filed_date<=?2
+               AND NOT EXISTS(SELECT 1 FROM _sec_insiders i WHERE i.symbol=s.symbol AND i.accession=s.accession)
+             ORDER BY s.filed_date DESC, s.accession DESC
+             LIMIT 10",
+        )?;
+        let rows = stmt.query_map(params![symbol, cutoff_s], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        rows.collect()
+    })?;
+
+    for (accn, filed_date, primary_doc) in pending {
+        let raw_xml_name = strip_xslt_prefix(&primary_doc);
+        if !raw_xml_name.to_ascii_lowercase().ends_with(".xml") {
+            continue;
+        }
+        let clean_accn = accn.replace('-', "");
+        let url =
+            format!("https://www.sec.gov/Archives/edgar/data/{cik}/{clean_accn}/{raw_xml_name}");
+        let Ok((Some(xml), stamp)) = sources
+            .download_text(
+                epoch,
+                "www.sec.gov",
+                http.get(url),
+                &Stamp::default(),
+                86400,
+                1_000_000,
+            )
+            .await
+        else {
+            continue;
+        };
+        let txs = parse_form4_xml(&xml);
+        sources.access(epoch)?;
+        sources.warehouse.with(|db| {
+            let tx = db.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO _sec_insiders(
+                       symbol,accession,seq,filed_date,transaction_date,insider_name,insider_title,
+                       is_director,is_officer,transaction_code,shares,price,acquired_disposed,shares_after,observed_at
+                     ) VALUES(
+                       :symbol,:accession,:seq,:filed_date,:transaction_date,:insider_name,:insider_title,
+                       :is_director,:is_officer,:transaction_code,:shares,:price,:acquired_disposed,:shares_after,:observed_at
+                     )",
+                )?;
+                for (seq, item) in txs.iter().enumerate() {
+                    stmt.execute(named_params! {
+                        ":symbol": symbol,
+                        ":accession": accn,
+                        ":seq": seq as i64,
+                        ":filed_date": filed_date,
+                        ":transaction_date": item["transaction_date"].as_str().unwrap_or(""),
+                        ":insider_name": item["insider_name"].as_str().unwrap_or(""),
+                        ":insider_title": item["insider_title"].as_str().unwrap_or(""),
+                        ":is_director": item["is_director"].as_bool().unwrap_or(false) as i64,
+                        ":is_officer": item["is_officer"].as_bool().unwrap_or(false) as i64,
+                        ":transaction_code": item["transaction_code"].as_str().unwrap_or(""),
+                        ":shares": item["shares"].as_f64().unwrap_or(0.0),
+                        ":price": item["price"].as_f64(),
+                        ":acquired_disposed": item["acquired_disposed"].as_str().unwrap_or(""),
+                        ":shares_after": item["shares_after"].as_f64(),
+                        ":observed_at": stamp.observed,
+                    })?;
+                }
+            }
+            tx.commit()
+        })?;
+    }
+
+    sources.warehouse.with(|db| {
+        let mut stmt = db.prepare(
+            "SELECT symbol,accession,filed_date,transaction_date,insider_name,insider_title,
+                    is_director,is_officer,transaction_code,shares,price,acquired_disposed,shares_after
+             FROM _sec_insiders
+             WHERE symbol=?1 AND filed_date<=?2
+             ORDER BY filed_date DESC, transaction_date DESC, seq ASC
+             LIMIT ?3",
+        )?;
+        let rows: Vec<Value> = stmt
+            .query_map(params![symbol, cutoff_s, limit as i64], |r| {
+                let shares: f64 = r.get("shares")?;
+                let price: Option<f64> = r.get("price")?;
+                let total_value = price.map(|p| ((shares * p) * 100.0).round() / 100.0);
+                Ok(json!({
+                    "symbol": r.get::<_, String>("symbol")?,
+                    "accession": r.get::<_, String>("accession")?,
+                    "filed_date": r.get::<_, String>("filed_date")?,
+                    "transaction_date": r.get::<_, String>("transaction_date")?,
+                    "insider_name": r.get::<_, String>("insider_name")?,
+                    "insider_title": r.get::<_, String>("insider_title")?,
+                    "is_director": r.get::<_, i64>("is_director")? != 0,
+                    "is_officer": r.get::<_, i64>("is_officer")? != 0,
+                    "transaction_code": r.get::<_, String>("transaction_code")?,
+                    "shares": shares,
+                    "price": price,
+                    "total_value": total_value,
+                    "acquired_disposed": r.get::<_, String>("acquired_disposed")?,
+                    "shares_after": r.get::<_, Option<f64>>("shares_after")?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let as_of = rows
+            .first()
+            .and_then(|r| r["filed_date"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        Ok(json!({"asOf": as_of, "rows": rows}))
     })
 }
 
@@ -900,6 +1832,93 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+    }
+
+    #[test]
+    fn parses_submissions_extracts_company_facts_and_parses_form4_xml() {
+        let manifest = json!({
+            "filings": {
+                "recent": {
+                    "accessionNumber": ["0001045810-26-000010", "0001045810-26-000011"],
+                    "form": ["10-Q", "4"],
+                    "filingDate": ["2026-08-26", "2026-08-28"],
+                    "reportDate": ["2026-07-26", "2026-08-26"],
+                    "primaryDocument": ["nvda-20260726.htm", "xslF345X05/form4.xml"],
+                    "items": [[], []],
+                    "primaryDocDescription": ["10-Q", "FORM 4"]
+                }
+            }
+        });
+        let rows = parse_submissions_json("NVDA", NVDA, &manifest, "2026-08-29T00:00:00Z").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["form"], "10-Q");
+        assert!(rows[0]["doc_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/1045810/000104581026000010/nvda-20260726.htm"));
+        assert_eq!(strip_xslt_prefix("xslF345X05/form4.xml"), "form4.xml");
+        assert_eq!(strip_xslt_prefix("form4.xml"), "form4.xml");
+
+        // Extract facts from fixture with cutoff filtering and custom concept
+        let raw = facts();
+        let extracted = extract_company_facts(
+            &raw["1045810"],
+            FactGroup::Income,
+            &[],
+            4,
+            date("2026-10-10").unwrap(),
+        );
+        assert!(extracted.iter().any(|r| r["field"] == "revenue"));
+        assert!(extracted.iter().any(|r| r["field"] == "gross_profit"));
+        assert!(extracted
+            .iter()
+            .all(|r| r["filed"].as_str().unwrap() <= "2026-10-10"));
+        let custom = extract_company_facts(
+            &raw["1045810"],
+            FactGroup::All,
+            &["GrossProfit".into()],
+            2,
+            date("2026-10-10").unwrap(),
+        );
+        assert!(!custom.is_empty());
+        assert!(custom.iter().all(|r| r["tag"] == "GrossProfit"));
+
+        // Parse Form 4 XML
+        let xml = r#"<ownershipDocument>
+            <reportingOwner>
+                <reportingOwnerId><rptOwnerName>Huang Jen Hsun</rptOwnerName></reportingOwnerId>
+                <reportingOwnerRelationship>
+                    <isDirector>1</isDirector>
+                    <isOfficer>1</isOfficer>
+                    <officerTitle>President and CEO</officerTitle>
+                </reportingOwnerRelationship>
+            </reportingOwner>
+            <nonDerivativeTable>
+                <nonDerivativeTransaction>
+                    <transactionDate><value>2026-08-25</value></transactionDate>
+                    <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+                    <transactionAmounts>
+                        <transactionShares><value>120000</value></transactionShares>
+                        <transactionPricePerShare><value>130.25</value></transactionPricePerShare>
+                        <transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode>
+                    </transactionAmounts>
+                    <postTransactionAmounts>
+                        <sharesOwnedFollowingTransaction><value>75000000</value></sharesOwnedFollowingTransaction>
+                    </postTransactionAmounts>
+                </nonDerivativeTransaction>
+            </nonDerivativeTable>
+        </ownershipDocument>"#;
+        let txs = parse_form4_xml(xml);
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0]["insider_name"], "Huang Jen Hsun");
+        assert_eq!(txs[0]["insider_title"], "President and CEO");
+        assert_eq!(txs[0]["is_director"], true);
+        assert_eq!(txs[0]["is_officer"], true);
+        assert_eq!(txs[0]["transaction_code"], "S");
+        assert_eq!(txs[0]["shares"], 120000.0);
+        assert_eq!(txs[0]["price"], 130.25);
+        assert_eq!(txs[0]["acquired_disposed"], "D");
+        assert_eq!(txs[0]["shares_after"], 75000000.0);
     }
     #[tokio::test]
     #[ignore = "SEC Company Facts, public financial statements"]

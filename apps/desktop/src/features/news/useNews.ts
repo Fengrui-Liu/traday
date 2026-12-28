@@ -1,4 +1,4 @@
-import { getNewsStatus, fetchNewsBatch, saveNewsItem, saveNewsFeeds, setFinnhubKey } from "../../lib/ipc/news"
+import { getNewsStatus, fetchNewsBatch, saveNewsItem, saveNewsFeeds } from "../../lib/ipc/news"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { parseSymbolsInput, type CustomFeed, type NewsBatch, type NewsStatus, type NewsStory } from "./types"
 
@@ -92,11 +92,6 @@ export function useNews(epoch: number, defaultSymbols: string[]) {
     return saved
   }
 
-  async function updateFinnhubKey(key: string | null) {
-    await setFinnhubKey(key)
-    await refreshStatus()
-  }
-
   function quoteStory(story: NewsStory) {
     setQuoted((old) => (old.some((s) => s.id === story.id) ? old : [story, ...old].slice(0, 3)))
   }
@@ -129,7 +124,6 @@ export function useNews(epoch: number, defaultSymbols: string[]) {
     refreshFeed,
     toggleSave,
     updateFeeds,
-    updateFinnhubKey,
   }
 }
 
