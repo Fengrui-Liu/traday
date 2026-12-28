@@ -1131,12 +1131,16 @@ pub fn save_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
     }))
 }
 
+fn localized_error(key: &str, params: Value) -> String {
+    json!({"key": key, "params": params}).to_string()
+}
+
 pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
     let id = batch_id.trim();
     if id.is_empty() {
-        return Err("缺少财报批次编号".into());
+        return Err("error.financialsBatchRequired".into());
     }
-    warehouse.with(|db| {
+    warehouse.with(|db| -> rusqlite::Result<Result<Value>> {
         let tx = db.transaction()?;
         let row: Option<(String, i64)> = tx
             .query_row(
@@ -1146,18 +1150,20 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
             )
             .optional()?;
         let Some((snap_str, undone)) = row else {
-            return Err(rusqlite::Error::ToSqlConversionFailure(
-                "未找到该财报写入批次".into(),
-            ));
+            return Ok(Err("error.financialsBatchNotFound".into()));
         };
         if undone != 0 {
-            return Err(rusqlite::Error::ToSqlConversionFailure(
-                "该批次已撤销，无需重复操作".into(),
-            ));
+            return Ok(Err("error.financialsBatchAlreadyUndone".into()));
         }
-        let snapshot: BatchSnapshot = serde_json::from_str(&snap_str).map_err(|e| {
-            rusqlite::Error::ToSqlConversionFailure(format!("批次快照损坏：{e}").into())
-        })?;
+        let snapshot: BatchSnapshot = match serde_json::from_str(&snap_str) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(Err(localized_error(
+                    "error.financialsBatchSnapshotCorrupt",
+                    json!({"detail": e.to_string()}),
+                )));
+            }
+        };
 
         // Fail closed if any row or metric written by this batch has since been
         // overwritten (or removed) by another batch, preventing out-of-order
@@ -1199,13 +1205,15 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
                 .optional()?
             };
             if current_batch.as_deref() != Some(id) {
-                return Err(rusqlite::Error::ToSqlConversionFailure(
-                    format!(
-                        "{} FY{} {} ({}) 已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次",
-                        key.symbol, key.fiscal_year, key.fiscal_period, key.basis
-                    )
-                    .into(),
-                ));
+                return Ok(Err(localized_error(
+                    "error.financialsRowOverwritten",
+                    json!({
+                        "symbol": key.symbol,
+                        "year": key.fiscal_year,
+                        "period": key.fiscal_period,
+                        "basis": key.basis,
+                    }),
+                )));
             }
         }
 
@@ -1254,13 +1262,15 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
                 .optional()?
             };
             if current_batch.as_deref() != Some(id) {
-                return Err(rusqlite::Error::ToSqlConversionFailure(
-                    format!(
-                        "{} FY{} {} 指标 {} 已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次",
-                        key.symbol, key.fiscal_year, key.fiscal_period, key.metric_key
-                    )
-                    .into(),
-                ));
+                return Ok(Err(localized_error(
+                    "error.financialsMetricOverwritten",
+                    json!({
+                        "symbol": key.symbol,
+                        "year": key.fiscal_year,
+                        "period": key.fiscal_period,
+                        "metric": key.metric_key,
+                    }),
+                )));
             }
         }
 
@@ -1271,9 +1281,7 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
         )?;
         // Backwards-compatibility guard for legacy snapshots written before `written_*` keys were stored.
         if deleted_rows == 0 && deleted_metrics == 0 {
-            return Err(rusqlite::Error::ToSqlConversionFailure(
-                "该批次写入的记录已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次".into(),
-            ));
+            return Ok(Err("error.financialsBatchOverwritten".into()));
         }
         for prior in &snapshot.prior_financials {
             upsert_financial(&tx, prior)?;
@@ -1286,15 +1294,15 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
             [id],
         )?;
         tx.commit()?;
-        Ok(json!({
+        Ok(Ok(json!({
             "undone": true,
             "batchId": id,
             "removedRows": deleted_rows,
             "removedMetrics": deleted_metrics,
             "restoredRows": snapshot.prior_financials.len(),
             "restoredMetrics": snapshot.prior_metrics.len(),
-        }))
-    })
+        })))
+    })?
 }
 
 fn read_one_financial(
@@ -1965,10 +1973,16 @@ mod tests {
             .unwrap()
             .to_owned();
 
-        // Out-of-order undo of B (update) and A (insert) must fail closed and preserve C intact.
+        // Out-of-order undo of B (update) and A (insert) must fail closed with localized error payloads and preserve C intact.
         for stale_id in [&batch_b, &batch_a] {
             let err = undo_batch(&w, stale_id).unwrap_err();
-            assert!(err.contains("覆盖"), "{err}");
+            let parsed: Value = serde_json::from_str(&err)
+                .unwrap_or_else(|_| panic!("expected localized JSON error, got: {err}"));
+            assert_eq!(parsed["key"], "error.financialsRowOverwritten");
+            assert_eq!(parsed["params"]["symbol"], "NVDA");
+            assert_eq!(parsed["params"]["year"], 2027);
+            assert_eq!(parsed["params"]["period"], "Q2");
+            assert_eq!(parsed["params"]["basis"], "GAAP");
             let current = query_stored(
                 &w,
                 &["NVDA".into()],
@@ -2014,10 +2028,117 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(undo_batch(&w, &batch_b).unwrap_err().contains("覆盖"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&undo_batch(&w, &batch_b).unwrap_err()).unwrap()["key"],
+            "error.financialsRowOverwritten"
+        );
+        // Legacy insert snapshot (no prior_financials/prior_metrics and no written_* keys) triggers batch-level fallback key.
+        let batch_legacy_err = {
+            let w2 = Warehouse::temporary();
+            let first = save_batch(
+                &w2,
+                json!({
+                    "records": [{
+                        "symbol": "AAPL",
+                        "fiscalYear": 2026,
+                        "fiscalPeriod": "Q1",
+                        "periodEnd": "2025-12-27",
+                        "filedDate": "2026-01-30",
+                        "amountUnit": "millions",
+                        "revenue": 124_000,
+                        "sourceType": "sec_filing",
+                        "notes": "legacy batch 1"
+                    }]
+                }),
+                "codex",
+            )
+            .unwrap()["batchId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            save_batch(
+                &w2,
+                json!({
+                    "records": [{
+                        "symbol": "AAPL",
+                        "fiscalYear": 2026,
+                        "fiscalPeriod": "Q1",
+                        "periodEnd": "2025-12-27",
+                        "filedDate": "2026-01-30",
+                        "amountUnit": "millions",
+                        "revenue": 125_000,
+                        "sourceType": "sec_filing",
+                        "notes": "legacy batch 2"
+                    }]
+                }),
+                "codex",
+            )
+            .unwrap();
+            w2.with(|db| {
+                db.execute(
+                    "UPDATE _financial_batches SET snapshot=?1 WHERE batch_id=?2",
+                    params![r#"{"prior_financials":[],"prior_metrics":[]}"#, &first],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let legacy_err = undo_batch(&w2, &first).unwrap_err();
+            w2.with(|db| {
+                db.execute(
+                    r#"UPDATE _financial_batches SET snapshot='{"prior_financials":"bad"}' WHERE batch_id=?1"#,
+                    [&first],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let corrupt_err: Value =
+                serde_json::from_str(&undo_batch(&w2, &first).unwrap_err()).unwrap();
+            assert_eq!(corrupt_err["key"], "error.financialsBatchSnapshotCorrupt");
+            assert!(corrupt_err["params"]["detail"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()));
+            legacy_err
+        };
+        assert_eq!(batch_legacy_err, "error.financialsBatchOverwritten");
 
-        // Disjoint batch D can still be undone cleanly at any time.
+        // Metric-only overwrite returns the localized metric overwrite error key.
+        w.with(|db| {
+            db.execute(
+                "UPDATE _company_financial_metrics SET batch_id='newer_metric_batch' WHERE batch_id=?1",
+                [&batch_c],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let metric_err: Value =
+            serde_json::from_str(&undo_batch(&w, &batch_c).unwrap_err()).unwrap();
+        assert_eq!(metric_err["key"], "error.financialsMetricOverwritten");
+        assert_eq!(metric_err["params"]["metric"], "data_center_revenue");
+        w.with(|db| {
+            db.execute(
+                "UPDATE _company_financial_metrics SET batch_id=?1 WHERE batch_id='newer_metric_batch'",
+                [&batch_c],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Standard undo error paths also return clean i18n keys without SQLite prefixes.
+        assert_eq!(
+            undo_batch(&w, "   ").unwrap_err(),
+            "error.financialsBatchRequired"
+        );
+        assert_eq!(
+            undo_batch(&w, "missing_batch_id").unwrap_err(),
+            "error.financialsBatchNotFound"
+        );
+
+        // Disjoint batch D can still be undone cleanly at any time, and repeating returns already-undone key.
         assert_eq!(undo_batch(&w, &batch_d).unwrap()["undone"], true);
+        assert_eq!(
+            undo_batch(&w, &batch_d).unwrap_err(),
+            "error.financialsBatchAlreadyUndone"
+        );
 
         // Undoing in reverse order C -> B -> A succeeds and restores each prior revision cleanly.
         assert_eq!(undo_batch(&w, &batch_c).unwrap()["restoredRows"], 1);

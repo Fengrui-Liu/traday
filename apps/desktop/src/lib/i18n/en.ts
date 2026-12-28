@@ -32,6 +32,16 @@ export const en: Record<keyof TranslationDict, string> = {
   "error.secCatalog": "The SEC submissions directory is missing.",
   "error.secParse": "Could not parse the financial report.",
   "error.secClient": "Check the SEC client identifier.",
+  "error.financialsBatchRequired": "Missing financials batch ID.",
+  "error.financialsBatchNotFound": "Financials batch not found.",
+  "error.financialsBatchAlreadyUndone": "This financials batch has already been undone.",
+  "error.financialsBatchSnapshotCorrupt": "Batch snapshot is corrupted: {{detail}}",
+  "error.financialsRowOverwritten":
+    "{{symbol}} FY{{year}} {{period}} ({{basis}}) was overwritten by a newer batch and cannot be undone out of order; undo the newer batch first.",
+  "error.financialsMetricOverwritten":
+    "Metric {{metric}} for {{symbol}} FY{{year}} {{period}} was overwritten by a newer batch and cannot be undone out of order; undo the newer batch first.",
+  "error.financialsBatchOverwritten":
+    "Records written by this batch were overwritten by a newer batch and cannot be undone out of order; undo the newer batch first.",
   "error.file": "The connection.env file cannot be a symbolic link.",
   "ai.testOk": "Connection verified ({{detail}})",
   "error.envEndpoint":

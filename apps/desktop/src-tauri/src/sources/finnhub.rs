@@ -356,6 +356,62 @@ pub(crate) fn missing_date_ranges(
     missing
 }
 
+pub(crate) fn persist_calendar_items(
+    c: &mut rusqlite::Connection,
+    items: &[Value],
+    observed: &str,
+) -> rusqlite::Result<usize> {
+    let tx = c.transaction()?;
+    let mut written = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO earnings_calendar(
+               symbol,report_date,hour,quarter,year,
+               eps_estimate,eps_actual,revenue_estimate,revenue_actual,observed_at
+             ) VALUES(
+               :symbol,:report_date,:hour,:quarter,:year,
+               :eps_estimate,:eps_actual,:revenue_estimate,:revenue_actual,:observed_at
+             )
+             ON CONFLICT(symbol,report_date) DO UPDATE SET
+               hour=excluded.hour, quarter=excluded.quarter, year=excluded.year,
+               eps_estimate=excluded.eps_estimate, eps_actual=excluded.eps_actual,
+               revenue_estimate=excluded.revenue_estimate, revenue_actual=excluded.revenue_actual,
+               observed_at=excluded.observed_at",
+        )?;
+        for item in items {
+            let Some(sym) = item["symbol"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(date) = item["date"]
+                .as_str()
+                .filter(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+            else {
+                continue;
+            };
+            let hour = item["hour"].as_str().unwrap_or("").trim();
+            stmt.execute(named_params! {
+                ":symbol": sym.to_ascii_uppercase(),
+                ":report_date": date,
+                ":hour": hour,
+                ":quarter": item["quarter"].as_i64(),
+                ":year": item["year"].as_i64(),
+                ":eps_estimate": num(&item["epsEstimate"]),
+                ":eps_actual": num(&item["epsActual"]),
+                ":revenue_estimate": num(&item["revenueEstimate"]),
+                ":revenue_actual": num(&item["revenueActual"]),
+                ":observed_at": observed,
+            })?;
+            written += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(written)
+}
+
 async fn sync_calendar(
     sources: &Sources,
     token: &str,
@@ -399,6 +455,7 @@ async fn sync_calendar(
     let missing = missing_date_ranges(from, to, &covered);
     if !missing.is_empty() {
         let mut last_updated: Option<crate::warehouse::Stamp> = None;
+        let mut all_persisted = true;
         for (gap_from, gap_to) in missing {
             let mut url =
                 format!("https://{HOST}/api/v1/calendar/earnings?from={gap_from}&to={gap_to}");
@@ -426,72 +483,29 @@ async fn sync_calendar(
                     .clone();
                 sources.access(epoch)?;
                 let observed = updated.observed.clone();
-                w.with_blocking(move |c| {
-                    let tx = c.transaction()?;
-                    {
-                        let mut stmt = tx.prepare(
-                            "INSERT INTO earnings_calendar(
-                               symbol,report_date,hour,quarter,year,
-                               eps_estimate,eps_actual,revenue_estimate,revenue_actual,observed_at
-                             ) VALUES(
-                               :symbol,:report_date,:hour,:quarter,:year,
-                               :eps_estimate,:eps_actual,:revenue_estimate,:revenue_actual,:observed_at
-                             )
-                             ON CONFLICT(symbol,report_date) DO UPDATE SET
-                               hour=excluded.hour, quarter=excluded.quarter, year=excluded.year,
-                               eps_estimate=excluded.eps_estimate, eps_actual=excluded.eps_actual,
-                               revenue_estimate=excluded.revenue_estimate, revenue_actual=excluded.revenue_actual,
-                               observed_at=excluded.observed_at",
-                        )?;
-                        for item in items.iter().take(500) {
-                            let Some(sym) = item["symbol"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            else {
-                                continue;
-                            };
-                            let Some(date) = item["date"]
-                                .as_str()
-                                .filter(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
-                            else {
-                                continue;
-                            };
-                            let hour = item["hour"].as_str().unwrap_or("").trim();
-                            stmt.execute(named_params! {
-                                ":symbol": sym.to_ascii_uppercase(),
-                                ":report_date": date,
-                                ":hour": hour,
-                                ":quarter": item["quarter"].as_i64(),
-                                ":year": item["year"].as_i64(),
-                                ":eps_estimate": num(&item["epsEstimate"]),
-                                ":eps_actual": num(&item["epsActual"]),
-                                ":revenue_estimate": num(&item["revenueEstimate"]),
-                                ":revenue_actual": num(&item["revenueActual"]),
-                                ":observed_at": &observed,
-                            })?;
-                        }
-                    }
-                    tx.commit()
-                })
-                .await?;
+                w.with_blocking(move |c| persist_calendar_items(c, &items, &observed))
+                    .await?;
+            } else {
+                all_persisted = false;
             }
             last_updated = Some(updated);
         }
-        if let Some(mut cov_stamp) = last_updated {
-            // Merge contiguous/overlapping coverage bounds; replace if disjoint.
-            let (merged_from, merged_to) = match own_fresh_span {
-                Some((s, e))
-                    if s.pred_opt().is_none_or(|p| to >= p)
-                        && e.succ_opt().is_none_or(|n| from <= n) =>
-                {
-                    (s.min(from), e.max(to))
-                }
-                _ => (from, to),
-            };
-            cov_stamp.etag = Some(format!("{merged_from}..{merged_to}"));
-            cov_stamp.modified = None;
-            w.with(|c| cov_stamp.save(c, &cov_key))?;
+        if all_persisted {
+            if let Some(mut cov_stamp) = last_updated {
+                // Merge contiguous/overlapping coverage bounds; replace if disjoint.
+                let (merged_from, merged_to) = match own_fresh_span {
+                    Some((s, e))
+                        if s.pred_opt().is_none_or(|p| to >= p)
+                            && e.succ_opt().is_none_or(|n| from <= n) =>
+                    {
+                        (s.min(from), e.max(to))
+                    }
+                    _ => (from, to),
+                };
+                cov_stamp.etag = Some(format!("{merged_from}..{merged_to}"));
+                cov_stamp.modified = None;
+                w.with(|c| cov_stamp.save(c, &cov_key))?;
+            }
         }
     }
     w.with(|c| {
@@ -729,6 +743,75 @@ mod tests {
             .unwrap();
         assert_eq!(res["rows"].as_array().unwrap().len(), 1);
         assert_eq!(res["rows"][0]["symbol"], "NVDA");
+        assert_eq!(
+            sources
+                .warehouse
+                .requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn persists_all_calendar_items_beyond_500_for_subsequent_symbol_queries() {
+        let sources = Sources::default();
+        sources
+            .news
+            .set_session_key(Some("test_token_123456".into()))
+            .unwrap();
+        let mut items: Vec<Value> = (0..649)
+            .map(|i| {
+                json!({
+                    "symbol": format!("SYM{i:04}"),
+                    "date": "2026-11-15",
+                    "hour": "bmo",
+                    "quarter": 3,
+                    "year": 2026,
+                    "epsEstimate": 1.25
+                })
+            })
+            .collect();
+        items.push(json!({
+            "symbol": "nvda",
+            "date": "2026-11-20",
+            "hour": "amc",
+            "quarter": 3,
+            "year": 2027,
+            "epsEstimate": 0.92,
+            "revenueEstimate": 38_000_000_000.0
+        }));
+
+        let written = sources
+            .warehouse
+            .with(|c| {
+                let count = persist_calendar_items(c, &items, "2026-11-10T00:00:00Z")?;
+                crate::warehouse::Stamp {
+                    observed: "2026-11-10T00:00:00Z".into(),
+                    next_check: Utc::now().timestamp() + CALENDAR_TTL,
+                    etag: Some("2026-11-01..2026-11-30".into()),
+                    modified: None,
+                }
+                .save(c, "finnhub/calendar-cov/*")?;
+                Ok(count)
+            })
+            .unwrap();
+        assert_eq!(written, 650);
+
+        // Tail item beyond index 500 must be preserved and served under wildcard coverage.
+        let res = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "earnings_calendar",
+                json!({"connection": "finnhub", "symbol": "NVDA", "from": "2026-11-01", "to": "2026-11-30"}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        let rows = res["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["symbol"], "NVDA");
+        assert_eq!(rows[0]["eps_estimate"], 0.92);
         assert_eq!(
             sources
                 .warehouse

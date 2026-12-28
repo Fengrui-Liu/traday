@@ -30,6 +30,15 @@ export const zhCN = {
   "error.secCatalog": "缺少 SEC 申报目录",
   "error.secParse": "财报解析中断",
   "error.secClient": "无法创建 SEC 连接，请检查客户端标识",
+  "error.financialsBatchRequired": "缺少财报批次编号",
+  "error.financialsBatchNotFound": "未找到该财报写入批次",
+  "error.financialsBatchAlreadyUndone": "该批次已撤销，无需重复操作",
+  "error.financialsBatchSnapshotCorrupt": "批次快照损坏：{{detail}}",
+  "error.financialsRowOverwritten":
+    "{{symbol}} FY{{year}} {{period}} ({{basis}}) 已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次",
+  "error.financialsMetricOverwritten":
+    "{{symbol}} FY{{year}} {{period}} 指标 {{metric}} 已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次",
+  "error.financialsBatchOverwritten": "该批次写入的记录已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次",
   "error.file": "connection.env 不能是符号链接",
   "ai.testOk": "连接测试通过（{{detail}}）",
   "error.envEndpoint":
