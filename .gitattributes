@@ -1,6 +1,7 @@
-# Mark build-generated OpenUI validator bundle and lockfiles so GitHub collapses them in diffs
-# and excludes them from repository language statistics.
+# Mark build-generated OpenUI validator bundle, notices, lockfiles, and binary assets
+# so GitHub and AI code reviewers (including Codex) collapse or skip them in diffs.
 apps/desktop/src-tauri/openui/* linguist-generated=true
 apps/desktop/src-tauri/THIRD_PARTY_NOTICES.txt linguist-generated=true
 pnpm-lock.yaml linguist-generated=true
 apps/desktop/src-tauri/Cargo.lock linguist-generated=true
+apps/landing-page/src/glyphs.bin binary linguist-generated=true
