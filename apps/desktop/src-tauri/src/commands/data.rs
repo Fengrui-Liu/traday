@@ -1,0 +1,119 @@
+use super::*;
+
+#[tauri::command]
+pub(crate) fn list_tools(sources: State<Arc<sources::Sources>>) -> Value {
+    sources.catalog()
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SchemaModel {
+    provider: String,
+    http_id: Option<String>,
+}
+#[tauri::command]
+pub(crate) async fn connect_table(
+    state: State<'_, store::Store>,
+    sources: State<'_, Arc<sources::Sources>>,
+    epoch: u64,
+    input: sources::Endpoint,
+    dir: State<'_, PathBuf>,
+    connections: State<'_, model::Connections>,
+    model: Option<SchemaModel>,
+) -> Result<Value> {
+    let designer = if let Some(SchemaModel { provider, http_id }) = model {
+        if !matches!(
+            provider.as_str(),
+            "codex" | "claude" | "antigravity" | "http"
+        ) {
+            return Err("请选择可用的模型".into());
+        }
+        let endpoint = if provider == "http" {
+            Some(connections.select(&dir, http_id.as_deref())?)
+        } else {
+            None
+        };
+        Some(model::Designer { provider, endpoint })
+    } else {
+        None
+    };
+    sources.connect_with(&state, epoch, input, designer).await
+}
+#[tauri::command]
+pub(crate) async fn connect_mcp(
+    state: State<'_, store::Store>,
+    sources: State<'_, Arc<sources::Sources>>,
+    epoch: u64,
+    input: sources::McpInput,
+) -> Result<Value> {
+    sources.connect_mcp(&state, epoch, input).await
+}
+#[tauri::command]
+pub(crate) async fn refresh_mcp(
+    state: State<'_, store::Store>,
+    sources: State<'_, Arc<sources::Sources>>,
+    epoch: u64,
+    id: String,
+) -> Result<Value> {
+    sources.refresh_mcp(&state, epoch, id).await
+}
+#[tauri::command]
+pub(crate) fn authorize_mcp(
+    state: State<store::Store>,
+    sources: State<Arc<sources::Sources>>,
+    epoch: u64,
+    id: String,
+    names: Vec<String>,
+) -> Result<Value> {
+    sources.authorize_mcp(&state, epoch, &id, names)
+}
+#[tauri::command]
+pub(crate) fn set_source(
+    state: State<store::Store>,
+    sources: State<Arc<sources::Sources>>,
+    epoch: u64,
+    id: String,
+    enabled: Option<bool>,
+) -> Result<Value> {
+    sources.set_source(&state, epoch, id, enabled)
+}
+#[tauri::command]
+pub(crate) async fn query_data(
+    sources: State<'_, Arc<sources::Sources>>,
+    request: InterpreterRequest,
+    script: Option<scripts::Script>,
+    query_id: Option<uuid::Uuid>,
+    date: String,
+    epoch: u64,
+) -> Result<Value> {
+    if let Some(script) = script {
+        let id = query_id.ok_or("缺少计算请求标识")?;
+        let cancel = sources.scripts.register(id)?;
+        let result = tokio::select! {
+            biased;
+            _=cancel=>Err("本地计算已取消".into()),
+            result=scripts::query(&sources, script, request, &date, epoch)=>result,
+        };
+        sources.scripts.cancel(id);
+        return result;
+    }
+    sources
+        .run(
+            Caller::Dashboard,
+            &request.name,
+            request.arguments,
+            &date,
+            epoch,
+        )
+        .await
+}
+#[tauri::command]
+pub(crate) fn cancel_query(sources: State<Arc<sources::Sources>>, query_id: uuid::Uuid) {
+    sources.scripts.cancel(query_id)
+}
+#[tauri::command]
+pub(crate) fn undo_financials_batch(
+    sources: State<Arc<sources::Sources>>,
+    batch_id: String,
+) -> Result<Value> {
+    crate::financials::undo_batch(&sources.warehouse, &batch_id)
+}

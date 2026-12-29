@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  pnpm_config_verify_deps_before_run: warn
+
+jobs:
+  desktop-frontend:
+    name: Desktop Frontend (Vitest + TypeScript + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+      - name: Install desktop dependencies
+        run: pnpm --filter traday-desktop install --frozen-lockfile
+      - name: Check scripts, hooks, links, and version alignment
+        run: |
+          bash -n scripts/build-app.sh
+          bash -n scripts/package-release.sh
+          bash -n .githooks/pre-commit
+          bash -n .githooks/pre-push
+          pnpm test:workspace
+          node scripts/check-links.mjs
+          node scripts/check-version.mjs "v$(node -p 'require("./apps/desktop/package.json").version')"
+      - name: Check frontend formatting
+        run: pnpm format:check
+      - name: Run desktop unit tests
+        run: pnpm test:desktop
+      - name: Build OpenUI validator, typecheck, and bundle
+        run: pnpm build:desktop
+
+  landing-page:
+    name: Landing Page (Tests + esbuild)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+      - name: Install landing page dependencies
+        run: pnpm --filter traday-landing-page install --frozen-lockfile --ignore-scripts
+      - name: Run landing page tests and production build
+        run: pnpm test:landing && pnpm build:landing
+
+  rust:
+    name: Desktop Backend (Rust on macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Generate OpenUI validator assets
+        run: |
+          pnpm --filter traday-desktop install --frozen-lockfile
+          pnpm --filter traday-desktop run build:validator
+          git diff --exit-code -- apps/desktop/src-tauri/openui
+      - name: Verify third-party notices
+        run: |
+          cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin --target x86_64-apple-darwin
+          pnpm notices:check
+      - name: Check formatting
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt -- --check
+      - name: Run Clippy
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run Rust unit & integration tests
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked

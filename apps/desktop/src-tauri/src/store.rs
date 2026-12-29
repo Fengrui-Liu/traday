@@ -1,0 +1,631 @@
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Store(pub Arc<Mutex<Connection>>);
+type Result<T> = std::result::Result<T, String>;
+fn db(err: rusqlite::Error) -> String {
+    format!("本机看板数据库错误 · {err}")
+}
+
+pub fn open(path: &std::path::Path) -> Result<Store> {
+    if path.is_symlink() {
+        return Err("系统数据库路径无效".into());
+    }
+    let connection = Connection::open(path).map_err(db)?;
+    let warehouse: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('_datasets','_sync','stock_daily','_filings'))",
+        [], |r| r.get(0)
+    ).map_err(db)?;
+    if warehouse {
+        return Err("数据仓库不能作为系统库".into());
+    }
+    connection
+        .execute_batch(include_str!("../sql/schema.sql"))
+        .map_err(db)?;
+    migrate_legacy_chats(&connection)?;
+    backfill_board_revisions(&connection)?;
+    Ok(Store(Arc::new(Mutex::new(connection))))
+}
+
+fn migrate_legacy_chats(conn: &Connection) -> Result<()> {
+    for (table, provider, col, has_title) in [
+        ("codex_chats", "codex", "thread_id", false),
+        ("agy_chats", "antigravity", "session_id", true),
+    ] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        if exists {
+            let sql = if has_title {
+                format!("INSERT OR IGNORE INTO provider_chats(chat_id,provider,scope,remote_id,title) SELECT chat_id,'{provider}',scope,{col},title FROM {table}")
+            } else {
+                format!("INSERT OR IGNORE INTO provider_chats(chat_id,provider,scope,remote_id,title) SELECT chat_id,'{provider}',scope,{col},NULL FROM {table}")
+            };
+            conn.execute(&sql, []).map_err(db)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Change {
+    pub operation_id: String,
+    pub base_revision: i64,
+    pub document: Option<Value>, // None restores the previous version (global or scoped to board_id)
+    #[serde(default)]
+    pub board_id: Option<String>,
+}
+
+fn valid_id(id: &Value) -> bool {
+    id.as_str().is_some_and(|s| Uuid::parse_str(s).is_ok())
+}
+fn label(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 80)
+}
+fn validate(doc: &Value) -> Result<()> {
+    if doc["version"] != 5 {
+        return Err("看板格式版本无效".into());
+    }
+    let boards = doc["boards"].as_array().ok_or("看板列表损坏")?;
+    if boards.is_empty() || boards.len() > 32 || doc.to_string().len() > 2_000_000 {
+        return Err("看板容量超限".into());
+    }
+    let mut ids = HashSet::new();
+    for b in boards {
+        if !valid_id(&b["id"]) || !ids.insert(&b["id"]) || !label(&b["title"]) {
+            return Err("请检查标识和标题".into());
+        }
+        if b.get("description")
+            .is_some_and(|v| v.as_str().is_none_or(|s| s.chars().count() > 240))
+        {
+            return Err("请将看板说明限制在 240 字以内".into());
+        }
+        if b.get("autoArrange")
+            .is_some_and(|value| !value.is_boolean())
+        {
+            return Err("请检查看板的自动排列设置".into());
+        }
+        let program = &b["program"];
+        let mut script_names = Vec::new();
+        if let Some(scripts) = program.get("scripts") {
+            crate::scripts::validate(scripts)?;
+            if let Some(arr) = scripts.as_array() {
+                for s in arr {
+                    if let Some(name) = s["name"].as_str() {
+                        script_names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        if b.get("blocks").is_some()
+            || b.get("compact").is_some()
+            || program["libraryId"] != "dashboard"
+            || program["libraryVersion"] != "1.2.0"
+            || !program["openUI"].as_str().is_some_and(|source| {
+                source.starts_with("root = Dashboard(") && source.len() <= 262144
+            })
+        {
+            return Err("请检查 OpenUI 看板定义和组件库版本".into());
+        }
+        let source = program["openUI"].as_str().unwrap_or_default();
+        crate::openui::validate_saved_dashboard(source, &script_names)?;
+    }
+    Ok(())
+}
+
+const MAX_HISTORY_REVISIONS: i64 = 120;
+
+fn latest_board_revision(conn: &Connection, board_id: &str) -> Result<Option<(i64, i64, String)>> {
+    conn.query_row(
+        "SELECT revision, parent, board FROM board_revisions WHERE board_id=?1 ORDER BY revision DESC LIMIT 1",
+        [board_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(db)
+}
+
+fn record_board_revisions(conn: &Connection, rev: i64, doc: &Value) -> Result<()> {
+    for board in doc["boards"].as_array().into_iter().flatten() {
+        let Some(id) = board["id"].as_str() else {
+            continue;
+        };
+        let text = board.to_string();
+        match latest_board_revision(conn, id)? {
+            None => {
+                conn.execute(
+                    "INSERT INTO board_revisions(board_id,revision,parent,board) VALUES(?1,?2,0,?3)",
+                    params![id, rev, text],
+                )
+                .map_err(db)?;
+            }
+            Some((last_rev, _, last_text)) => {
+                let same = serde_json::from_str::<Value>(&last_text)
+                    .map(|prev| prev == *board)
+                    .unwrap_or(false);
+                if !same {
+                    conn.execute(
+                        "INSERT INTO board_revisions(board_id,revision,parent,board) VALUES(?1,?2,?3,?4)",
+                        params![id, rev, last_rev, text],
+                    )
+                    .map_err(db)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sync_board_revisions_after_global_undo(conn: &Connection, rev: i64, doc: &Value) -> Result<()> {
+    for board in doc["boards"].as_array().into_iter().flatten() {
+        let Some(id) = board["id"].as_str() else {
+            continue;
+        };
+        let text = board.to_string();
+        let Some((last_rev, last_parent, last_text)) = latest_board_revision(conn, id)? else {
+            conn.execute(
+                "INSERT INTO board_revisions(board_id,revision,parent,board) VALUES(?1,?2,0,?3)",
+                params![id, rev, text],
+            )
+            .map_err(db)?;
+            continue;
+        };
+        let same = serde_json::from_str::<Value>(&last_text)
+            .map(|prev| prev == *board)
+            .unwrap_or(false);
+        if same {
+            continue;
+        }
+        // If global undo stepped back to this board's parent revision, inherit its grandparent
+        // so repeated undos keep moving backwards instead of toggling.
+        let next_parent = if last_parent > 0 {
+            let parent_row: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT parent, board FROM board_revisions WHERE board_id=?1 AND revision=?2",
+                    params![id, last_parent],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db)?;
+            if let Some((gp, p_text)) = parent_row {
+                if serde_json::from_str::<Value>(&p_text)
+                    .map(|v| v == *board)
+                    .unwrap_or(false)
+                {
+                    gp
+                } else {
+                    last_rev
+                }
+            } else {
+                last_rev
+            }
+        } else {
+            last_rev
+        };
+        conn.execute(
+            "INSERT INTO board_revisions(board_id,revision,parent,board) VALUES(?1,?2,?3,?4)",
+            params![id, rev, next_parent, text],
+        )
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
+fn backfill_board_revisions(conn: &Connection) -> Result<()> {
+    let has_rows: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM board_revisions)", [], |r| {
+            r.get(0)
+        })
+        .map_err(db)?;
+    if has_rows {
+        return Ok(());
+    }
+    let mut cursor = head(conn)?;
+    if cursor == 0 {
+        return Ok(());
+    }
+    let mut chain = Vec::new();
+    let mut steps = 0;
+    while cursor > 0 && steps < MAX_HISTORY_REVISIONS {
+        steps += 1;
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT document, parent FROM dashboard_revisions WHERE revision=?1",
+                [cursor],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        let Some((text, parent)) = row else { break };
+        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+            chain.push((cursor, doc));
+        }
+        cursor = parent;
+    }
+    chain.reverse();
+    for (rev, doc) in chain {
+        record_board_revisions(conn, rev, &doc)?;
+    }
+    Ok(())
+}
+
+fn board_undo_flags(conn: &Connection, doc: &Value) -> Result<Value> {
+    let mut flags = serde_json::Map::new();
+    for board in doc["boards"].as_array().into_iter().flatten() {
+        if let Some(id) = board["id"].as_str() {
+            let can = latest_board_revision(conn, id)?.is_some_and(|(_, parent, _)| parent > 0);
+            flags.insert(id.to_owned(), json!(can));
+        }
+    }
+    Ok(Value::Object(flags))
+}
+
+fn board_ids(v: &Value) -> Vec<&str> {
+    v["boards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["id"].as_str())
+        .collect()
+}
+
+fn structural_change(conn: &Connection, parent: i64, doc: &Value) -> Result<bool> {
+    if parent <= 0 {
+        return Ok(false);
+    }
+    let Some(prev_text): Option<String> = conn
+        .query_row(
+            "SELECT document FROM dashboard_revisions WHERE revision=?1",
+            [parent],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db)?
+    else {
+        return Ok(false);
+    };
+    let Ok(prev_doc) = serde_json::from_str::<Value>(&prev_text) else {
+        return Ok(false);
+    };
+    Ok(board_ids(doc) != board_ids(&prev_doc))
+}
+
+fn read(conn: &Connection, rev: i64) -> Result<Value> {
+    if rev == 0 {
+        return Ok(
+            json!({"revision":0,"document":null,"canUndo":false,"boardUndo":{},"structuralUndo":false}),
+        );
+    }
+    let (text, parent): (String, i64) = conn
+        .query_row(
+            "SELECT document,parent FROM dashboard_revisions WHERE revision=?1",
+            [rev],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db)?;
+    let doc: Value = serde_json::from_str(&text).map_err(|_| "看板内容损坏，未覆盖原数据")?;
+    validate(&doc)?;
+    let board_undo = board_undo_flags(conn, &doc)?;
+    let structural_undo = structural_change(conn, parent, &doc)?;
+    Ok(json!({
+        "revision": rev,
+        "document": doc,
+        "canUndo": parent > 0,
+        "boardUndo": board_undo,
+        "structuralUndo": structural_undo
+    }))
+}
+fn head(conn: &Connection) -> Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(revision),0) FROM dashboard_revisions",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(db)
+}
+impl Store {
+    pub fn data_plane(&self) -> Result<crate::sources::Config> {
+        let value: Option<String> = self
+            .0
+            .lock()
+            .map_err(|_| "数据库繁忙")?
+            .query_row("SELECT config FROM data_plane WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(db)?;
+        let config: crate::sources::Config = value
+            .map(|text| serde_json::from_str(&text).map_err(|_| "数据连接配置损坏".to_string()))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(config)
+    }
+    pub fn set_plane(&self, config: &crate::sources::Config) -> Result<()> {
+        let value = serde_json::to_string(config).map_err(|_| "无法保存连接配置")?;
+        self.0.lock().map_err(|_|"数据库繁忙")?.execute("INSERT INTO data_plane(id,config) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET config=excluded.config",[value]).map_err(db)?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn public_quotes(&self) -> Result<bool> {
+        self.0
+            .lock()
+            .map_err(|_| "数据库繁忙")?
+            .query_row("SELECT public_quotes FROM settings WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map(|v| v.unwrap_or(true))
+            .map_err(db)
+    }
+    #[cfg(test)]
+    pub fn set_public_quotes(&self, allow: bool) -> Result<()> {
+        self.0.lock().map_err(|_|"数据库繁忙")?.execute("INSERT INTO settings(id,public_quotes) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET public_quotes=excluded.public_quotes",[allow]).map_err(db)?;
+        Ok(())
+    }
+    pub fn load(&self) -> Result<Value> {
+        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        read(&conn, head(&conn)?)
+    }
+    pub fn receipt(&self, id: &str) -> Result<Option<i64>> {
+        self.0
+            .lock()
+            .map_err(|_| "数据库繁忙")?
+            .query_row(
+                "SELECT revision FROM dashboard_revisions WHERE operation=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)
+    }
+    pub fn apply(&self, change: Change) -> Result<Value> {
+        Uuid::parse_str(&change.operation_id).map_err(|_| "操作标识无效")?;
+        let mut conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let rev = head(&tx)?;
+        let existing: Option<(i64, bool)> = tx
+            .query_row(
+                "SELECT revision,undone FROM dashboard_revisions WHERE operation=?1",
+                [&change.operation_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        if let Some((written, undo)) = existing {
+            let result = read(&tx, written)?;
+            if change.base_revision != written - 1
+                || undo != change.document.is_none()
+                || change
+                    .document
+                    .as_ref()
+                    .is_some_and(|v| *v != result["document"])
+            {
+                return Err("操作标识已用于其他变更".into());
+            }
+            return read(&tx, rev);
+        }
+        if rev != change.base_revision {
+            return Err("看板已改变，请重新载入后再保存".into());
+        }
+        let undo = change.document.is_none();
+        let next_rev = rev + 1;
+        let (doc, parent) = if let Some(d) = change.document {
+            validate(&d)?;
+            record_board_revisions(&tx, next_rev, &d)?;
+            (d.to_string(), rev)
+        } else if let Some(board_id) = change.board_id.as_deref() {
+            // Per-board undo: revert only the target board while preserving edits to other boards.
+            let current_text: String = tx
+                .query_row(
+                    "SELECT document FROM dashboard_revisions WHERE revision=?1",
+                    [rev],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db)?
+                .ok_or("没有可撤销的版本")?;
+            let mut current_doc: Value =
+                serde_json::from_str(&current_text).map_err(|_| "看板内容损坏")?;
+            let (_, cur_parent, _) = latest_board_revision(&tx, board_id)?
+                .filter(|(_, p, _)| *p > 0)
+                .ok_or("当前看板没有可撤销的修改")?;
+            let (prev_parent, prev_text): (i64, String) = tx
+                .query_row(
+                    "SELECT parent, board FROM board_revisions WHERE board_id=?1 AND revision=?2",
+                    params![board_id, cur_parent],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db)?
+                .ok_or("当前看板没有可撤销的修改")?;
+            let prev_board: Value =
+                serde_json::from_str(&prev_text).map_err(|_| "历史看板内容损坏")?;
+            let mut replaced = false;
+            if let Some(boards) = current_doc["boards"].as_array_mut() {
+                for b in boards.iter_mut() {
+                    if b["id"].as_str() == Some(board_id) {
+                        *b = prev_board.clone();
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if !replaced {
+                return Err("找不到要撤销的看板".into());
+            }
+            validate(&current_doc)?;
+            tx.execute(
+                "INSERT INTO board_revisions(board_id,revision,parent,board) VALUES(?1,?2,?3,?4)",
+                params![board_id, next_rev, prev_parent, prev_text],
+            )
+            .map_err(db)?;
+            (current_doc.to_string(), rev)
+        } else {
+            let (restored, parent): (String, i64) = tx.query_row("SELECT p.document,p.parent FROM dashboard_revisions v JOIN dashboard_revisions p ON p.revision=v.parent WHERE v.revision=?1",[rev],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db)?.ok_or("没有可撤销的版本")?;
+            if let Ok(restored_doc) = serde_json::from_str::<Value>(&restored) {
+                sync_board_revisions_after_global_undo(&tx, next_rev, &restored_doc)?;
+            }
+            (restored, parent)
+        };
+        tx.execute("INSERT INTO dashboard_revisions(revision,operation,parent,document,undone) VALUES(?1,?2,?3,?4,?5)",params![next_rev,change.operation_id,parent,doc,undo]).map_err(db)?;
+        // Prune very old revisions outside the active window while preserving recent undo history.
+        let cutoff = next_rev - MAX_HISTORY_REVISIONS;
+        if cutoff > 0 {
+            tx.execute(
+                "DELETE FROM dashboard_revisions WHERE revision <= ?1 AND revision NOT IN (SELECT parent FROM dashboard_revisions WHERE revision > ?1)",
+                [cutoff],
+            )
+            .map_err(db)?;
+            tx.execute(
+                "DELETE FROM board_revisions WHERE revision <= ?1 AND NOT EXISTS (SELECT 1 FROM board_revisions b2 WHERE b2.board_id = board_revisions.board_id AND b2.revision > ?1 AND b2.parent = board_revisions.revision)",
+                [cutoff],
+            )
+            .map_err(db)?;
+        }
+        let result = read(&tx, next_rev)?;
+        tx.commit().map_err(db)?;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retry_conflict_undo_and_reopen() {
+        let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let id = Uuid::new_v4().to_string();
+        let change = |rev, title: &str, auto_arrange: bool, op: Uuid| Change {
+            operation_id: op.to_string(),
+            base_revision: rev,
+            board_id: None,
+            document: Some(
+                json!({"version":5,"boards":[{"id":id,"title":title,"autoArrange":auto_arrange,"program":{"libraryId":"dashboard","libraryVersion":"1.2.0","openUI":"root = Dashboard([])"}}]}),
+            ),
+        };
+        let s = open(&path).unwrap();
+        assert!(s.public_quotes().unwrap());
+        s.set_public_quotes(false).unwrap();
+        let op = Uuid::new_v4();
+        let mut invalid = change(0, "原版", false, Uuid::new_v4());
+        invalid.document.as_mut().unwrap()["boards"][0]["autoArrange"] = json!("false");
+        assert!(s.apply(invalid).is_err());
+        s.apply(change(0, "原版", false, op)).unwrap();
+        assert_eq!(
+            s.apply(change(0, "原版", false, op)).unwrap()["revision"],
+            1
+        );
+        assert!(s.apply(change(0, "错误", false, op)).is_err());
+        assert!(s.apply(change(0, "错误", false, Uuid::new_v4())).is_err());
+        s.apply(change(1, "新版", true, Uuid::new_v4())).unwrap();
+        s.apply(Change {
+            operation_id: Uuid::new_v4().to_string(),
+            base_revision: 2,
+            board_id: None,
+            document: None,
+        })
+        .unwrap();
+        drop(s);
+        let s = open(&path).unwrap();
+        assert!(!s.public_quotes().unwrap());
+        let reloaded = s.load().unwrap();
+        assert_eq!(reloaded["document"]["boards"][0]["title"], "原版");
+        assert_eq!(reloaded["document"]["boards"][0]["autoArrange"], false);
+        assert_eq!(reloaded["revision"], 3);
+
+        // Store rejects invalid OpenUI syntax/components before persisting.
+        let mut bad_openui = change(3, "非法组件", true, Uuid::new_v4());
+        bad_openui.document.as_mut().unwrap()["boards"][0]["program"]["openUI"] =
+            json!("root = Dashboard([HtmlView(\"<b>x</b>\")])");
+        assert!(s.apply(bad_openui).is_err());
+
+        // Per-board multi-step undo reverts only the targeted board while preserving other boards' edits.
+        let id_b = Uuid::new_v4().to_string();
+        let make_doc = |title_a: &str, title_b: &str| {
+            json!({"version":5,"boards":[
+                {"id":id,"title":title_a,"program":{"libraryId":"dashboard","libraryVersion":"1.2.0","openUI":"root = Dashboard([])"}},
+                {"id":id_b,"title":title_b,"program":{"libraryId":"dashboard","libraryVersion":"1.2.0","openUI":"root = Dashboard([])"}}
+            ]})
+        };
+        let r4 = s
+            .apply(Change {
+                operation_id: Uuid::new_v4().to_string(),
+                base_revision: 3,
+                board_id: None,
+                document: Some(make_doc("A1", "B1")),
+            })
+            .unwrap();
+        assert_eq!(r4["revision"], 4);
+        let r5 = s
+            .apply(Change {
+                operation_id: Uuid::new_v4().to_string(),
+                base_revision: 4,
+                board_id: None,
+                document: Some(make_doc("A2", "B1")),
+            })
+            .unwrap();
+        assert_eq!(r5["boardUndo"][&id], true);
+        assert_eq!(r5["boardUndo"][&id_b], false);
+        let r6 = s
+            .apply(Change {
+                operation_id: Uuid::new_v4().to_string(),
+                base_revision: 5,
+                board_id: None,
+                document: Some(make_doc("A2", "B2")),
+            })
+            .unwrap();
+        assert_eq!(r6["boardUndo"][&id], true);
+        assert_eq!(r6["boardUndo"][&id_b], true);
+        let r7 = s
+            .apply(Change {
+                operation_id: Uuid::new_v4().to_string(),
+                base_revision: 6,
+                board_id: Some(id.clone()),
+                document: None,
+            })
+            .unwrap();
+        assert_eq!(r7["document"]["boards"][0]["title"], "A1");
+        assert_eq!(r7["document"]["boards"][1]["title"], "B2");
+        assert_eq!(r7["boardUndo"][&id], true);
+        // Second undo on A steps back to "原版", never toggling back to "A2".
+        let r8 = s
+            .apply(Change {
+                operation_id: Uuid::new_v4().to_string(),
+                base_revision: 7,
+                board_id: Some(id.clone()),
+                document: None,
+            })
+            .unwrap();
+        assert_eq!(r8["document"]["boards"][0]["title"], "原版");
+        assert_eq!(r8["document"]["boards"][1]["title"], "B2");
+        assert_eq!(r8["boardUndo"][&id], false);
+        assert_eq!(r8["boardUndo"][&id_b], true);
+        // Now undo B independently while A stays "原版".
+        let r9 = s
+            .apply(Change {
+                operation_id: Uuid::new_v4().to_string(),
+                base_revision: 8,
+                board_id: Some(id_b.clone()),
+                document: None,
+            })
+            .unwrap();
+        assert_eq!(r9["document"]["boards"][0]["title"], "原版");
+        assert_eq!(r9["document"]["boards"][1]["title"], "B1");
+        assert_eq!(r9["boardUndo"][&id_b], false);
+        std::fs::remove_file(path).unwrap()
+    }
+}

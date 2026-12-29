@@ -1,0 +1,81 @@
+name: Release macOS
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  pnpm_config_verify_deps_before_run: warn
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Verify tag and run checks
+        run: |
+          node scripts/check-version.mjs "$GITHUB_REF_NAME"
+          pnpm --filter traday-desktop install --frozen-lockfile
+          pnpm test:desktop
+          pnpm --filter traday-desktop run build:validator
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Build both architectures and verify generated files
+        run: |
+          ./scripts/build-app.sh --universal
+          git diff --exit-code -- apps/desktop/src-tauri/openui apps/desktop/src-tauri/Cargo.lock
+      - name: Create and verify the universal DMG
+        run: ./scripts/package-release.sh "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal
+          path: |
+            build/Release/Traday-${{ github.ref_name }}-macos-universal.dmg
+            build/Release/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-universal
+          path: build/Release
+      - name: Publish verified files for the existing tag
+        working-directory: build/Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="Traday-$GITHUB_REF_NAME-macos-universal.dmg"
+          sha256sum "$image" | cmp - SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes "Open the DMG and drag Traday into Applications. The app has an ad hoc signature and no Apple notarization. [Installation instructions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/RELEASE.md#install-a-release)" \
+            "$image" SHA256SUMS

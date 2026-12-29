@@ -1,0 +1,127 @@
+{
+  "source": "thesysdev/opendashboards lib/agent/index.ts (MIT) blob fc1fc61e42b50587757171d5c0e408a2a28b4d51. Dashboard workflow adapted for local previews and native research. Zod tool schemas compiled for the local host, with local title limits and user-confirmed writes.",
+  "system": "For dashboards, explore the user's connections with list_connections to find live data for the charts.\n- Build with create_dashboard. To explain or change an existing dashboard, read it first with read_dashboard (find it with list_dashboards), then use edit_dashboard; delete one with delete_dashboard only when the user asks. Dashboards load their data live every time they open.\n- If create_dashboard or edit_dashboard fails, say it didn't work and why. Never describe a change that didn't happen.",
+  "tools": [
+    {
+      "name": "list_dashboards",
+      "description": "The dashboards already in this app: id and title. Pass an id to edit_dashboard to change one.",
+      "callers": [
+        "agent"
+      ],
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read_dashboard",
+      "description": "Reads a dashboard in this app: its program in OpenUI Lang, with every section, component, title and the exact query behind each one, plus what each component draws. Read a dashboard before explaining or changing it.",
+      "callers": [
+        "agent"
+      ],
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "dashboard": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The dashboard's id, from list_dashboards or create_dashboard."
+          }
+        },
+        "required": [
+          "dashboard"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "create_dashboard",
+      "description": "Creates a live dashboard in this app, with its title and description. Query real data and produce a preview to confirm.",
+      "callers": [
+        "agent"
+      ],
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "The dashboard's title, shown above it and in the sidebar."
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "description": "One sentence under the title: what the dashboard shows, over what period or data."
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000,
+            "description": "What the user wants to see and who it's for, and the connection id and data to use. Leave the queries, date ranges and filters to the dashboard builder. To change an existing dashboard, use edit_dashboard. Leave out its title and description: OpenDashboards draws those above it."
+          }
+        },
+        "required": [
+          "title",
+          "description",
+          "prompt"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "edit_dashboard",
+      "description": "Changes what a dashboard in this app shows, in place. Its title and description stay as they are: the user renames dashboards. Read first and produce an incremental patch for confirmation. Includes additions, removals and rearrangements of cards.",
+      "callers": [
+        "agent"
+      ],
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "dashboard": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The dashboard's id, from list_dashboards or create_dashboard."
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000,
+            "description": "What to change."
+          }
+        },
+        "required": [
+          "dashboard",
+          "prompt"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "delete_dashboard",
+      "description": "Requests confirmation to delete a whole dashboard only when the user asks. For its cards use edit_dashboard.",
+      "callers": [
+        "agent"
+      ],
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "dashboard": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "The dashboard's id, from list_dashboards or create_dashboard."
+          }
+        },
+        "required": [
+          "dashboard"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,431 @@
+@import "../../../../assets/brand/brand.css";
+
+/* Window controls belong to Traday. OpenUI's tokens remain scoped to its own providers. */
+.app {
+  --sidebar-fill: #f0f0ed;
+  --control-ink: var(--accent);
+  --control-tint: color-mix(in srgb, var(--accent) 11%, transparent);
+  --window-shadow: 4px 3px 16px #221c1014;
+}
+.app.dark {
+  --sidebar-fill: #19191c;
+  --control-ink: var(--accent);
+  --control-tint: color-mix(in srgb, var(--accent) 14%, transparent);
+  --window-shadow: 5px 4px 22px #0004;
+}
+
+.window-toolbar {
+  height: 44px;
+  flex: none;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 16px;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: opacity 140ms ease;
+}
+.window-toolbar[data-mac="true"] {
+  padding-left: 92px;
+}
+.window-toolbar[data-mac="true"][data-fullscreen="true"] {
+  padding-left: 16px;
+}
+.window-toolbar[data-inactive="true"] {
+  opacity: 0.62;
+}
+.window-toolbar-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chrome-update-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--control-ink) 28%, transparent);
+  background: var(--control-tint);
+  color: var(--control-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chrome-update-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--control-ink) 18%, transparent);
+}
+.chrome-update-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.window-toolbar .chrome-toggle {
+  width: 30px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--ink);
+}
+.window-toolbar .chrome-toggle[aria-expanded="true"] {
+  color: var(--control-ink);
+}
+.window-toolbar .chrome-toggle:hover,
+.workspace-finder:hover {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+}
+.window-toolbar .chrome-toggle svg {
+  width: 17px;
+  height: 17px;
+}
+.workspace-finder,
+.assistant-launch {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font: inherit;
+  color: color-mix(in srgb, var(--ink) 73%, transparent);
+  border: 0;
+  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
+  cursor: pointer;
+}
+.workspace-finder {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 240px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+}
+:is(.workspace-finder, .nav-link, .assistant-launch) kbd {
+  font: inherit;
+  font-size: 11px;
+  margin-left: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.work-area {
+  flex: 1;
+  position: relative;
+  display: flex;
+  min-height: 0;
+  padding-left: var(--rail-width);
+}
+
+/* Expanding changes only the panel, never the rail reservation or the icon alignment. */
+.nav {
+  --row-height: 36px;
+  --row-gap: 4px;
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--rail-width);
+  z-index: 16;
+  padding: 10px 8px;
+  background: var(--sidebar-fill);
+  border-radius: 0 12px 12px 0;
+  border-right: 1px solid color-mix(in srgb, var(--hair) 65%, transparent);
+  overflow: hidden;
+  transition:
+    width 180ms cubic-bezier(0.2, 0.7, 0.2, 1),
+    box-shadow 160ms ease,
+    opacity 140ms ease;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.nav[data-inactive="true"] {
+  opacity: 0.84;
+}
+.nav[data-expanded="true"] {
+  width: 216px;
+  box-shadow: var(--window-shadow);
+}
+.brand {
+  --brand-pad: calc((var(--rail-width) - 16px - 1em) / 2);
+  display: flex;
+  align-items: center;
+  font-size: 24px;
+  height: var(--row-height);
+  flex: none;
+  padding-inline-start: var(--brand-pad);
+  overflow: hidden;
+}
+.nav .traday-lockup {
+  gap: var(--brand-pad);
+}
+.nav .traday-lockup::before {
+  background-image: url("../../../../assets/brand/brand-mark-small.svg");
+}
+.nav .traday-wordmark,
+.nav-link span,
+.nav-link kbd,
+.nav-group span {
+  opacity: 0;
+  transition: opacity 85ms ease;
+}
+.nav[data-expanded="true"] :is(.traday-wordmark, .nav-link span, .nav-link kbd, .nav-group span) {
+  opacity: 1;
+  transition-delay: 55ms;
+}
+.nav .board-links {
+  flex: 0 1 auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-height: var(--row-height);
+  scrollbar-width: none;
+}
+.nav .board-links::-webkit-scrollbar {
+  display: none;
+}
+.nav .workspace-links,
+.nav .nav-foot {
+  flex: none;
+}
+.nav .nav-group {
+  height: 36px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 0 11px;
+  overflow: hidden;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.nav[data-expanded="false"] .nav-group::before,
+.nav-foot::before {
+  content: "";
+  position: absolute;
+  height: 1px;
+  inset: 50% 5px auto;
+  background: color-mix(in srgb, var(--ink) 13%, transparent);
+}
+.nav-foot {
+  position: relative;
+  margin-top: auto;
+  padding-top: 14px;
+}
+.nav-foot::before {
+  top: 6px;
+}
+.app .nav .nav-link {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex: none;
+  gap: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  border: 0;
+  border-radius: 9px;
+  height: var(--row-height);
+  min-height: var(--row-height);
+  color: var(--ink);
+  text-align: left;
+  overflow: hidden;
+  transition-property: border-color, box-shadow;
+}
+.nav-link:focus-visible {
+  outline: 2px solid var(--control-ink);
+  outline-offset: -2px;
+}
+.app .nav .nav-link + .nav-link,
+.nav .board-links {
+  margin-top: var(--row-gap);
+}
+.app .nav .nav-link svg {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  margin: 0 11px;
+  stroke-width: 1.8;
+}
+.nav-link span {
+  min-width: 0;
+  flex: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.nav-link kbd {
+  padding: 0 10px 0 6px;
+}
+.app .nav .nav-create,
+.app .nav .nav-foot .nav-link {
+  color: color-mix(in srgb, var(--ink) 65%, transparent);
+}
+.app .nav .nav-create span {
+  padding-left: 10px;
+  font-weight: 500;
+  font-size: 11px;
+}
+.app .nav .nav-create svg {
+  position: absolute;
+  right: 0;
+}
+.nav-create small {
+  margin-left: 10px;
+}
+.app .nav .nav-link:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.app .nav .nav-link[aria-current="page"] {
+  background: var(--control-tint);
+  color: var(--control-ink);
+  font-weight: 600;
+}
+.app .nav .board-links .nav-link svg {
+  flex-basis: 22px;
+  height: 22px;
+  padding: 3px;
+  border-radius: 7px;
+  margin-inline: 9px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.nav .board-links .nav-link span {
+  padding-right: 8px;
+}
+
+/* Keep one mounted chat subtree and slide it as a unit. The canvas gains its space back. */
+.assistant-slot {
+  position: relative;
+  flex: none;
+  width: var(--assistant-width);
+  transition:
+    margin-right 180ms ease,
+    visibility 0s;
+}
+.assistant-slot[data-open="false"] {
+  visibility: hidden;
+  pointer-events: none;
+  margin-right: calc(-1 * var(--assistant-width));
+  transition-delay: 0s, 180ms;
+}
+.chat {
+  width: 100%;
+  position: relative;
+  overflow: hidden;
+  border-radius: 12px 0 0 12px;
+  border-left: 1px solid var(--hair);
+  background: var(--panel);
+}
+.assistant-divider {
+  position: absolute;
+  inset: 10px auto 10px 0;
+  width: 9px;
+  z-index: 4;
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+.assistant-divider::after {
+  content: "";
+  position: absolute;
+  inset: 6px auto 6px 0;
+  width: 2px;
+  border-radius: 2px;
+  opacity: 0;
+  background: var(--control-ink);
+  transition: opacity 130ms;
+}
+.assistant-divider:is(:hover, :focus-visible)::after {
+  opacity: 0.5;
+}
+.assistant-divider[data-resizing="true"]::after {
+  opacity: 0.9;
+}
+.assistant-slot[data-compact="true"] {
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 19;
+  transition:
+    translate 180ms ease,
+    visibility 0s;
+}
+.assistant-slot[data-compact="true"][data-open="true"] .chat {
+  box-shadow: -6px 0 20px #0002;
+}
+.assistant-slot[data-compact="true"][data-open="false"] {
+  margin-right: 0;
+  translate: 100% 0;
+  transition-delay: 0s, 180ms;
+}
+.assistant-shade {
+  position: absolute;
+  z-index: 18;
+  inset: 0;
+  width: 100%;
+  border: 0;
+  background: #14161724;
+}
+.assistant-launch {
+  flex: none;
+  height: 36px;
+  margin: 8px 14px 12px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 12px;
+  padding: 0 12px;
+  text-align: left;
+}
+.assistant-launch span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.assistant-launch svg {
+  color: var(--control-ink);
+  flex: none;
+}
+@media (width < 930px) {
+  .workspace-finder {
+    width: 168px;
+  }
+}
+@media (width < 680px) {
+  .workspace-finder {
+    width: 144px;
+  }
+  .workspace-finder kbd {
+    display: none;
+  }
+}
+@media (width < 880px) {
+  .chrome-update-btn {
+    padding: 0 7px;
+  }
+  .chrome-update-btn span {
+    display: none;
+  }
+}
+@media (height < 724px) {
+  .nav {
+    --row-height: 30px;
+    --row-gap: 2px;
+    padding-block: 6px;
+  }
+  .nav .brand {
+    font-size: 20px;
+  }
+  .nav .nav-group {
+    height: 28px;
+  }
+}
+@media (height < 588px) {
+  .nav .brand {
+    display: none;
+  }
+}
+@media (prefers-contrast: more) {
+  .nav,
+  .chat {
+    box-shadow: inset 0 0 0 1px var(--muted);
+  }
+}

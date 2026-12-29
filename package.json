@@ -1,0 +1,30 @@
+{
+  "name": "traday",
+  "private": true,
+  "packageManager": "pnpm@11.20.0",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Fengrui-Liu/traday.git"
+  },
+  "scripts": {
+    "dev": "pnpm --filter traday-desktop tauri dev",
+    "dev:landing": "pnpm --filter traday-landing-page dev",
+    "build": "pnpm --filter traday-desktop build && pnpm --filter traday-landing-page build",
+    "build:desktop": "pnpm --filter traday-desktop build",
+    "build:landing": "pnpm --filter traday-landing-page build",
+    "test": "pnpm test:workspace && pnpm test:desktop && pnpm test:landing",
+    "test:workspace": "node --test scripts/workspace.test.mjs",
+    "test:desktop": "pnpm --filter traday-desktop test",
+    "test:landing": "pnpm --filter traday-landing-page test",
+    "test:rust": "cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "format": "pnpm --filter traday-desktop format",
+    "format:check": "pnpm --filter traday-desktop run format:check",
+    "notices": "pnpm --filter traday-desktop notices",
+    "notices:check": "pnpm --filter traday-desktop notices -- --check",
+    "check:links": "node scripts/check-links.mjs"
+  }
+}

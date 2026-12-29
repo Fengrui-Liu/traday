@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="utf-8" />
+    <title>Traday · Trade ideas today. Track them tomorrow.</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var q = new URLSearchParams(location.search).get('theme');
+        var s = q === 'light' || q === 'dark' ? q : localStorage.getItem('color-scheme');
+        if (s === 'light' || s === 'dark') {
+          document.querySelector('meta[name="color-scheme"]').content = s;
+          document.documentElement.dataset.theme = s;
+        }
+      } catch (e) {}
+    </script>
+    <meta
+      name="description"
+      content="通过对话生成投研看板，跟踪自选股，用财报和投资日记检验投资判断。"
+    />
+    <link rel="icon" type="image/x-icon" href="./favicon.ico" />
+    <link rel="icon" type="image/svg+xml" href="./brand-mark-small.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+    <script defer src="./main.js"></script>
+    <noscript>
+      <style>
+        .timeline,
+        .pinned {
+          height: auto;
+        }
+        .pinned {
+          position: static;
+        }
+        .site-controls,
+        .choices,
+        .tracks,
+        .calendar,
+        .board-visual {
+          display: none;
+        }
+      </style>
+    </noscript>
+  </head>
+  <body id="top">
+    <svg
+      width="0"
+      height="0"
+      style="position: absolute; overflow: hidden"
+      aria-hidden="true"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <defs>
+        <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" /></symbol>
+        <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v17M5 13l7 7 7-7" /></symbol>
+        <symbol id="icon-moon" viewBox="0 0 24 24">
+          <path d="M20.354 15.354A9 9 0 0 1 8.646 3.646 9.003 9.003 0 0 0 12 21a9.003 9.003 0 0 0 8.354-5.646z" />
+        </symbol>
+        <symbol id="icon-sun" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+        </symbol>
+        <symbol
+          id="rays"
+          viewBox="0 0 32 32"
+          stroke="currentColor"
+          stroke-width="3.5"
+          stroke-linecap="butt"
+          fill="none"
+        >
+          <path d="M16 0v10m0 12v10M0 16h10m12 0h10" />
+          <path d="M16 0v10m0 12v10M0 16h10m12 0h10" transform="rotate(30 16 16)" />
+          <path d="M16 0v10m0 12v10M0 16h10m12 0h10" transform="rotate(60 16 16)" />
+        </symbol>
+        <symbol id="fold" viewBox="0 0 32 32">
+          <path d="M2 3h13v13H2zM17 3h13L17 16zM2 18h13v12zM17 18h13v12H17z" />
+        </symbol>
+        <symbol id="orbit" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3">
+          <ellipse cx="16" cy="16" rx="8" ry="16" transform="rotate(45 16 16)" />
+          <ellipse cx="16" cy="16" rx="8" ry="16" transform="rotate(-45 16 16)" />
+        </symbol>
+        <symbol id="steps" viewBox="0 0 32 32">
+          <path d="M2 16l8-4v17H2zM12 10l8-4v23h-8zM22 5l8-4v28h-8z" />
+        </symbol>
+        <symbol id="weave" viewBox="0 0 32 32">
+          <path
+            d="M16 1A15 15 0 0 1 31 16H16A15 15 0 0 1 1 31V16A15 15 0 0 1 16 1M18 18h13a13 13 0 0 1-13 13z"
+          />
+        </symbol>
+        <symbol id="peak" viewBox="0 0 32 32">
+          <path d="M0 28 14 3h6L6 28zm10 0 11-19 11 19h-7l-4-8-4 8z" />
+        </symbol>
+        <symbol id="petals" viewBox="0 0 32 32">
+          <path
+            d="M16 16C-4 16 0-4 11 2q5 3 5 14C16-4 36 0 30 11q-3 5-14 5C36 16 32 36 21 30q-5-3-5-14C16 36-4 32 2 21q3-5 14-5"
+          />
+        </symbol>
+        <symbol id="layers" viewBox="0 0 32 32">
+          <path d="m0 9 16-8 16 8-16 8zm0 7 4-2 12 6 12-6 4 2-16 8zm0 7 4-2 12 6 12-6 4 2-16 8z" />
+        </symbol>
+        <symbol id="wave" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="4">
+          <path d="M2 11C11-1 21 17 30 5M2 19C11 7 21 25 30 13M2 27C11 15 21 33 30 21" />
+        </symbol>
+        <symbol id="dots" viewBox="0 0 32 32">
+          <circle cx="8" cy="8" r="7" />
+          <circle cx="24" cy="8" r="6" />
+          <circle cx="8" cy="24" r="6" />
+          <circle cx="24" cy="24" r="4" />
+        </symbol>
+        <symbol id="arc" viewBox="0 0 32 32">
+          <path d="M1 29V16a15 15 0 0 1 30 0v13h-6V16a9 9 0 0 0-18 0v13zm9 0V16a6 6 0 0 1 12 0v13z" />
+        </symbol>
+        <symbol id="tilt" viewBox="0 0 32 32">
+          <path d="M0 24 12 3h7L7 24zm9 5L24 3h7L16 29zm11 0 10-17v12l-3 5z" />
+        </symbol>
+      </defs>
+    </svg>
+    <canvas id="thread" aria-hidden="true"></canvas>
+    <div class="site-controls" role="region" data-i18n-aria="controlsRegion" aria-label="显示偏好">
+      <button
+        id="lang-toggle"
+        type="button"
+        data-i18n="langButton"
+        data-i18n-aria="langButtonAria"
+        aria-label="Switch to English"
+      >
+        EN
+      </button>
+      <span class="controls-sep" aria-hidden="true"></span>
+      <button id="theme-toggle" type="button">
+        <span class="theme-option if-light">
+          <svg aria-hidden="true"><use href="#icon-moon" /></svg>
+          <span class="sr-only" data-i18n="switchToDark">切换为深色主题</span>
+        </span>
+        <span class="theme-option if-dark">
+          <svg aria-hidden="true"><use href="#icon-sun" /></svg>
+          <span class="sr-only" data-i18n="switchToLight">切换为浅色主题</span>
+        </span>
+      </button>
+    </div>
+    <main>
+      <section class="intro" aria-labelledby="hero-title">
+        <div class="hero-text shell">
+          <p class="identity">
+            <b class="traday-lockup"><span class="traday-wordmark">Traday</span></b>
+          </p>
+          <h1 id="hero-title" lang="en">
+            <span data-i18n="heroTitleLead">Trade ideas today.</span> <span data-i18n="heroTitleAccent">Track them tomorrow.</span>
+          </h1>
+          <p class="lead" data-i18n="heroLead">把对话变成看板，让时间验证判断。</p>
+        </div>
+        <div class="folio" aria-hidden="true"></div>
+      </section>
+
+      <section class="board" aria-labelledby="board-title">
+        <div class="shell">
+          <p class="kicker"><b data-i18n="boardKicker">研究助手</b></p>
+          <h2 id="board-title" data-i18n="boardTitle">一句话，一张投研看板。</h2>
+          <p class="lead" data-i18n="boardLead">从单股走势到多股对比，看板随对话更新。</p>
+        </div>
+        <figure class="board-visual">
+          <div class="board-flow-stage">
+            <div class="prompt-composer">
+              <div class="prompt-dialogue" aria-live="polite" aria-atomic="true">
+                <div class="prompt-line">
+                  <span class="prompt-label" data-i18n="promptStartTag">提问</span>
+                  <p class="prompt-utterance" id="prompt-start">绘制近八个季度的毛利率曲线。</p>
+                </div>
+                <div class="prompt-line">
+                  <span class="prompt-label" data-i18n="promptTag">追问</span>
+                  <p class="prompt-utterance" id="prompt-text">加入自由现金流，对比两者走势。</p>
+                </div>
+              </div>
+              <div class="prompt-topics" role="group" data-i18n-aria="promptBarAria" aria-label="选择投研对话">
+                <button type="button" data-view="cash" aria-pressed="true" data-i18n="promptCashLabel">
+                  毛利率与现金流
+                </button>
+                <button type="button" data-view="valuation" aria-pressed="false" data-i18n="promptValuationLabel">
+                  走势与估值
+                </button>
+                <button type="button" data-view="peers" aria-pressed="false" data-i18n="promptPeersLabel">
+                  自选股对比
+                </button>
+              </div>
+            </div>
+            <div class="board-card">
+              <div class="board-options">
+                <div class="selected-stock" aria-live="polite" aria-atomic="true"></div>
+                <div class="stock-picker">
+                  <div class="stock-wall" role="group" data-i18n-aria="watchlistAria" aria-label="自选股" id="stocks"></div>
+                  <button type="button" id="rotation" aria-label="暂停自选股滚动" aria-controls="stocks">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path class="pause" d="M9 6v12M15 6v12" />
+                      <path class="play" d="M8 5l11 7-11 7z" />
+                    </svg>
+                  </button>
+                </div>
+                <div class="range" role="group" data-i18n-aria="rangeAria" aria-label="季度范围">
+                  <button type="button" data-range="4" aria-pressed="false" data-i18n="range4">近四季</button>
+                  <button type="button" data-range="8" aria-pressed="true" data-i18n="range8">近八季</button>
+                </div>
+              </div>
+              <div class="plots" data-view-panel="cash">
+                <div class="plot" data-plot="margin">
+                  <h3 data-i18n="marginTitle">毛利率</h3>
+                  <p class="reading"><strong></strong><span data-i18n="marginUnit">%</span></p>
+                  <div
+                    class="chart"
+                    role="slider"
+                    data-i18n-aria="marginAria"
+                    aria-label="毛利率，选择季度可同时查看自由现金流"
+                    data-i18n-source="marginSource"
+                    data-source="财务指标附表"
+                    tabindex="0"
+                  ></div>
+                </div>
+                <div class="plot" data-plot="cash">
+                  <h3 data-i18n="cashTitle">自由现金流</h3>
+                  <p class="reading"><strong></strong><span data-i18n="cashUnit">亿美元</span></p>
+                  <div
+                    class="chart"
+                    role="slider"
+                    data-i18n-aria="cashAria"
+                    aria-label="自由现金流，选择季度可同时查看毛利率"
+                    data-i18n-source="cashSource"
+                    data-source="现金流量表"
+                    tabindex="0"
+                  ></div>
+                </div>
+              </div>
+              <div class="plots valuation-plots" data-view-panel="valuation" hidden>
+                <div class="plot" data-plot="price">
+                  <h3 data-i18n="priceTitle">近 40 日收盘价</h3>
+                  <p class="reading"><strong id="price-reading"></strong><span data-i18n="priceUnit">美元</span></p>
+                  <div
+                    class="chart"
+                    id="price-chart"
+                    role="slider"
+                    data-i18n-aria="priceAria"
+                    aria-label="40 日收盘走势，选择交易日查看收盘价"
+                    data-i18n-source="priceSource"
+                    data-source="日线行情"
+                    tabindex="0"
+                  ></div>
+                </div>
+                <div class="plot valuation-plot" data-plot="valuation">
+                  <div class="valuation-head">
+                    <h3 data-i18n="valuationTitle">五年估值分位</h3>
+                    <span class="percentile-pill" id="valuation-pill"></span>
+                  </div>
+                  <p class="reading"><strong id="pe-reading"></strong><span data-i18n="valuationUnit">PE</span></p>
+                  <div class="valuation-band" id="valuation-band"></div>
+                </div>
+              </div>
+              <div class="peers-board" data-view-panel="peers" hidden>
+                <div class="peers-head">
+                  <h3 data-i18n="peersTitle">自选股对比</h3>
+                  <p data-i18n="peersCaption">选择公司切换看板</p>
+                </div>
+                <div class="peers-cols" aria-hidden="true">
+                  <span></span>
+                  <span data-i18n="peersMarginCol">最新毛利率</span>
+                  <span data-i18n="peersPeCol">当前 PE</span>
+                  <span data-i18n="peersPercentileCol">历史分位</span>
+                </div>
+                <div class="peers-list" id="peers-list"></div>
+              </div>
+            </div>
+            <div class="target-summary" id="board-targets">
+              <div class="target-heading">
+                <span data-i18n="targetCardTitle">三档目标价</span>
+                <span class="rev-tag" id="target-rev">v2</span>
+              </div>
+              <p class="target-values">
+                <span><em data-i18n="targetBear">保守</em> <b id="target-bear">$100</b></span>
+                <span class="target-base-item"><em data-i18n="targetBase">基准</em> <strong id="target-base">$132</strong></span>
+                <span><em data-i18n="targetBull">乐观</em> <b id="target-bull">$158</b></span>
+              </p>
+            </div>
+          </div>
+          <figcaption><span id="board-period"></span><span id="board-source"></span></figcaption>
+        </figure>
+      </section>
+
+      <section class="report" aria-labelledby="report-title">
+        <div class="shell">
+          <p class="kicker"><b data-i18n="reportKicker">自选股</b></p>
+          <h2 id="report-title" data-i18n="reportTitle">每只股票，一份跟踪计划。</h2>
+          <p class="lead" data-i18n="reportLead">一览投资判断、三档目标价与复核重点。</p>
+        </div>
+        <table class="excerpt" data-i18n-aria="reportTableAria" aria-label="12 月 15 日自选股追踪表">
+          <thead>
+            <tr>
+              <th scope="col" data-i18n="colWatchlist">自选股</th>
+              <th scope="col" data-i18n="colPe">PE</th>
+              <th scope="col" data-i18n="colStance">判断</th>
+              <th scope="col" data-i18n="colTargets">保守 · 基准 · 乐观</th>
+              <th scope="col" data-i18n="colNextCheck">复核重点</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row" data-i18n-aria="row1Aria" aria-label="自选股 1">
+                <svg class="mark" aria-hidden="true"><use href="#rays" /></svg>
+              </th>
+              <td class="pe-cell">21.4×</td>
+              <td data-i18n="row1Stance">看多 → 观望</td>
+              <td class="tiers"><span>$100</span><strong>$132</strong><span>$158</span></td>
+              <td data-i18n="row1Next">客户回款与自由现金流</td>
+            </tr>
+            <tr>
+              <th scope="row" data-i18n-aria="row2Aria" aria-label="自选股 2">
+                <svg class="mark" aria-hidden="true"><use href="#fold" /></svg>
+              </th>
+              <td class="pe-cell">28.6×</td>
+              <td data-i18n="row2Stance">看多</td>
+              <td class="tiers"><span>$195</span><strong>$240</strong><span>$275</span></td>
+              <td data-i18n="row2Next">毛利率与经营现金流</td>
+            </tr>
+            <tr>
+              <th scope="row" data-i18n-aria="row3Aria" aria-label="自选股 3">
+                <svg class="mark" aria-hidden="true"><use href="#orbit" /></svg>
+              </th>
+              <td class="pe-cell">34.2×</td>
+              <td data-i18n="row3Stance">观望</td>
+              <td class="tiers"><span>$480</span><strong>$560</strong><span>$640</span></td>
+              <td data-i18n="row3Next">交付进度与毛利率</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="research" class="timeline" data-i18n-aria="timelineAria" aria-label="财报与判断追踪">
+        <div class="pinned shell">
+          <div class="scene">
+            <div class="story">
+              <p class="kicker">
+                <b
+                  ><svg class="mark" aria-hidden="true"><use href="#rays" /></svg
+                  ><span data-i18n="studyKicker">财报追踪</span></b
+                >
+              </p>
+              <div class="chapters" aria-live="polite" aria-atomic="true">
+                <div class="chapter active" data-copy="trend">
+                  <h2 data-i18n-html="chapterTrendTitle">毛利率连升五季，<br />自由现金流回落。</h2>
+                  <p data-i18n-html="chapterTrendBody">
+                    本季自由现金流从 12.3 亿降至 9.8 亿美元。
+                  </p>
+                </div>
+                <div class="chapter" data-copy="cash" aria-hidden="true">
+                  <h2 data-i18n-html="chapterCashTitle">回款放缓，<br />还是支出增加？</h2>
+                  <p data-i18n-html="chapterCashBody">
+                    自由现金流减少 2.5 亿美元。<br />重点核查应收账款与资本支出。
+                  </p>
+                </div>
+                <div class="chapter" data-copy="d14" aria-hidden="true">
+                  <h2 data-i18n-html="chapterD14Title">待回款确认，<br />再评估目标价。</h2>
+                  <p data-i18n-html="chapterD14Body">
+                    基准目标价 140 美元。<br />若按期回款，考虑上调至 155 美元。
+                  </p>
+                </div>
+                <div class="chapter" data-copy="d15" aria-hidden="true">
+                  <h2 data-i18n-html="chapterD15Title">回款延期，<br />从看多转为观望。</h2>
+                  <p data-i18n-html="chapterD15Body">
+                    基准目标价由 140 美元下调至 132 美元。
+                  </p>
+                </div>
+              </div>
+              <div class="choices">
+                <div id="period" class="select" role="group" data-i18n-aria="periodAria" aria-label="查看哪一季的数据">
+                  <button data-quarter="0" aria-pressed="false" data-i18n="priorQuarter">上季</button>
+                  <button data-quarter="1" aria-pressed="true" data-i18n="currentQuarter">本季</button>
+                </div>
+                <div id="dates" class="select" role="group" data-i18n-aria="datesAria" aria-label="选择报告日期" hidden>
+                  <button data-day="14" aria-pressed="false" data-i18n="dec14">12 月 14 日</button>
+                  <button data-day="15" aria-pressed="true" data-i18n="dec15">12 月 15 日</button>
+                </div>
+              </div>
+            </div>
+            <div class="figure">
+              <div id="study" role="img" aria-label="毛利率上升，自由现金流下降"></div>
+              <div class="legend shown" data-label="0">
+                <div class="metric profit">
+                  <h3 data-i18n="marginTitle">毛利率</h3>
+                  <p><strong id="margin">40.6</strong><em data-i18n="marginUnit">%</em></p>
+                </div>
+                <div class="metric free">
+                  <h3 data-i18n="cashTitle">自由现金流</h3>
+                  <p><strong id="cash">9.8</strong><em data-i18n="cashUnit">亿美元</em></p>
+                </div>
+              </div>
+              <div class="legend" data-label="1" aria-hidden="true"><p id="cash-value"></p></div>
+              <div class="legend" data-label="2" aria-hidden="true"><p id="dateline"></p></div>
+            </div>
+          </div>
+          <div role="group" data-i18n-aria="tracksAria" aria-label="追踪章节" class="tracks">
+            <button data-at="0" aria-pressed="true"><span>01</span><b data-i18n="track1">季度对比</b></button>
+            <button data-at="1" aria-pressed="false"><span>02</span><b data-i18n="track2">现金流分析</b></button>
+            <button data-at="2" aria-pressed="false"><span>03</span><b data-i18n="track3">目标价复核</b></button>
+          </div>
+        </div>
+      </section>
+
+      <section id="diary" class="journal shell" aria-labelledby="diary-heading">
+        <p class="kicker"><b data-i18n="journalKicker">投资日记</b></p>
+        <h2 id="diary-heading" data-i18n="journalTitle">回到决策那一天。</h2>
+        <p class="lead" data-i18n="journalLead">从看多到观望，逐日回看判断依据。</p>
+        <div class="calendar">
+          <p class="month" data-i18n="monthLabel">2026 年 12 月</p>
+          <div class="calstrip" role="group" data-i18n-aria="calstripAria" aria-label="按日期翻看日记">
+            <button class="calarr" data-go="14" data-i18n-aria="prevDayAria" aria-label="切换到 14 日">
+              <svg class="flip" aria-hidden="true"><use href="#chevron" /></svg>
+            </button>
+            <div class="date-mask"><div class="rail"></div></div>
+            <button class="calarr" data-go="15" data-i18n-aria="nextDayAria" aria-label="切换到 15 日">
+              <svg aria-hidden="true"><use href="#chevron" /></svg>
+            </button>
+          </div>
+        </div>
+        <article class="entry" data-i18n-aria="entryAria" aria-label="投资日记">
+          <div class="original">
+            <h3>
+              <span data-i18n="originalTitle">初始判断</span>
+              <time datetime="2026-12-14" data-i18n="dec14">12 月 14 日</time>
+              <span class="rev-tag">v1</span>
+            </h3>
+            <blockquote data-i18n-html="originalQuote">毛利率与现金流背离。<br />关键在于客户能否按期付款。</blockquote>
+          </div>
+          <div class="record" aria-live="polite" aria-atomic="true">
+            <h3>
+              <span id="entry-title">次日修订</span
+              ><time id="entry-date" datetime="2026-12-15">12 月 15 日</time>
+              <span id="entry-rev" class="rev-tag">v2</span>
+            </h3>
+            <p id="entry-summary">回款延期，转为观望。基准目标价降至 132 美元。</p>
+            <p id="next">核查其他客户的回款进度。</p>
+          </div>
+        </article>
+      </section>
+      <section id="privacy" class="privacy shell" aria-labelledby="privacy-title">
+        <div class="privacy-art" aria-hidden="true"></div>
+        <div class="privacy-copy">
+          <p class="kicker"><b data-i18n="privacyKicker">数据隐私</b></p>
+          <h2 id="privacy-title">
+            <span class="title-start" data-i18n="privacyTitleLead">投研资料，</span
+            ><span data-i18n="privacyTitleAccent">本机保存。</span>
+          </h2>
+          <p class="lead" data-i18n-html="privacyLead">
+            可用 Ollama 或 LM&nbsp;Studio 运行本地模型。
+          </p>
+          <dl>
+            <div>
+              <dt data-i18n="privacyDt1">市场数据</dt>
+              <dd data-i18n-html="privacyDd1">
+                以只读方式获取行情、财报与资讯。<span>绝不连接券商账户</span>，不执行交易。
+              </dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+      <section id="closing" aria-labelledby="signature">
+        <h2 id="signature"><span class="traday-wordmark">Traday</span></h2>
+        <p data-i18n="closingLine">用下一份财报，检验今天的判断。</p>
+      </section>
+    </main>
+    <footer class="shell">
+      <a class="footer-brand" href="#top">
+        <b class="footer-mark"><span class="sr-only">Traday</span></b>
+        <span data-i18n="footerTag">个人投资智能体</span>
+      </a>
+      <p data-i18n="footerSupport">支持 Codex、Claude Code、Antigravity 及本地模型。</p>
+      <div class="footer-links">
+        <a class="textlink up" href="https://github.com/Fengrui-Liu/traday" data-i18n="footerGithub">GitHub</a>
+        <a class="textlink up" href="#top">
+          <span data-i18n="backToTop">回到顶部</span> <svg class="flip" aria-hidden="true"><use href="#down" /></svg>
+        </a>
+      </div>
+    </footer>
+  </body>
+</html>

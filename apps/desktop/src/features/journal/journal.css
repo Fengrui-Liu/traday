@@ -1,0 +1,1559 @@
+/* Personal Investment Journal — styled strictly with traday native theme tokens.
+   Shared primitives (.wp-*, .jm-pill, .jm-empty-card, .jm-inline-error, .jf-del-icon,
+   and unified OpenUI button styles) live in ../shared.css. */
+
+.jd-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 16px var(--margin-x) 16px;
+  gap: 10px;
+  overflow: hidden;
+}
+.jd-detail-root {
+  padding: 0;
+  gap: 0;
+}
+.jd-top-chrome {
+  flex: none;
+  padding: 14px var(--margin-x) 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Flush Edge-to-Edge Journal Matrix Root */
+.jm-root {
+  padding-bottom: 0;
+  gap: 0;
+}
+.jm-root .wp-header {
+  margin-bottom: 10px;
+}
+.jm-root .wp-bar {
+  margin-inline: calc(-1 * var(--margin-x));
+  padding-inline: var(--margin-x);
+}
+.jm-root .jm-empty-card,
+.jm-root .wp-loading,
+.jm-root .jm-inline-error {
+  margin-top: 14px;
+  margin-bottom: 16px;
+}
+
+/* Journal Stance Tones */
+.jm-stance-holding {
+  background: var(--tint);
+  color: var(--accent);
+}
+.jm-stance-abandoned {
+  background: var(--control-tint);
+  color: var(--control-ink);
+}
+.jm-stance-focused {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  color: var(--accent);
+}
+.jm-stance-watching {
+  background: var(--page);
+  color: var(--muted);
+  border: 1px solid var(--hair);
+}
+.jm-stance-txt-holding,
+.jm-stance-txt-focused {
+  color: var(--accent);
+}
+.jm-stance-txt-abandoned {
+  color: var(--j-down);
+}
+.jm-stance-txt-watching {
+  color: var(--ink);
+}
+
+/* Compact Matrix Date Range */
+.jm-date-range {
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
+.jm-date-range input {
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  outline: none;
+  width: 92px;
+}
+.jm-range-sep {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Edge-to-Edge High-Density Matrix (flush under .wp-bar, zero outer box) */
+.jm-matrix-shell {
+  flex: 1;
+  min-height: 0;
+  margin-inline: calc(-1 * var(--margin-x));
+  background: var(--panel);
+  border: 0;
+  border-radius: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.jm-matrix-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.jm-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+}
+.jm-th-corner {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  width: 196px;
+  min-width: 196px;
+  padding: 13px 14px 13px var(--margin-x);
+  background: color-mix(in srgb, var(--page) 70%, var(--panel));
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  vertical-align: top;
+  text-align: left;
+  font-weight: 400;
+}
+.jm-corner-top {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.jm-corner-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.jm-corner-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+.jm-corner-foot {
+  margin-top: 46px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.jm-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* Sticky Ticker Column Header */
+.jm-th-ticker {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  width: 276px;
+  min-width: 268px;
+  padding: 11px 13px;
+  background: var(--panel);
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  vertical-align: top;
+  text-align: left;
+  font-weight: 400;
+}
+.jm-th-ticker.is-selected {
+  background: color-mix(in srgb, var(--accent) 4.5%, var(--panel));
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.jm-th-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jm-th-ident {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.jm-th-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+}
+.jm-th-sym {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.jm-th-cn {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-th-edit {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px;
+  border-radius: 5px;
+  cursor: pointer;
+  opacity: 0.55;
+  display: inline-flex;
+  align-items: center;
+}
+.jm-th-ticker:hover .jm-th-edit {
+  opacity: 1;
+}
+.jm-th-edit:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.jm-th-price-col {
+  text-align: right;
+  flex: none;
+}
+.jm-th-price {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.jm-th-chg {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* 60D Sparkline */
+.jm-spark-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 7px;
+}
+.jm-spark {
+  width: 100%;
+  height: 26px;
+  display: block;
+}
+.jm-spark-line {
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.jm-spark-area {
+  opacity: 0.12;
+}
+.jm-spark.is-up .jm-spark-line {
+  stroke: var(--j-up);
+}
+.jm-spark.is-up .jm-spark-area {
+  fill: var(--j-up);
+}
+.jm-spark.is-down .jm-spark-line {
+  stroke: var(--j-down);
+}
+.jm-spark.is-down .jm-spark-area {
+  fill: var(--j-down);
+}
+.jm-spark-empty {
+  width: 100%;
+  height: 26px;
+  display: flex;
+  align-items: center;
+}
+.jm-spark-empty span {
+  width: 100%;
+  border-top: 1px dashed var(--hair);
+}
+.jm-spark-label {
+  font-size: 10px;
+  color: var(--muted);
+  flex: none;
+}
+
+/* Standard PE / Fwd PE Row */
+.jm-val-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid color-mix(in srgb, var(--hair) 70%, transparent);
+}
+.jm-val-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 11px;
+}
+.jm-val-k {
+  color: var(--muted);
+}
+.jm-val-v {
+  font-weight: 650;
+  color: var(--ink);
+}
+.jm-catalyst-line {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-catalyst-line.has-catalyst {
+  color: var(--control-ink);
+  font-weight: 500;
+}
+.jm-catalyst-line span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+/* Sticky Left Date Column */
+.jm-td-date {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: color-mix(in srgb, var(--page) 45%, var(--panel));
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  vertical-align: top;
+  padding: 0;
+  font-weight: 400;
+  text-align: left;
+}
+.jm-td-date.is-selected {
+  background: color-mix(in srgb, var(--accent) 4.5%, var(--panel));
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.jm-date-card {
+  width: 100%;
+  min-height: 158px;
+  border: 0;
+  background: transparent;
+  padding: 12px 13px 12px var(--margin-x);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.jm-date-card:hover {
+  background: color-mix(in srgb, var(--hover) 55%, transparent);
+}
+.jm-date-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.jm-date-str {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.jm-date-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.jm-chev {
+  color: var(--muted);
+}
+.jm-date-headline {
+  font-size: 11.5px;
+  color: var(--ink);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.jm-date-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.jm-cnt {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  color: var(--muted);
+}
+.jm-cnt.is-bronze {
+  border-color: color-mix(in srgb, var(--control-ink) 35%, var(--hair));
+  color: var(--control-ink);
+  background: var(--control-tint);
+  font-weight: 600;
+}
+.jm-date-macro {
+  font-size: 11px;
+  color: var(--control-ink);
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 7px;
+  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.jm-date-macro span:first-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-date-macro.is-muted {
+  color: var(--muted);
+  border-style: dashed;
+}
+
+/* Matrix Cell */
+.jm-td-cell {
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  vertical-align: top;
+  padding: 0;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.jm-td-cell:hover {
+  background: color-mix(in srgb, var(--page) 70%, var(--panel));
+}
+.jm-td-cell.is-selected {
+  background: color-mix(in srgb, var(--accent) 4.5%, var(--panel));
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.jm-td-cell.is-empty {
+  cursor: default;
+}
+.jm-empty-cell-btn {
+  width: 100%;
+  height: 158px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  opacity: 0.4;
+  cursor: pointer;
+}
+.jm-empty-cell-btn:hover {
+  opacity: 1;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+
+.jm-cell {
+  padding: 11px 12px;
+  min-height: 158px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jm-cell-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.jm-stance-flow {
+  position: relative;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.jm-flow-prev,
+.jm-flow-arrow {
+  color: var(--muted);
+  font-weight: 500;
+}
+.jm-detail-hint {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  white-space: nowrap;
+  pointer-events: none;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--muted);
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.jm-td-cell:hover .jm-detail-hint,
+.jm-td-cell.is-selected .jm-detail-hint {
+  opacity: 1;
+}
+.jm-cell-price {
+  flex: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11.5px;
+}
+.jm-cell-price b {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+/* Borderless 3-Tier Target Price Strip (recessed surface grouping) */
+.jm-targets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+.jm-tier {
+  padding: 6px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  border-right: 1px solid color-mix(in srgb, var(--hair) 80%, transparent);
+  text-align: center;
+}
+.jm-tier:last-child {
+  border-right: 0;
+}
+.jm-tier.is-base {
+  background: var(--tint);
+}
+.jm-tier-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.jm-tier.is-base .jm-tier-label {
+  color: var(--accent);
+}
+.jm-tier-price {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+.jm-tier.is-base .jm-tier-price {
+  color: var(--accent);
+}
+.jm-tier-pct {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.jm-cell-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink);
+  font-weight: 500;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.jm-cell-summary.is-carried {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.jm-cell-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--hair) 70%, transparent);
+  font-size: 11px;
+}
+.jm-foot-note {
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-foot-alert {
+  color: var(--j-down);
+  background: var(--j-down-bg);
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jm-foot-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-weight: 600;
+}
+.jm-foot-badge.is-bronze {
+  background: var(--control-tint);
+  color: var(--control-ink);
+}
+.jm-foot-tag {
+  flex: none;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+/* =====================================================================
+   Stock Detail View with 4-Way Matrix D-Pad
+===================================================================== */
+.jd-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  flex: none;
+}
+.jd-id-block {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.jd-title-meta {
+  min-width: 0;
+}
+.jd-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jd-title-row h1 {
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  margin: 0;
+}
+.jd-sub-row {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Streamlined Inline 4-Way Matrix D-Pad (zero bulky outer box) */
+.jd-dpad-box {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 2px 0;
+}
+.jd-dpad-hints {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.5;
+  text-align: right;
+}
+.jd-dpad {
+  display: grid;
+  grid-template-columns: repeat(3, 26px);
+  grid-template-rows: repeat(2, 22px);
+  gap: 3px;
+}
+.jd-dpad-btn {
+  border: 1px solid var(--hair);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--ink);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.jd-dpad-btn:hover:not(:disabled) {
+  background: var(--tint);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.jd-dpad-btn:disabled {
+  opacity: 0.32;
+  background: transparent;
+  cursor: default;
+}
+.jd-dpad-btn.is-up-btn {
+  grid-column: 2;
+  grid-row: 1;
+}
+.jd-dpad-btn.is-left-btn {
+  grid-column: 1;
+  grid-row: 2;
+}
+.jd-dpad-btn.is-down-btn {
+  grid-column: 2;
+  grid-row: 2;
+}
+.jd-dpad-btn.is-right-btn {
+  grid-column: 3;
+  grid-row: 2;
+}
+
+.jd-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-bottom: 16px;
+  scrollbar-width: thin;
+}
+.jd-detail-root .jd-scroll {
+  padding: 16px var(--margin-x) 20px;
+}
+.jd-card {
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.jd-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jd-card-head h2 {
+  font-size: 14px;
+  font-weight: 650;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.jd-bronze-ico {
+  color: var(--accent);
+}
+.jd-head-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.jd-prose {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.72;
+  color: var(--ink);
+  max-width: 74ch;
+  white-space: pre-wrap;
+}
+.jd-summary-quote {
+  padding: 8px 12px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+
+/* Borderless 2-Column Context Split (History Compare | Invalidation) */
+.jd-context-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hair);
+}
+.jd-ctx-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.jd-ctx-col.is-alert {
+  padding: 9px 12px;
+  border-left: 2px solid var(--j-down);
+  background: var(--j-down-bg);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+.jd-sub-head {
+  font-size: 12px;
+  font-weight: 650;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jd-sub-head span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.jd-ctx-col.is-alert .jd-sub-head {
+  color: var(--j-down);
+}
+.jd-ctx-col p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.58;
+  color: var(--muted);
+}
+.jd-ctx-col.is-alert p {
+  color: var(--ink);
+}
+
+/* Flat Hairline Catalyst List */
+.jd-catalyst-list {
+  display: flex;
+  flex-direction: column;
+}
+.jd-catalyst-row {
+  padding: 9px 0;
+  border-top: 1px solid var(--hair);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.jd-catalyst-row:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+.jd-catalyst-row:last-child {
+  padding-bottom: 0;
+}
+.jd-catalyst-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.jd-catalyst-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.jd-catalyst-dot.is-past {
+  background: var(--muted);
+  opacity: 0.45;
+}
+.jd-catalyst-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.jd-catalyst-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.jd-catalyst-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Promoted Flat 2D Trajectory SVG & 1D Caliper */
+.jd-review-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jd-chart-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.jd-traj-wrap {
+  width: 100%;
+}
+.jd-traj-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+.jd-traj-band {
+  fill: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.jd-traj-rule {
+  stroke: var(--hair);
+  stroke-width: 1;
+}
+.jd-traj-rule.is-base {
+  stroke: color-mix(in srgb, var(--accent) 36%, transparent);
+  stroke-dasharray: 3 3;
+}
+.jd-traj-axis {
+  fill: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.jd-traj-axis.is-base {
+  fill: var(--accent);
+  font-weight: 650;
+}
+.jd-traj-base-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 3;
+}
+.jd-traj-price-line {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.jd-traj-live-link {
+  stroke: color-mix(in srgb, var(--ink) 35%, transparent);
+  stroke-width: 1.25;
+  stroke-dasharray: 2 3;
+}
+.jd-traj-node {
+  cursor: pointer;
+  outline: none;
+}
+.jd-traj-dot {
+  fill: var(--panel);
+  stroke: var(--ink);
+  stroke-width: 1.8;
+}
+.jd-traj-node:hover .jd-traj-dot,
+.jd-traj-node:focus-visible .jd-traj-dot {
+  stroke: var(--accent);
+  stroke-width: 2.2;
+}
+.jd-traj-node.is-active .jd-traj-dot {
+  fill: var(--accent);
+  stroke: var(--panel);
+  stroke-width: 1.6;
+}
+.jd-traj-halo {
+  fill: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.jd-traj-pill-bg {
+  fill: var(--ink);
+}
+.jd-traj-pill-txt {
+  fill: var(--panel);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.jd-traj-tick {
+  fill: var(--muted);
+  font-size: 10.5px;
+}
+.jd-traj-tick.is-active {
+  fill: var(--accent);
+  font-weight: 650;
+}
+
+/* Single-Entry Flat 1D Target Caliper */
+.jd-ruler-wrap {
+  padding: 24px 8px 6px;
+}
+.jd-ruler-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface);
+}
+.jd-ruler-band {
+  position: absolute;
+  left: 14%;
+  right: 14%;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.jd-tick {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 1.5px;
+  height: 11px;
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  border-radius: 1px;
+}
+.jd-tick.is-base {
+  width: 2px;
+  height: 15px;
+  background: var(--accent);
+}
+.jd-ruler-pin {
+  position: absolute;
+  top: -26px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+.jd-pin-tag {
+  background: var(--ink);
+  color: var(--panel);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.jd-pin-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ink);
+  border: 2px solid var(--panel);
+}
+
+/* Borderless 3-Column Target Strip */
+.jd-tier-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.jd-tier-cell {
+  padding: 8px 12px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  border-right: 1px solid color-mix(in srgb, var(--hair) 80%, transparent);
+}
+.jd-tier-cell:last-child {
+  border-right: 0;
+}
+.jd-tier-cell.is-base {
+  background: var(--tint);
+}
+.jd-tier-k {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.jd-tier-cell.is-base .jd-tier-k {
+  color: var(--accent);
+}
+.jd-tier-val {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+.jd-tier-val strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.jd-tier-cell.is-base .jd-tier-val strong {
+  color: var(--accent);
+}
+.jd-tier-val em {
+  font-style: normal;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* Pinned Non-Clipping Footer Verdict Bar */
+.jd-verdict-footer {
+  flex: none;
+  background: var(--panel);
+  border-top: 1px solid var(--hair);
+  padding: 10px var(--margin-x);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jd-verdict-btns {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+/* History & Methods Tabs */
+.jd-history-list,
+.jd-methods-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.jd-history-item,
+.jd-method-item {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jd-method-item {
+  cursor: pointer;
+}
+.jd-method-item:hover {
+  border-color: var(--accent);
+}
+.jd-history-head,
+.jd-method-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.jd-history-time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.jd-history-inv {
+  margin: 0;
+  font-size: 12px;
+  color: var(--j-down);
+}
+
+/* =====================================================================
+   Daily Layered Record View
+===================================================================== */
+.jday-title-group {
+  align-items: center;
+}
+.jday-note {
+  margin: 0;
+  flex: 1;
+  min-width: 180px;
+}
+.jday-counters {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.jday-counters b {
+  color: var(--ink);
+  font-size: 11.5px;
+  margin-left: 3px;
+}
+.jday-counters .jday-bronze {
+  color: var(--control-ink);
+}
+.jday-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.jday-sec-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.jday-sec-head h2 {
+  font-size: 13.5px;
+  font-weight: 650;
+  margin: 0;
+}
+.jday-events-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.jday-event-card {
+  padding: 13px 15px;
+  gap: 6px;
+}
+.jday-event-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.jday-event-card h3 {
+  font-size: 13.5px;
+  font-weight: 650;
+  margin: 0;
+}
+.jday-event-card p {
+  margin: 0;
+  line-height: 1.55;
+}
+.jday-macro-list {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.jday-macro-row {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--hair);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+.jday-macro-row:last-child {
+  border-bottom: 0;
+}
+.jday-macro-body h3 {
+  font-size: 13.5px;
+  font-weight: 650;
+  margin: 0 0 3px;
+}
+.jday-macro-body p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.jday-evidence {
+  flex: none;
+  padding: 3px 10px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--hair);
+}
+.jday-evidence.is-support {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--hair));
+}
+.jday-evidence.is-mixed {
+  background: var(--j-warn-bg);
+  color: var(--j-warn);
+  border-color: color-mix(in srgb, var(--j-warn) 28%, var(--hair));
+}
+.jday-evidence.is-against {
+  background: var(--j-down-bg);
+  color: var(--j-down);
+  border-color: color-mix(in srgb, var(--j-down) 28%, var(--hair));
+}
+.jday-table-wrap {
+  padding: 0;
+  overflow: auto;
+}
+.jday-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.jday-table th {
+  text-align: left;
+  padding: 9px 14px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--page) 60%, var(--panel));
+  border-bottom: 1px solid var(--hair);
+}
+.jday-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hair);
+  vertical-align: middle;
+}
+.jday-table tr:last-child td {
+  border-bottom: 0;
+}
+.jday-table tbody tr {
+  cursor: pointer;
+}
+.jday-table tbody tr:hover {
+  background: color-mix(in srgb, var(--page) 75%, var(--panel));
+}
+.jday-table .is-right {
+  text-align: right;
+}
+.jday-table .is-nowrap {
+  white-space: nowrap;
+}
+.jday-empty-inline {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 15px;
+}
+
+/* =====================================================================
+   Forms & AI Proposal Card in Assistant
+===================================================================== */
+.jf-form {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.jf-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  min-width: 0;
+}
+.jf-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.jf-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.jf-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.jf-grid-2-tight {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.jf-target-box {
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.jf-target-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+}
+.jf-target-box label.is-base {
+  color: var(--accent);
+}
+.jf-pct-hint {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--muted);
+  margin-left: 4px;
+}
+.jf-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+}
+.jf-sublist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+}
+.jf-catalyst-row {
+  display: grid;
+  grid-template-columns: 102px 1.2fr 132px 1fr 28px;
+  gap: 8px;
+  align-items: center;
+}
+.jf-macro-edit-card {
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.jf-macro-edit-top {
+  display: grid;
+  grid-template-columns: 1fr 100px 28px;
+  gap: 8px;
+  align-items: center;
+}
+
+/* AI Assistant Journal Confirmation Card */
+.journal-suggestion .js-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+.journal-suggestion .js-targets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--page);
+  overflow: hidden;
+  margin: 8px 0;
+}
+.journal-suggestion .js-tier {
+  padding: 5px 4px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border-right: 1px solid var(--hair);
+}
+.journal-suggestion .js-tier:last-child {
+  border-right: 0;
+}
+.journal-suggestion .js-tier.is-base {
+  background: var(--tint);
+  color: var(--accent);
+}
+.journal-suggestion .js-tier span {
+  font-size: 10px;
+  color: var(--muted);
+}
+.journal-suggestion .js-tier.is-base span {
+  color: var(--accent);
+}
+.journal-suggestion .js-tier b {
+  font-size: 12px;
+}
+.journal-suggestion .js-extra {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin: 4px 0;
+}
+
+@container (max-width: 780px) {
+  .jd-dpad-hints {
+    display: none;
+  }
+  .jd-context-grid,
+  .jday-events-grid,
+  .jf-grid-4,
+  .jf-grid-3,
+  .jf-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .jf-catalyst-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container (max-width: 640px) {
+  .jd-top-chrome {
+    padding: 12px 16px 0;
+  }
+  .jd-detail-root .jd-scroll {
+    padding: 14px 16px 16px;
+  }
+  .jd-verdict-footer {
+    padding: 10px 16px;
+  }
+  .jd-tier-cell {
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 7px 6px;
+  }
+  .jm-root .wp-bar,
+  .jm-matrix-shell {
+    margin-inline: -16px;
+  }
+  .jm-root .wp-bar {
+    padding-inline: 16px;
+  }
+  .jm-th-corner {
+    width: 164px;
+    min-width: 164px;
+    padding-left: 16px;
+  }
+  .jm-date-card {
+    padding-left: 16px;
+  }
+  .jm-th-ticker {
+    width: 244px;
+    min-width: 236px;
+  }
+  .jm-date-range {
+    flex: 1 1 auto;
+    max-width: 100%;
+  }
+  .jm-date-range input {
+    width: 84px;
+    min-width: 0;
+    flex: 1;
+  }
+}

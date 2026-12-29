@@ -1,0 +1,648 @@
+/* Shared UI primitives reused across Journal, News, Sidebar, and Modals. */
+.app {
+  --j-up: #1f7a4d;
+  --j-up-bg: color-mix(in srgb, #1f7a4d 9%, var(--panel));
+  --j-down: #c43e2f;
+  --j-down-bg: color-mix(in srgb, #c43e2f 9%, var(--panel));
+  --j-warn: #9a5b13;
+  --j-warn-bg: color-mix(in srgb, #9a5b13 10%, var(--panel));
+}
+.app.dark {
+  --j-up: #52c48c;
+  --j-up-bg: color-mix(in srgb, #52c48c 13%, var(--panel));
+  --j-down: #eb786a;
+  --j-down-bg: color-mix(in srgb, #eb786a 13%, var(--panel));
+  --j-warn: #e0a958;
+  --j-warn-bg: color-mix(in srgb, #e0a958 14%, var(--panel));
+}
+
+.is-up {
+  color: var(--j-up);
+}
+.is-down {
+  color: var(--j-down);
+}
+.is-flat {
+  color: var(--muted);
+}
+
+.jm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.jm-pill.is-pine {
+  background: var(--tint);
+  color: var(--accent);
+}
+.jm-pill.is-bronze {
+  background: var(--control-tint);
+  color: var(--control-ink);
+}
+.jm-pill.is-neutral {
+  background: var(--surface);
+  color: var(--muted);
+}
+.jm-pill.is-alert {
+  background: var(--j-down-bg);
+  color: var(--j-down);
+}
+
+/* Sidebar Review Badge */
+.nav-link .nav-badge {
+  margin-left: auto;
+  margin-right: 8px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 10.5px;
+  font-style: normal;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.nav[data-expanded="false"] .nav-link .nav-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  margin: 0;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  font-size: 9.5px;
+}
+
+/* =========================================================================
+   Unified Button System (layered on OpenUI <Button> + tradayLight/DarkTheme)
+   - Primary   (<Button>):                   unified bronze brand CTA
+   - Secondary (<Button variant="secondary">): hairline paper button (+ .is-active tint)
+   - Tertiary  (<Button variant="tertiary">):  quiet ghost button
+   - Destructive (<Button buttonType="destructive">): flat crimson CTA
+   ========================================================================= */
+.openui-button-base {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.openui-button-base:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.openui-button-base-primary {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.app.dark .openui-button-base-primary {
+  font-weight: 600;
+}
+.openui-button-base-secondary {
+  background-color: var(--panel);
+  border-color: var(--hair);
+  color: var(--ink);
+  box-shadow: none;
+}
+.openui-button-base-secondary:not(:disabled):hover {
+  background-color: var(--hover);
+  border-color: color-mix(in srgb, var(--muted) 42%, var(--hair));
+  box-shadow: none;
+}
+.openui-button-base-secondary.is-active {
+  background-color: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--hair));
+  color: var(--accent);
+  font-weight: 600;
+}
+.openui-button-base-secondary.is-active:not(:disabled):hover {
+  background-color: color-mix(in srgb, var(--accent) 18%, var(--panel));
+}
+.openui-button-base-destructive-primary {
+  box-shadow: none;
+}
+
+/* Inline Error Banner */
+.jm-inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--j-down-bg);
+  color: var(--j-down);
+  font-size: 12px;
+}
+
+/* Empty State Card (shared across Boards, Journal, News, and Methods) */
+.jm-empty-card {
+  flex: 1;
+  min-height: 260px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 36px 24px;
+  gap: 10px;
+}
+.jm-empty-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: var(--radius-lg);
+  background: var(--tint);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  margin-bottom: 4px;
+}
+.jm-empty-card h2 {
+  font-size: 18px;
+  font-weight: 600;
+}
+.jm-empty-card p {
+  max-width: 460px;
+  color: var(--muted);
+  line-height: 1.7;
+  font-size: 13px;
+}
+.jm-empty-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+/* Icon Delete Button */
+.jf-del-icon {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.jf-del-icon:hover {
+  background: var(--j-down-bg);
+  color: var(--j-down);
+}
+
+/* =========================================================================
+   Unified Workspace Page Header & Flush Filter Bar (Journal, News, Methods)
+   ========================================================================= */
+.wp-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 16px var(--margin-x) 16px;
+  gap: 10px;
+  overflow: hidden;
+}
+.wp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex: none;
+  min-height: 30px;
+}
+.wp-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.wp-title-group h1 {
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  margin: 0;
+}
+.wp-subtitle {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.wp-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wp-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hair);
+  flex: none;
+}
+.wp-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.wp-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+.wp-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.wp-tab.is-active {
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.wp-tab span {
+  font-size: 11px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.wp-bar-sep {
+  width: 1px;
+  height: 15px;
+  background: var(--hair);
+  margin: 0 3px;
+  flex: none;
+}
+.wp-bar-tools {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.wp-search {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 220px;
+  transition: border-color 120ms ease;
+}
+.wp-search:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--hair));
+}
+.wp-search input {
+  border: 0;
+  background: transparent;
+  outline: none;
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.wp-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink);
+  transition: border-color 120ms ease;
+}
+.wp-select-wrap.is-md {
+  height: 32px;
+  border-radius: 8px;
+}
+.wp-select-wrap.is-full {
+  display: flex;
+  width: 100%;
+}
+.wp-select-wrap:hover {
+  border-color: color-mix(in srgb, var(--muted) 50%, var(--hair));
+}
+.wp-select-wrap:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--hair));
+}
+.wp-select-wrap > select {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 100%;
+  padding: 0 24px 0 9px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  outline: none;
+  cursor: pointer;
+}
+.wp-select-wrap.is-md > select {
+  padding: 0 28px 0 10px;
+  font-size: 13px;
+}
+.wp-select-wrap > select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.wp-select-caret {
+  position: absolute;
+  right: 7px;
+  pointer-events: none;
+  color: var(--muted);
+}
+.wp-select-wrap.is-md .wp-select-caret {
+  right: 9px;
+}
+
+/* Unified Custom Checkbox (works for both controlled & uncontrolled inputs) */
+.wp-check {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+.wp-check > input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+.wp-check:has(> input:focus-visible) .wp-checkbox {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.wp-check:has(> input:disabled) {
+  opacity: 0.55;
+  cursor: default;
+}
+.wp-checkbox {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1.5px solid color-mix(in srgb, var(--muted) 45%, var(--hair));
+  background: var(--panel);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+}
+.app.dark .wp-checkbox {
+  color: var(--accent-ink);
+}
+.wp-checkbox svg {
+  opacity: 0;
+  transform: scale(0.7);
+  transition:
+    opacity 100ms ease,
+    transform 100ms ease;
+}
+.wp-check:has(> input:checked) .wp-checkbox {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.wp-check:has(> input:checked) .wp-checkbox svg {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* Unified Segmented Switch Pill (News translation, per-row toggle, Settings local preset) */
+.wp-seg {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--hair);
+  background: color-mix(in srgb, var(--hover) 72%, var(--panel));
+  color: var(--ink);
+  font-size: 12px;
+  width: fit-content;
+}
+.wp-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+.wp-seg-btn:hover {
+  color: var(--ink);
+}
+.wp-seg-btn.is-active {
+  background: var(--tint);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.wp-seg-btn.is-surface {
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow:
+    0 1px 2px rgba(24, 24, 24, 0.06),
+    inset 0 0 0 1px var(--hair);
+}
+.wp-seg.is-mini {
+  height: 23px;
+  padding: 2px;
+  border-radius: 7px;
+  font-size: 11px;
+}
+.wp-seg.is-mini .wp-seg-btn {
+  height: 17px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+}
+.wp-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: var(--ink);
+  font-size: 12px;
+  flex: none;
+}
+.wp-banner.is-warn {
+  background: var(--control-tint);
+  color: var(--control-ink);
+}
+.wp-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  padding-bottom: 16px;
+}
+
+/* Quiet Flat 2D Loading Panel (2px hairline progress + neutral skeleton rows) */
+.wp-loading {
+  position: relative;
+  flex: 1;
+  min-height: 220px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.wp-loading-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--hair);
+  overflow: hidden;
+}
+.wp-loading-bar::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 34%;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: wp-progress 1.4s ease-in-out infinite;
+}
+@keyframes wp-progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(390%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wp-loading-bar::after {
+    animation: none;
+    transform: translateX(65%);
+  }
+}
+.wp-loading-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.wp-skeleton-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wp-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.wp-skeleton {
+  height: 12px;
+  border-radius: 4px;
+  background: var(--surface);
+}
+.wp-skeleton.is-short {
+  width: 72px;
+  flex: none;
+}
+.wp-skeleton.is-wide {
+  flex: 1;
+}
+.wp-skeleton.is-med {
+  width: 68%;
+}
+.wp-skeleton-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+}
+.wp-skeleton-tile {
+  height: 44px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+@container (max-width: 640px) {
+  .wp-page {
+    padding: 14px 16px;
+  }
+  .wp-title-group h1 {
+    font-size: 19px;
+  }
+  .wp-bar-tools {
+    width: 100%;
+    margin-left: 0;
+  }
+  .wp-search {
+    flex: 1 1 160px;
+    width: auto;
+  }
+}

@@ -1,0 +1,24 @@
+/* The symbol sets the scale for both the sidebar and the website. */
+.traday-lockup {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.205em;
+  width: max-content;
+  height: 1em;
+  color: #151412;
+  color: light-dark(#151412, #f6f4ee);
+}
+.traday-lockup::before {
+  content: "";
+  width: 1em;
+  height: 1em;
+  background: url("./brand-mark.svg") center / contain no-repeat;
+}
+.traday-wordmark {
+  font: 600 0.895em/1 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  letter-spacing: -0.035em;
+}
+.traday-lockup .traday-wordmark {
+  transform: translateY(-0.025em);
+}

@@ -1,0 +1,194 @@
+/* Native investment primitives (ValuationBand & Candlestick) styled with traday theme tokens. */
+.fin-band {
+  --fin-up: var(--j-up, #1f7a4d);
+  --fin-down: var(--j-down, #c43e2f);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 2px;
+  font-variant-numeric: tabular-nums;
+}
+.dark .fin-band,
+.dark .fin-candle {
+  --fin-up: var(--j-up, #52c48c);
+  --fin-down: var(--j-down, #eb786a);
+}
+.fin-band-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.fin-band-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.fin-band-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fin-band-current {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.fin-band-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 500;
+  background: var(--hover);
+  color: var(--muted);
+}
+.fin-band-badge--low {
+  background: var(--j-up-bg, color-mix(in srgb, var(--fin-up) 12%, transparent));
+  color: var(--fin-up);
+}
+.fin-band-badge--high {
+  background: var(--j-down-bg, color-mix(in srgb, var(--fin-down) 12%, transparent));
+  color: var(--fin-down);
+}
+.fin-band-badge--mid {
+  background: var(--tint);
+  color: var(--accent);
+}
+.fin-band-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface, var(--hover));
+  margin: 5px 0;
+}
+.fin-band-iqr {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.fin-band-median {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 1.5px;
+  transform: translateX(-50%);
+  background: var(--muted);
+  border-radius: 1px;
+}
+.fin-band-marker {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--panel);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 20%, transparent);
+  background: var(--accent);
+}
+.fin-band-marker--low {
+  background: var(--fin-up);
+}
+.fin-band-marker--high {
+  background: var(--fin-down);
+}
+.fin-band-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--muted);
+}
+.fin-band-caption {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.fin-candle {
+  --fin-up: var(--j-up, #1f7a4d);
+  --fin-down: var(--j-down, #c43e2f);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.fin-candle-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+.fin-candle-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.fin-candle-date {
+  color: var(--ink);
+  font-weight: 500;
+}
+.fin-candle-text-up {
+  color: var(--fin-up);
+}
+.fin-candle-text-down {
+  color: var(--fin-down);
+}
+.fin-candle-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.fin-candle-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.fin-candle-legend-item i {
+  display: inline-block;
+  width: 10px;
+  height: 2px;
+  border-radius: 1px;
+}
+.fin-candle-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+.fin-candle-grid {
+  stroke: var(--hair);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+.fin-candle-tick {
+  fill: var(--muted);
+  font-size: 10px;
+}
+.fin-candle-up {
+  fill: var(--fin-up);
+  stroke: var(--fin-up);
+}
+.fin-candle-down {
+  fill: var(--fin-down);
+  stroke: var(--fin-down);
+}
+.fin-candle-wick {
+  stroke-width: 1.25;
+}
+.fin-candle-vol {
+  opacity: 0.28;
+  stroke: none;
+}
+.fin-candle-cross {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}

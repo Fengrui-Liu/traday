@@ -1,0 +1,449 @@
+//! Separate, host-owned data store. Never accepts a database path or DDL from a tool.
+pub mod dataset;
+pub mod query;
+pub mod transport;
+use crate::model::Result;
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
+
+pub fn db(e: rusqlite::Error) -> String {
+    format!("本地数据仓库错误 · {e}")
+}
+#[derive(Default, Clone, Debug)]
+pub struct Stamp {
+    pub observed: String,
+    pub next_check: i64,
+    pub etag: Option<String>,
+    pub modified: Option<String>,
+}
+impl Stamp {
+    pub fn fresh(&self) -> bool {
+        self.next_check > Utc::now().timestamp()
+    }
+    pub fn renewed(&self, now: chrono::DateTime<Utc>, ttl: i64) -> Self {
+        Self {
+            observed: if self.observed.is_empty() {
+                now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            } else {
+                self.observed.clone()
+            },
+            next_check: now.timestamp() + ttl,
+            etag: self.etag.clone(),
+            modified: self.modified.clone(),
+        }
+    }
+    pub fn save(&self, c: &Connection, id: &str) -> rusqlite::Result<()> {
+        c.execute("INSERT INTO _sync VALUES(?1,?2,?3,?4,?5) ON CONFLICT(resource) DO UPDATE SET
+          observed=excluded.observed, next_check=excluded.next_check, etag=excluded.etag, modified=excluded.modified",
+          params![id,self.observed,self.next_check,self.etag,self.modified])?;
+        Ok(())
+    }
+}
+
+pub struct Warehouse {
+    path: PathBuf,
+    writer: Mutex<Connection>,
+    locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    host_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
+    downloads: Semaphore,
+    queries: Arc<Semaphore>,
+    #[cfg(test)]
+    _dir: Option<tempfile::TempDir>,
+    #[cfg(test)]
+    pub requests: std::sync::atomic::AtomicUsize,
+}
+impl Warehouse {
+    pub fn open(path: &Path) -> Result<Self> {
+        if path.is_symlink() {
+            return Err("数据仓库路径无效".into());
+        }
+        let c = Connection::open(path).map_err(db)?;
+        // Fail closed if the path has been pointed at a system database.
+        if c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('versions','dashboard_revisions','settings','data_plane','method_versions'))",[],|r|r.get::<_,bool>(0)).map_err(db)?{
+            return Err("系统库不能作为数据仓库".into())
+        }
+        c.execute_batch(include_str!("../sql/datasets.sql"))
+            .map_err(db)?;
+        migrate(&c).map_err(db)?;
+        Ok(Self {
+            path: path.into(),
+            writer: Mutex::new(c),
+            locks: Mutex::default(),
+            host_slots: Mutex::default(),
+            downloads: Semaphore::new(8),
+            queries: Arc::new(Semaphore::new(6)),
+            #[cfg(test)]
+            _dir: None,
+            #[cfg(test)]
+            requests: Default::default(),
+        })
+    }
+    #[cfg(test)]
+    pub fn test_directory(&self) -> &Path {
+        self.path.parent().unwrap()
+    }
+    #[cfg(test)]
+    pub fn temporary() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Self::open(&dir.path().join("datasets.sqlite")).unwrap();
+        storage._dir = Some(dir);
+        storage
+    }
+    pub fn with<T>(
+        &self,
+        action: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        let mut c = self.writer.lock().map_err(|_| "数据仓库不可用")?;
+        action(&mut c).map_err(db)
+    }
+    pub async fn with_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        action: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let warehouse = self.clone();
+        tokio::task::spawn_blocking(move || warehouse.with(action))
+            .await
+            .map_err(|_| "数据仓库写入已中断".to_owned())?
+    }
+    pub(crate) fn host_semaphore(&self, host: &str, max_concurrent: usize) -> Arc<Semaphore> {
+        let mut slots = self.host_slots.lock().unwrap();
+        slots
+            .entry(host.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(max_concurrent.max(1))))
+            .clone()
+    }
+    pub(crate) fn in_backoff(&self, host: &str) -> bool {
+        let now = Utc::now().timestamp_millis();
+        self.with(|c| {
+            let retry: Option<i64> = c
+                .query_row("SELECT retry_ms FROM _limits WHERE host=?1", [host], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(retry.is_some_and(|ms| ms > now))
+        })
+        .unwrap_or(false)
+    }
+    pub fn renew_stamp(&self, id: &str, stamp: &Stamp, ttl: i64) -> Result<()> {
+        let renewed = stamp.renewed(Utc::now(), ttl);
+        self.with(|c| renewed.save(c, id))
+    }
+    /// Atomically commits downloaded rows with the updated sync stamp, or saves only
+    /// the stamp when the remote returned 304 / no payload.
+    pub async fn commit_sync<P: Send + 'static>(
+        self: &Arc<Self>,
+        key: &str,
+        updated: &Stamp,
+        payload: Option<P>,
+        write: impl FnOnce(&rusqlite::Transaction<'_>, P, &str) -> rusqlite::Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let key_owned = key.to_owned();
+        let stamp = updated.clone();
+        match payload {
+            Some(data) => {
+                self.with_blocking(move |c| {
+                    let tx = c.transaction()?;
+                    write(&tx, data, &stamp.observed)?;
+                    stamp.save(&tx, &key_owned)?;
+                    tx.commit()
+                })
+                .await
+            }
+            None => self.with(|c| stamp.save(c, &key_owned)),
+        }
+    }
+    pub fn stamp(&self, id: &str) -> Result<Stamp> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT observed,next_check,etag,modified FROM _sync WHERE resource=?1",
+                [id],
+                |r| {
+                    Ok(Stamp {
+                        observed: r.get(0)?,
+                        next_check: r.get(1)?,
+                        etag: r.get(2)?,
+                        modified: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+        })
+    }
+    // Join a download by resource, not by caller, card, date window or script.
+    // Waiters check the committed cursor after obtaining the lock.
+    pub async fn lock(&self, key: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            locks.retain(|_, l| l.strong_count() > 0);
+            match locks.get(key).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(AsyncMutex::new(()));
+                    locks.insert(key.to_owned(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        lock.lock_owned().await
+    }
+}
+#[cfg(test)]
+mod tests;
+
+const SCHEMA_VERSION: i64 = 4;
+
+fn table_columns(
+    c: &Connection,
+    table: &str,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut stmt = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(cols)
+}
+
+fn migrate(c: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 2 {
+        let cols = table_columns(c, "stock_daily")?;
+        for (name, ddl) in [
+            (
+                "open",
+                "ALTER TABLE stock_daily ADD COLUMN open REAL CHECK(open IS NULL OR open > 0)",
+            ),
+            (
+                "high",
+                "ALTER TABLE stock_daily ADD COLUMN high REAL CHECK(high IS NULL OR high > 0)",
+            ),
+            (
+                "low",
+                "ALTER TABLE stock_daily ADD COLUMN low REAL CHECK(low IS NULL OR low > 0)",
+            ),
+            (
+                "volume",
+                "ALTER TABLE stock_daily ADD COLUMN volume INTEGER CHECK(volume IS NULL OR volume >= 0)",
+            ),
+            (
+                "source",
+                "ALTER TABLE stock_daily ADD COLUMN source TEXT NOT NULL DEFAULT 'yahoo' CHECK(source IN ('yahoo', 'stooq'))",
+            ),
+        ] {
+            if !cols.contains(name) {
+                c.execute(ddl, [])?;
+            }
+        }
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS stock_daily_source ON stock_daily(source, symbol, trade_date)",
+            [],
+        )?;
+
+        // Migrate any rows from early global_daily table into unified stock_daily, then drop it.
+        let has_global: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='global_daily')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_global {
+            c.execute_batch(
+                "INSERT OR IGNORE INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+                 SELECT symbol,trade_date,close,observed_at,open,high,low,volume,'stooq' FROM global_daily;
+                 DROP TABLE global_daily;",
+            )?;
+        }
+
+        // Remove redundant as_of column from early finnhub_metrics cache table if present.
+        let fh_cols = table_columns(c, "finnhub_metrics")?;
+        if fh_cols.contains("as_of") {
+            c.execute_batch(
+                "DROP TABLE finnhub_metrics;
+                 CREATE TABLE finnhub_metrics (
+                   symbol TEXT PRIMARY KEY,
+                   market_cap_m REAL,
+                   pe_ttm REAL,
+                   ps_ttm REAL,
+                   pb_quarterly REAL,
+                   beta REAL,
+                   week52_high REAL,
+                   week52_low REAL,
+                   dividend_yield_pct REAL,
+                   revenue_growth_ttm_yoy REAL,
+                   eps_growth_ttm_yoy REAL,
+                   gross_margin_ttm REAL,
+                   operating_margin_ttm REAL,
+                   net_margin_ttm REAL,
+                   roe_ttm REAL,
+                   roa_ttm REAL,
+                   observed_at TEXT NOT NULL
+                 ) STRICT, WITHOUT ROWID;
+                 DELETE FROM _sync WHERE resource LIKE 'finnhub/metrics/%';",
+            )?;
+        }
+    }
+    if version < 4 {
+        // Align legacy _company_financials source_type CHECK constraint and include filed_date in
+        // primary keys so amended filings preserve prior Point-in-Time disclosure versions.
+        let ddl: Option<String> = c
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='_company_financials'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ddl
+            .as_deref()
+            .is_some_and(|sql| !sql.contains("'sec_xbrl'") || !sql.contains("basis, filed_date"))
+        {
+            c.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE _company_financials_v4 (
+                   symbol TEXT NOT NULL,
+                   fiscal_year INTEGER NOT NULL CHECK(fiscal_year BETWEEN 1990 AND 2100),
+                   fiscal_period TEXT NOT NULL CHECK(fiscal_period IN ('Q1','Q2','Q3','Q4','FY')),
+                   basis TEXT NOT NULL CHECK(basis IN ('GAAP','Non-GAAP','IFRS')),
+                   period_start TEXT,
+                   period_end TEXT NOT NULL,
+                   filed_date TEXT NOT NULL,
+                   currency TEXT NOT NULL,
+                   form TEXT NOT NULL,
+                   revenue REAL,
+                   cost_of_revenue REAL,
+                   gross_profit REAL,
+                   r_and_d REAL,
+                   sga REAL,
+                   operating_income REAL,
+                   ebitda REAL,
+                   net_income REAL,
+                   eps_basic REAL,
+                   eps_diluted REAL,
+                   sbc REAL,
+                   operating_cash_flow REAL,
+                   capex REAL,
+                   free_cash_flow REAL,
+                   share_buybacks REAL,
+                   dividends_paid REAL,
+                   cash_and_short_term_investments REAL,
+                   total_debt REAL,
+                   accounts_receivable REAL,
+                   inventory REAL,
+                   deferred_revenue REAL,
+                   total_assets REAL,
+                   total_liabilities REAL,
+                   stockholders_equity REAL,
+                   shares_diluted REAL,
+                   gross_margin_pct REAL,
+                   operating_margin_pct REAL,
+                   net_margin_pct REAL,
+                   fcf_margin_pct REAL,
+                   guidance_revenue_low REAL,
+                   guidance_revenue_high REAL,
+                   guidance_eps_low REAL,
+                   guidance_eps_high REAL,
+                   accession TEXT NOT NULL,
+                   source_url TEXT NOT NULL,
+                   source_type TEXT NOT NULL CHECK(source_type IN ('sec_xbrl','sec_filing','earnings_release','investor_presentation','web_verified')),
+                   reported_by TEXT NOT NULL,
+                   verification TEXT NOT NULL CHECK(verification IN ('sec_matched','ai_extracted')),
+                   notes TEXT NOT NULL,
+                   batch_id TEXT NOT NULL,
+                   observed_at TEXT NOT NULL,
+                   CHECK(filed_date >= period_end),
+                   PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis, filed_date)
+                 ) STRICT, WITHOUT ROWID;
+                 INSERT INTO _company_financials_v4(
+                   symbol,fiscal_year,fiscal_period,basis,period_start,period_end,filed_date,currency,form,
+                   revenue,cost_of_revenue,gross_profit,r_and_d,sga,operating_income,ebitda,net_income,
+                   eps_basic,eps_diluted,sbc,operating_cash_flow,capex,free_cash_flow,share_buybacks,
+                   dividends_paid,cash_and_short_term_investments,total_debt,accounts_receivable,
+                   inventory,deferred_revenue,total_assets,total_liabilities,stockholders_equity,
+                   shares_diluted,gross_margin_pct,operating_margin_pct,net_margin_pct,fcf_margin_pct,
+                   guidance_revenue_low,guidance_revenue_high,guidance_eps_low,guidance_eps_high,
+                   accession,source_url,source_type,reported_by,verification,notes,batch_id,observed_at
+                 )
+                 SELECT
+                   symbol,fiscal_year,fiscal_period,basis,period_start,period_end,filed_date,currency,form,
+                   revenue,cost_of_revenue,gross_profit,r_and_d,sga,operating_income,ebitda,net_income,
+                   eps_basic,eps_diluted,sbc,operating_cash_flow,capex,free_cash_flow,share_buybacks,
+                   dividends_paid,cash_and_short_term_investments,total_debt,accounts_receivable,
+                   inventory,deferred_revenue,total_assets,total_liabilities,stockholders_equity,
+                   shares_diluted,gross_margin_pct,operating_margin_pct,net_margin_pct,fcf_margin_pct,
+                   guidance_revenue_low,guidance_revenue_high,guidance_eps_low,guidance_eps_high,
+                   accession,source_url,
+                   CASE source_type
+                     WHEN 'sec_xbrl' THEN 'sec_xbrl'
+                     WHEN 'sec_filing' THEN 'sec_filing'
+                     WHEN 'earnings_release' THEN 'earnings_release'
+                     WHEN 'investor_presentation' THEN 'investor_presentation'
+                     WHEN 'web_verified' THEN 'web_verified'
+                     ELSE 'web_verified'
+                   END,
+                   reported_by,verification,notes,batch_id,observed_at
+                 FROM _company_financials;
+                 DROP TABLE _company_financials;
+                 ALTER TABLE _company_financials_v4 RENAME TO _company_financials;
+                 CREATE INDEX IF NOT EXISTS company_financials_date ON _company_financials(symbol, filed_date, period_end);
+                 CREATE INDEX IF NOT EXISTS company_financials_batch ON _company_financials(batch_id);
+                 COMMIT;",
+            )?;
+        }
+
+        let metrics_ddl: Option<String> = c
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='_company_financial_metrics'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if metrics_ddl
+            .as_deref()
+            .is_some_and(|sql| !sql.contains("metric_key, filed_date"))
+        {
+            c.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE _company_financial_metrics_v4 (
+                   symbol TEXT NOT NULL,
+                   fiscal_year INTEGER NOT NULL CHECK(fiscal_year BETWEEN 1990 AND 2100),
+                   fiscal_period TEXT NOT NULL CHECK(fiscal_period IN ('Q1','Q2','Q3','Q4','FY')),
+                   basis TEXT NOT NULL CHECK(basis IN ('GAAP','Non-GAAP','IFRS')),
+                   metric_key TEXT NOT NULL,
+                   filed_date TEXT NOT NULL,
+                   metric_label TEXT NOT NULL,
+                   metric_group TEXT NOT NULL,
+                   value REAL NOT NULL,
+                   unit TEXT NOT NULL,
+                   source_url TEXT NOT NULL,
+                   note TEXT NOT NULL,
+                   batch_id TEXT NOT NULL,
+                   observed_at TEXT NOT NULL,
+                   PRIMARY KEY(symbol, fiscal_year, fiscal_period, basis, metric_key, filed_date)
+                 ) STRICT, WITHOUT ROWID;
+                 INSERT INTO _company_financial_metrics_v4(
+                   symbol,fiscal_year,fiscal_period,basis,metric_key,filed_date,metric_label,
+                   metric_group,value,unit,source_url,note,batch_id,observed_at
+                 )
+                 SELECT
+                   symbol,fiscal_year,fiscal_period,basis,metric_key,filed_date,metric_label,
+                   metric_group,value,unit,source_url,note,batch_id,observed_at
+                 FROM _company_financial_metrics;
+                 DROP TABLE _company_financial_metrics;
+                 ALTER TABLE _company_financial_metrics_v4 RENAME TO _company_financial_metrics;
+                 CREATE INDEX IF NOT EXISTS company_financial_metrics_date
+                   ON _company_financial_metrics(symbol, filed_date, metric_key);
+                 CREATE INDEX IF NOT EXISTS company_financial_metrics_batch
+                   ON _company_financial_metrics(batch_id);
+                 COMMIT;",
+            )?;
+        }
+    }
+    if version < SCHEMA_VERSION {
+        c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
