@@ -11,7 +11,7 @@ import {
 } from "@openuidev/react-headless"
 import { useEffect, useRef, useImperativeHandle, useState, type Ref } from "react"
 import { useTranslation } from "react-i18next"
-import { remoteHistory, type RemoteScope, type Transcript } from "../../lib/ipc/assistant"
+import type { remoteHistory, Transcript } from "../../lib/ipc/assistant"
 import type { Filters } from "../boards/board"
 import type { Preview } from "../boards/dashboardPlan"
 import { tr } from "../../lib/i18n"
@@ -24,8 +24,6 @@ const titleOf = (message: Message) => {
   const text = typeof message.content === "string" ? message.content : ""
   return text.replace(/\s+/g, " ").trim().slice(0, 60) || tr("nav.newChat")
 }
-
-export const codexHistory = (scope: RemoteScope) => remoteHistory("codex", scope)
 
 // Retain only locally validated previews for matching turns. Never replay a tool from a transcript.
 export function mergeHistory(history: Transcript, local: Message[]): Message[] {

@@ -41,7 +41,6 @@ type SurfaceProps = {
   onSave?: (program: Program) => void
 }
 export function Surface({ program, ...props }: SurfaceProps) {
-  const { t } = useTranslation()
   const context = useContext(DataContext)
   const { date } = context
   const catalog = useMemo(
