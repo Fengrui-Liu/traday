@@ -317,9 +317,6 @@
   }
 }
 
-.accent-ico {
-  color: var(--accent);
-}
 @keyframes nf-spin {
   to {
     transform: rotate(360deg);

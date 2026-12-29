@@ -1,7 +1,6 @@
 // Match TodayBoard and WorkspaceSidebarState. The expanded rail never takes canvas space.
 export const railWidth = 56
 export const minMainWidth = 720
-export const maxBoardContentWidth = 1440
 export const minAssistantWidth = 280
 export const maxAssistantWidth = 600
 export const minWindowWidth = 800

@@ -228,29 +228,12 @@ export const en: Record<keyof TranslationDict, string> = {
   "board.quoteAndAsk": "Quote & ask",
   "board.expand": "Expand",
 
-  // Surface & Finance Components
+  // Surface
   "surface.sourceDisabled": "Data source is disabled or removed",
   "surface.sourceUnauthorized": "Data source is unauthorized or disabled",
   "surface.saveFilters": "Save current filters to draft",
   "surface.provenance": "Sources",
   "surface.loadFailed": "Failed to load data",
-  "finance.percentile": "{{rank}}% pct · {{level}}",
-  "finance.levelLow": "Low",
-  "finance.levelMid": "Mid",
-  "finance.levelHigh": "High",
-  "finance.historyBand": "{{label}} historical range",
-  "finance.medianTitle": "Median: {{value}}",
-  "finance.currentTitle": "Current: {{value}}",
-  "finance.lowLabel": "Low {{value}}",
-  "finance.medianLabel": "Med {{value}}",
-  "finance.highLabel": "High {{value}}",
-  "finance.noOhlc": "No valid OHLC candlestick data available",
-  "finance.open": "O {{value}}",
-  "finance.high": "H {{value}}",
-  "finance.low": "L {{value}}",
-  "finance.close": "C {{value}}",
-  "finance.vol": "Vol {{value}}",
-  "finance.ohlcChart": "OHLC Candlestick Chart",
 
   // Settings Page
   "settings.title": "Settings",
@@ -918,7 +901,6 @@ export const en: Record<keyof TranslationDict, string> = {
   "journal.detail.tbd": "TBD",
   "journal.detail.occurred": "Past",
   "journal.detail.reviewCardHeading": "Target Trajectory & Range",
-  "journal.detail.reviewCardSub": "Live price vs 3-tier targets",
   "journal.detail.sessionsCount": "{{count}} sessions",
   "journal.detail.currentBadge": "Current",
   "journal.detail.trajectoryAria": "{{symbol}} anchor price and base target trajectory",
@@ -926,14 +908,7 @@ export const en: Record<keyof TranslationDict, string> = {
   "journal.detail.belowBase": "below",
   "journal.detail.aboveBase": "above",
   "journal.detail.livePricePin": "{{price}} Live",
-  "journal.detail.trackAHead": "Price & Target Upside",
-  "journal.detail.trackAPrev": " ({{pct}} vs prior)",
-  "journal.detail.trackABody":
-    "Price {{price}}{{prev}} — vs Bear {{bear}} ({{bearPct}}) / Base {{base}} ({{basePct}}) / Bull {{bull}} ({{bullPct}}).",
-  "journal.detail.trackBHead": "Core Logic & Invalidation",
   "journal.detail.verifyOnDate": "Verify by {{date}}",
-  "journal.detail.trackBFallback":
-    "Track fundamental execution against your core thesis instead of reacting to short-term price noise.",
   "journal.detail.verdictNote": "Saves this review as v{{next}} while keeping prior entries",
   "journal.detail.keepStance": "Keep {{stance}}",
   "journal.detail.verdictSaved": "Logged verdict: {{verdict}} (history preserved)",

@@ -1,5 +1,5 @@
 import { tr } from "../../lib/i18n"
-import type { Stance, Conviction, ReviewVerdict, EvidenceStatus, JournalEntry } from "./types"
+import type { Stance, Conviction, EvidenceStatus, JournalEntry } from "./types"
 export const stanceLabel: Record<Stance, string> = {
   get holding() {
     return tr("journal.stance.holding")
@@ -31,21 +31,6 @@ export const convictionLabel: Record<Conviction, string> = {
   },
   get low() {
     return tr("journal.conviction.low")
-  },
-}
-
-export const verdictLabel: Record<ReviewVerdict, string> = {
-  get keep() {
-    return tr("journal.verdict.keep")
-  },
-  get revise() {
-    return tr("journal.verdict.revise")
-  },
-  get reopen() {
-    return tr("journal.verdict.reopen")
-  },
-  get defer() {
-    return tr("journal.verdict.defer")
   },
 }
 
@@ -121,11 +106,6 @@ export function daysUntil(iso: string, today = todayIso()) {
   const b = Date.parse(`${iso}T00:00:00Z`)
   if (!Number.isFinite(a) || !Number.isFinite(b)) return null
   return Math.round((b - a) / 86_400_000)
-}
-
-export function isDueForReview(entry: JournalEntry, today = todayIso()) {
-  if (!entry.reviewDate) return false
-  return entry.reviewDate <= today
 }
 
 export function hasPendingReview(entry: JournalEntry, today = todayIso()) {
