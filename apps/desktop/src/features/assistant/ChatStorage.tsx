@@ -26,6 +26,19 @@ const titleOf = (message: Message) => {
 }
 
 // Retain only locally validated previews for matching turns. Never replay a tool from a transcript.
+export function extractRetryableTurn(
+  messages: Message[],
+): { prompt: string; priorMessages: Message[] } | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role !== "user") continue
+    const text = typeof m.content === "string" ? m.content.trim() : ""
+    if (!text) return null
+    return { prompt: m.content as string, priorMessages: messages.slice(0, i) }
+  }
+  return null
+}
+
 export function mergeHistory(history: Transcript, local: Message[]): Message[] {
   const live = new Map<string, Message[]>()
   const groups: Message[][] = []
@@ -39,6 +52,8 @@ export function mergeHistory(history: Transcript, local: Message[]): Message[] {
     group?.push(message)
   }
   const used = new Set<Message[]>()
+  const hasReply = (g: Message[]) =>
+    g.some((x) => x.role === "tool" || (x.role === "assistant" && Boolean(x.content)))
   const result: Message[] = []
   let retained: string | undefined
   for (const m of history) {
@@ -46,17 +61,9 @@ export function mergeHistory(history: Transcript, local: Message[]): Message[] {
       retained = undefined
       let messages = m.clientId ? live.get(m.clientId) : undefined
       if (!messages && !m.clientId) {
-        messages = groups.find(
-          (g) =>
-            !used.has(g) && g[0]?.content === m.content && g.some((x) => x.role === "assistant" && x.content),
-        )
+        messages = groups.find((g) => !used.has(g) && g[0]?.content === m.content && hasReply(g))
       }
-      if (
-        messages &&
-        !used.has(messages) &&
-        messages[0].content === m.content &&
-        messages.some((x) => x.role === "assistant" && x.content)
-      ) {
+      if (messages && !used.has(messages) && messages[0].content === m.content && hasReply(messages)) {
         used.add(messages)
         result.push(...messages)
         retained = m.turnId
@@ -138,7 +145,10 @@ export function sessionChatStorage(remote?: ReturnType<typeof remoteHistory>) {
     thread: {
       async listThreads() {
         if (remote) {
-          const incoming = await remote.list()
+          const incoming = (await remote.list()).map((t) => ({
+            ...t,
+            title: t.title?.trim() || tr("nav.newChat"),
+          }))
           const ids = new Set(incoming.map((t) => t.id))
           for (const id of ids) pending.delete(id)
           const created = read<Thread[]>(THREADS, []).filter((t) => pending.has(t.id))
@@ -208,15 +218,20 @@ export function SaveMessages({
   refresh,
   clear,
   startThread,
+  queuedPrompt,
+  consumeQueuedPrompt,
 }: {
   save: ReturnType<typeof sessionChatStorage>["save"]
   refresh?: ReturnType<typeof sessionChatStorage>["refresh"]
   clear: () => void
   startThread: Ref<() => void>
+  queuedPrompt?: { id: string; text: string } | null
+  consumeQueuedPrompt?: (id: string) => void
 }) {
   const { t } = useTranslation()
   const messages = useThread((s) => s.messages)
   const isRunning = useThread((s) => s.isRunning)
+  const processMessage = useThread((s) => s.processMessage)
   const newThread = useThreadList((s) => s.switchToNewThread)
   useImperativeHandle(startThread, () => newThread, [newThread])
   const threadId = useThreadList((s) => s.selectedThreadId)
@@ -228,8 +243,17 @@ export function SaveMessages({
   const threadError = useThread((s) => s.threadError)
   const listError = useThreadList((s) => s.threadListError)
   const [syncError, setSyncError] = useState("")
+  const [syncing, setSyncing] = useState(false)
+  const [syncNotice, setSyncNotice] = useState("")
   const [retry, setRetry] = useState(0)
+  const syncSeq = useRef(0)
   useEffect(() => () => cancel(), [cancel])
+  useEffect(() => {
+    if (!queuedPrompt || isRunning || loading) return
+    consumeQueuedPrompt?.(queuedPrompt.id)
+    newThread()
+    void processMessage({ role: "user", content: queuedPrompt.text })
+  }, [queuedPrompt, isRunning, loading, consumeQueuedPrompt, newThread, processMessage])
   useEffect(() => {
     if (previous.current && previous.current !== threadId) clear()
     previous.current = threadId
@@ -241,23 +265,23 @@ export function SaveMessages({
   }, [threadId, isRunning, loading, messages, save])
   useEffect(() => {
     setSyncError("")
+    setSyncNotice("")
     if (!refresh || loading || isRunning) return
     // OpenUI's async getMessages has no check for a later selection. Fetch here
-    // so a late Codex reply can never replace a different chat or a new turn.
+    // so a late CLI reply can never replace a different chat or a new turn.
     let current = true
-    let sequence = 0
     function sync() {
       if (!threadId || !refresh) return
-      const request = ++sequence
+      const request = ++syncSeq.current
       refresh(threadId)
         .then((next) => {
-          if (current && request === sequence) {
+          if (current && request === syncSeq.current) {
             setSyncError("")
             if (next.length) setMessages(next)
           }
         })
         .catch((e) => {
-          if (current && request === sequence && !threadError) setSyncError(String(e))
+          if (current && request === syncSeq.current && !threadError) setSyncError(String(e))
         })
     }
     function focus() {
@@ -271,18 +295,71 @@ export function SaveMessages({
       window.removeEventListener("focus", focus)
     }
   }, [refresh, threadId, loading, isRunning, setMessages, loadThreads, threadError, retry])
-  if (!refresh || (!syncError && !listError)) return null
+
+  const retryTurn = !isRunning && !loading && threadError ? extractRetryableTurn(messages) : null
+
+  async function syncFromRemote() {
+    if (!refresh || !threadId || syncing) return
+    setSyncing(true)
+    setSyncNotice("")
+    setSyncError("")
+    loadThreads()
+    const request = ++syncSeq.current
+    try {
+      const next = await refresh(threadId)
+      if (request !== syncSeq.current) return
+      if (next.length) setMessages(next)
+      else setSyncNotice(t("chat.syncSessionEmpty"))
+    } catch (e) {
+      if (request === syncSeq.current) setSyncNotice(String(e))
+    } finally {
+      if (request === syncSeq.current) setSyncing(false)
+    }
+  }
+
+  function retryLastTurn() {
+    if (!retryTurn || isRunning || loading) return
+    setSyncNotice("")
+    setMessages(retryTurn.priorMessages)
+    void processMessage({ role: "user", content: retryTurn.prompt })
+  }
+
+  const showSyncError = Boolean(refresh && (syncError || listError))
+  const showRecovery = Boolean(!isRunning && !loading && threadError && (retryTurn || (refresh && threadId)))
+  if (!showSyncError && !showRecovery) return null
   return (
-    <div className="codex-sync-error" role="status">
-      {syncError || t("chat.loadChatsFailed", { error: String(listError) })}{" "}
-      <button
-        onClick={() => {
-          loadThreads()
-          setRetry((x) => x + 1)
-        }}
-      >
-        {t("common.retry")}
-      </button>
-    </div>
+    <>
+      {showSyncError && (
+        <div className="codex-sync-error" role="status">
+          <span>{syncError || t("chat.loadChatsFailed", { error: String(listError) })}</span>
+          <button
+            type="button"
+            onClick={() => {
+              loadThreads()
+              setRetry((x) => x + 1)
+            }}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+      {showRecovery && (
+        <div className="chat-recovery-bar" role="status">
+          <span>{syncNotice || t("chat.recoveryHint")}</span>
+          <div className="chat-recovery-actions">
+            {retryTurn && (
+              <button type="button" onClick={retryLastTurn}>
+                {t("chat.retryTurn")}
+              </button>
+            )}
+            {refresh && threadId && (
+              <button type="button" disabled={syncing} onClick={() => void syncFromRemote()}>
+                {syncing ? t("chat.syncingSession") : t("chat.syncSession")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </>
   )
 }

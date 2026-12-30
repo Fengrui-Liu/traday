@@ -162,6 +162,7 @@ describe("OpenDashboards adapter and OpenUI interpreter", () => {
         { id: "treasury", name: "美国财政部", type: "macro", external: true },
         { id: "finnhub", name: "Finnhub", type: "finnhub", external: true },
         { id: "financials", name: "财报与指引库", type: "financials", external: true },
+        { id: "portfolio", name: "持仓组合", type: "portfolio", external: true },
         { id: "sec", name: "SEC EDGAR", type: "filings", external: true },
       ],
       tools: [
@@ -170,6 +171,8 @@ describe("OpenDashboards adapter and OpenUI interpreter", () => {
         { ...tool, name: "treasury_data", connection: "treasury" },
         { ...tool, name: "finnhub_metrics", connection: "finnhub" },
         { ...tool, name: "company_financials", connection: "financials" },
+        { ...tool, name: "portfolio_holdings", connection: "portfolio" },
+        { ...tool, name: "portfolio_snapshots", connection: "portfolio" },
         { ...tool, name: "sec_insider_trades", connection: "sec" },
       ],
     }
@@ -182,6 +185,10 @@ describe("OpenDashboards adapter and OpenUI interpreter", () => {
     )
     expect(describeSource(expandedCatalog, "company_financials", { symbols: ["NVDA"] })?.table).toBe(
       "公司财报库",
+    )
+    expect(describeSource(expandedCatalog, "portfolio_holdings", { broker: "ibkr" })?.table).toBe("持仓明细")
+    expect(describeSource(expandedCatalog, "portfolio_snapshots", { broker: "ibkr" })?.table).toBe(
+      "持仓净值快照",
     )
     expect(describeSource(expandedCatalog, "sec_insider_trades", { symbol: "NVDA" })?.table).toBe(
       "SEC Form 4 内部人交易",

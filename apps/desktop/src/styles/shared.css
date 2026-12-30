@@ -1,19 +1,25 @@
 /* Shared UI primitives reused across Journal, News, Sidebar, and Modals. */
 .app {
-  --j-up: #1f7a4d;
-  --j-up-bg: color-mix(in srgb, #1f7a4d 9%, var(--panel));
-  --j-down: #c43e2f;
-  --j-down-bg: color-mix(in srgb, #c43e2f 9%, var(--panel));
-  --j-warn: #9a5b13;
-  --j-warn-bg: color-mix(in srgb, #9a5b13 10%, var(--panel));
+  --positive: #1f7a4d;
+  --positive-bg: color-mix(in srgb, var(--positive) 10%, var(--panel));
+  --negative: #c43e2f;
+  --negative-bg: color-mix(in srgb, var(--negative) 10%, var(--panel));
+  --warning: #9a5b13;
+  --warning-bg: color-mix(in srgb, var(--warning) 10%, var(--panel));
+  --j-up: var(--positive);
+  --j-up-bg: var(--positive-bg);
+  --j-down: var(--negative);
+  --j-down-bg: var(--negative-bg);
+  --j-warn: var(--warning);
+  --j-warn-bg: var(--warning-bg);
 }
 .app.dark {
-  --j-up: #52c48c;
-  --j-up-bg: color-mix(in srgb, #52c48c 13%, var(--panel));
-  --j-down: #eb786a;
-  --j-down-bg: color-mix(in srgb, #eb786a 13%, var(--panel));
-  --j-warn: #e0a958;
-  --j-warn-bg: color-mix(in srgb, #e0a958 14%, var(--panel));
+  --positive: #52c48c;
+  --positive-bg: color-mix(in srgb, var(--positive) 14%, var(--panel));
+  --negative: #eb786a;
+  --negative-bg: color-mix(in srgb, var(--negative) 14%, var(--panel));
+  --warning: #e0a958;
+  --warning-bg: color-mix(in srgb, var(--warning) 14%, var(--panel));
 }
 
 .is-up {

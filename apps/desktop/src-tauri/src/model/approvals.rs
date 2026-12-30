@@ -19,7 +19,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ARG_CHARS: usize = 2_400;
 const MAX_TEXT_CHARS: usize = 320;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalChoice {
     AllowOnce,
@@ -47,6 +47,151 @@ pub struct ApprovalDraft {
     pub allow_session: bool,
     pub can_auto_trust: bool,
     pub session_key: Option<String>,
+}
+
+impl ApprovalDraft {
+    pub fn mcp(
+        provider: &'static str,
+        server: String,
+        tool: Option<String>,
+        detail: Option<String>,
+        args: &Value,
+    ) -> Self {
+        let title = match &tool {
+            Some(t) => format!("{server} · {t}"),
+            None => detail.clone().unwrap_or_else(|| server.clone()),
+        };
+        let session_key = Some(format!("mcp:{server}:{}", tool.as_deref().unwrap_or("*")));
+        Self {
+            provider,
+            kind: "mcp",
+            server_name: Some(server),
+            tool_name: tool,
+            title,
+            detail,
+            arguments: format_arguments(args),
+            url: None,
+            allow_session: true,
+            can_auto_trust: true,
+            session_key,
+        }
+    }
+
+    pub fn command(
+        provider: &'static str,
+        tool_name: Option<String>,
+        cmd: Option<String>,
+        fallback_title: Option<String>,
+        detail: Option<String>,
+        args: &Value,
+    ) -> Self {
+        let title = cmd
+            .clone()
+            .or(fallback_title)
+            .unwrap_or_else(|| "Run local command".into());
+        Self {
+            provider,
+            kind: "command",
+            server_name: None,
+            tool_name,
+            title,
+            detail,
+            arguments: format_arguments(args),
+            url: None,
+            allow_session: cmd.is_some(),
+            can_auto_trust: true,
+            session_key: cmd.map(|c| format!("cmd:{c}")),
+        }
+    }
+
+    pub fn file(
+        provider: &'static str,
+        tool_name: Option<String>,
+        path: Option<String>,
+        fallback_title: String,
+        detail: Option<String>,
+        session_tag: String,
+        args: &Value,
+    ) -> Self {
+        Self {
+            provider,
+            kind: "file",
+            server_name: None,
+            tool_name,
+            title: path.unwrap_or(fallback_title),
+            detail,
+            arguments: format_arguments(args),
+            url: None,
+            allow_session: true,
+            can_auto_trust: true,
+            session_key: Some(format!("file:{session_tag}")),
+        }
+    }
+
+    pub fn tool(
+        provider: &'static str,
+        tool_name: Option<String>,
+        title: String,
+        detail: Option<String>,
+        session_tag: &str,
+        args: &Value,
+    ) -> Self {
+        Self {
+            provider,
+            kind: "tool",
+            server_name: None,
+            tool_name,
+            title,
+            detail,
+            arguments: format_arguments(args),
+            url: None,
+            allow_session: true,
+            can_auto_trust: true,
+            session_key: Some(format!("tool:{session_tag}")),
+        }
+    }
+}
+
+pub fn trimmed_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| value.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn elicitation_has_non_bool_required(schema: &Value) -> bool {
+    let props = schema["properties"].as_object();
+    schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|field| {
+            let prop = props.and_then(|map| map.get(field));
+            let is_bool = prop.and_then(|p| p["type"].as_str()) == Some("boolean");
+            let has_default = prop.and_then(|p| p.get("default")).is_some();
+            !is_bool && !has_default
+        })
+}
+
+pub fn elicitation_default_content(schema: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    let required: HashSet<&str> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if let Some(props) = schema["properties"].as_object() {
+        for (name, prop) in props {
+            if let Some(default_val) = prop.get("default") {
+                out.insert(name.clone(), default_val.clone());
+            } else if required.contains(name.as_str()) && prop["type"].as_str() == Some("boolean") {
+                out.insert(name.clone(), Value::Bool(true));
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 #[derive(Serialize)]
@@ -173,7 +318,7 @@ impl ApprovalHub {
             }
         }
         if *stop.borrow() {
-            return Err("已停止".into());
+            return Err("Stopped".into());
         }
 
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -280,7 +425,7 @@ impl ApprovalHub {
         }));
 
         if stopped {
-            return Err("已停止".into());
+            return Err("Stopped".into());
         }
         Ok(choice)
     }

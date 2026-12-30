@@ -53,7 +53,7 @@ pub fn source() -> ConnectionSource {
             ),
             SourceTool::new(
                 "sqlite_query",
-                "查询本地数据仓库。仅一条 SQLite SELECT (含非递归 WITH)，仅限 sqlite_tables 列出的表。筛选值使用 ? 占位符和同序 params，计算列用 AS 取名。查询 stock_daily 或 sec_filings 时通过 symbols 指定要同步的代码（最多 6 个），留空仅读取已入仓记录。stock_daily 统一存储美股、指数、全球股票与商品日线 OHLCV（source 标明 yahoo 或 stooq）。sec_filings、sec_submissions、sec_insiders、company_financials、company_financial_metrics 均按披露日隔离未来信息。先聚合，再返回展示需要的行。",
+                "查询本地数据仓库。仅一条 SQLite SELECT (含非递归 WITH)，仅限 sqlite_tables 列出的表。筛选值使用 ? 占位符和同序 params，计算列用 AS 取名。查询 stock_daily 或 sec_filings 时通过 symbols 指定要同步的代码（最多 6 个），留空仅读取已入仓记录。stock_daily 统一存储美股、指数、全球股票与商品日线 OHLCV（source 标明 yahoo 或 stooq）。sec_filings、sec_submissions、sec_insiders、company_financials、company_financial_metrics 均按披露日隔离未来信息；portfolio_holdings、portfolio_cash、portfolio_snapshots 存储用户同步的券商持仓、多币种现金和历史净值快照。先聚合，再返回展示需要的行。",
                 SHARED,
                 json!({"rows":[],"columns":[],"truncated":false,"asOf":"查询时刻"}),
                 |ctx, q:Query| Box::pin(execute(ctx,q)),
@@ -65,7 +65,9 @@ pub fn source() -> ConnectionSource {
 pub(super) struct PitView {
     pub(super) public: &'static str,
     pub(super) internal: &'static str,
-    pub(super) date_col: &'static str,
+    /// When `Some`, rows are filtered by `date_col <= cutoff` for Point-in-Time isolation.
+    /// When `None`, the view exposes public columns while hiding internal columns without date cutoff.
+    pub(super) date_col: Option<&'static str>,
     pub(super) columns: Option<&'static [&'static str]>,
     pub(super) hidden: &'static [&'static str],
     /// When set, keep only the latest disclosure version (`ORDER BY date_col DESC`)
@@ -86,7 +88,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
     PitView {
         public: "sec_filings",
         internal: "_filings",
-        date_col: "filed",
+        date_col: Some("filed"),
         columns: None,
         hidden: &[],
         latest_by: None,
@@ -94,7 +96,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
     PitView {
         public: "sec_submissions",
         internal: "_sec_submissions",
-        date_col: "filed_date",
+        date_col: Some("filed_date"),
         columns: None,
         hidden: &[],
         latest_by: None,
@@ -102,7 +104,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
     PitView {
         public: "sec_insiders",
         internal: "_sec_insiders",
-        date_col: "filed_date",
+        date_col: Some("filed_date"),
         columns: None,
         hidden: &[],
         latest_by: None,
@@ -110,7 +112,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
     PitView {
         public: "company_financials",
         internal: "_company_financials",
-        date_col: "filed_date",
+        date_col: Some("filed_date"),
         columns: Some(crate::financials::PUBLIC_FINANCIAL_COLUMNS),
         hidden: &["batch_id"],
         latest_by: Some(&["symbol", "fiscal_year", "fiscal_period", "basis"]),
@@ -118,7 +120,7 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
     PitView {
         public: "company_financial_metrics",
         internal: "_company_financial_metrics",
-        date_col: "filed_date",
+        date_col: Some("filed_date"),
         columns: Some(crate::financials::PUBLIC_METRIC_COLUMNS),
         hidden: &["batch_id"],
         latest_by: Some(&[
@@ -128,6 +130,30 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
             "basis",
             "metric_key",
         ]),
+    },
+    PitView {
+        public: "portfolio_holdings",
+        internal: "_portfolio_holdings",
+        date_col: None,
+        columns: Some(crate::portfolio::PUBLIC_HOLDING_COLUMNS),
+        hidden: &["batch_id"],
+        latest_by: None,
+    },
+    PitView {
+        public: "portfolio_cash",
+        internal: "_portfolio_cash",
+        date_col: None,
+        columns: Some(crate::portfolio::PUBLIC_CASH_COLUMNS),
+        hidden: &["batch_id"],
+        latest_by: None,
+    },
+    PitView {
+        public: "portfolio_snapshots",
+        internal: "_portfolio_snapshots",
+        date_col: None,
+        columns: Some(crate::portfolio::PUBLIC_SNAPSHOT_COLUMNS),
+        hidden: &["batch_id"],
+        latest_by: None,
     },
 ];
 
@@ -261,6 +287,9 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
             | "sec_insiders"
             | "company_financials"
             | "company_financial_metrics"
+            | "portfolio_holdings"
+            | "portfolio_cash"
+            | "portfolio_snapshots"
             | "macro_series"
             | "treasury_data"
             | "finnhub_metrics"
@@ -369,26 +398,36 @@ fn select(
             .map_err(db)?;
             temp_only.insert(v.public.to_owned());
         } else if target_tables.is_some_and(|t| t.contains(v.public)) {
-            if let Some(day) = cutoff {
-                let cols = v.select_list();
-                let stmt = if let Some(partition) = v.latest_by {
-                    let part_sql = partition.join(",");
-                    format!(
-                        "CREATE TEMP TABLE {} AS SELECT {cols} FROM (SELECT {cols}, ROW_NUMBER() OVER (PARTITION BY {part_sql} ORDER BY {} DESC) AS _pit_rn FROM main.{} WHERE {}<=?1) WHERE _pit_rn = 1",
-                        ident(v.public),
-                        ident(v.date_col),
-                        ident(v.internal),
-                        ident(v.date_col),
-                    )
-                } else {
-                    format!(
-                        "CREATE TEMP TABLE {} AS SELECT {cols} FROM main.{} WHERE {}<=?1",
-                        ident(v.public),
-                        ident(v.internal),
-                        ident(v.date_col),
-                    )
-                };
-                c.execute(&stmt, [day]).map_err(db)?;
+            let cols = v.select_list();
+            if let Some(date_col) = v.date_col {
+                if let Some(day) = cutoff {
+                    let stmt = if let Some(partition) = v.latest_by {
+                        let part_sql = partition.join(",");
+                        format!(
+                            "CREATE TEMP TABLE {} AS SELECT {cols} FROM (SELECT {cols}, ROW_NUMBER() OVER (PARTITION BY {part_sql} ORDER BY {} DESC) AS _pit_rn FROM main.{} WHERE {}<=?1) WHERE _pit_rn = 1",
+                            ident(v.public),
+                            ident(date_col),
+                            ident(v.internal),
+                            ident(date_col),
+                        )
+                    } else {
+                        format!(
+                            "CREATE TEMP TABLE {} AS SELECT {cols} FROM main.{} WHERE {}<=?1",
+                            ident(v.public),
+                            ident(v.internal),
+                            ident(date_col),
+                        )
+                    };
+                    c.execute(&stmt, [day]).map_err(db)?;
+                    temp_only.insert(v.public.to_owned());
+                }
+            } else {
+                let stmt = format!(
+                    "CREATE TEMP TABLE {} AS SELECT {cols} FROM main.{}",
+                    ident(v.public),
+                    ident(v.internal),
+                );
+                c.execute(&stmt, []).map_err(db)?;
                 temp_only.insert(v.public.to_owned());
             }
         }

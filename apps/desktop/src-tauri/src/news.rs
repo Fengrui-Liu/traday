@@ -1,4 +1,7 @@
-use crate::{store::Store, tools::parameters};
+use crate::{
+    store::Store,
+    tools::{parse_validated, ToolSpec},
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, OptionalExtension};
 use schemars::JsonSchema;
@@ -17,7 +20,7 @@ const NEWS_CACHE_TTL: Duration = Duration::from_secs(300);
 const YAHOO_MARKET_RSS_URL: &str =
     "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC,%5EDJI&region=US&lang=en-US";
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CustomFeed {
     pub id: String,
@@ -38,7 +41,7 @@ pub struct NewsConfig {
     pub feeds: Vec<CustomFeed>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct NewsStory {
     pub id: String,
@@ -56,7 +59,7 @@ pub struct NewsStory {
     pub saved: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct NewsStatus {
     pub finnhub_configured: bool,
@@ -64,8 +67,9 @@ pub struct NewsStatus {
     pub saved: Vec<NewsStory>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
 pub struct NewsBatch {
     pub stories: Vec<NewsStory>,
     pub fetched_at: String,
@@ -102,7 +106,7 @@ pub struct NewsTranslateInput {
     pub locale: String,
     pub engine: String,
     #[serde(default)]
-    pub provider: Option<String>,
+    pub provider: Option<crate::model::Provider>,
     #[serde(default)]
     pub http_id: Option<String>,
     #[serde(default)]
@@ -111,7 +115,7 @@ pub struct NewsTranslateInput {
     pub stories: Vec<NewsTranslateStoryInput>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct NewsTranslationEntry {
     pub id: String,
@@ -119,8 +123,9 @@ pub struct NewsTranslationEntry {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
 pub struct NewsTranslateOutput {
     pub locale: String,
     pub engine: String,
@@ -278,9 +283,19 @@ fn canonical_link(raw: &str) -> String {
 
 fn normalize_symbol(raw: &str) -> Option<String> {
     let sym = raw.trim().to_ascii_uppercase();
-    let ok = !sym.is_empty()
-        && sym.len() <= 15
-        && sym.as_bytes()[0].is_ascii_uppercase()
+    if sym.is_empty() || sym.len() > 15 {
+        return None;
+    }
+    if let Some((base, suffix)) = sym.split_once('.') {
+        if matches!(suffix, "A" | "B" | "C" | "D")
+            && (1..=5).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return Some(format!("{base}-{suffix}"));
+        }
+        return None;
+    }
+    let ok = sym.as_bytes()[0].is_ascii_uppercase()
         && sym
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
@@ -293,7 +308,7 @@ fn db(_: rusqlite::Error) -> String {
 
 impl Store {
     pub fn news_config(&self) -> Result<NewsConfig> {
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let raw: Option<String> = conn
             .query_row("SELECT config FROM news_config WHERE id=1", [], |r| {
                 r.get(0)
@@ -322,7 +337,7 @@ impl Store {
                 return Err("请不要重复添加相同的 RSS 地址".into());
             }
         }
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let text = serde_json::to_string(&cfg).map_err(|_| "无法保存资讯源配置")?;
         conn.execute(
             "INSERT INTO news_config(id,config) VALUES(1,?1)
@@ -334,7 +349,7 @@ impl Store {
     }
 
     pub fn saved_news(&self) -> Result<Vec<NewsStory>> {
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare("SELECT document FROM news_saved ORDER BY rowid DESC")
             .map_err(db)?;
@@ -355,7 +370,7 @@ impl Store {
         if item.id.is_empty() || item.id.len() > 240 {
             return Err("无效的资讯标识".into());
         }
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         if remove {
             conn.execute("DELETE FROM news_saved WHERE id=?1", [&item.id])
                 .map_err(db)?;
@@ -388,7 +403,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT title, summary FROM news_translations
@@ -427,7 +442,7 @@ impl Store {
             return Ok(());
         }
         let now = Utc::now().timestamp();
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "INSERT INTO news_translations(story_id, locale, engine, title, summary, updated_at)
@@ -466,32 +481,22 @@ impl Store {
 // Live Fetcher: Public Yahoo RSS + Custom RSS + Optional Finnhub
 // =========================================================================
 
-fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Mozilla/5.0 traday")
-        .build()
-        .map_err(|_| "无法创建资讯请求连接".into())
-}
-
-pub async fn verify_finnhub_key(key: &str) -> Result<()> {
+pub async fn verify_finnhub_key(client: &reqwest::Client, key: &str) -> Result<()> {
     let trimmed = key.trim();
     if !valid_api_key(trimmed) {
-        return Err("Finnhub API Key 格式无效".into());
+        return Err("finnhub.invalidKey".into());
     }
-    let client = http_client()?;
     let resp = client
         .get("https://finnhub.io/api/v1/news?category=general")
         .header("X-Finnhub-Token", trimmed)
         .send()
         .await
-        .map_err(|_| "无法连接 Finnhub，请检查网络".to_string())?;
+        .map_err(|_| "finnhub.connectFailed".to_string())?;
     match resp.status().as_u16() {
         200 => Ok(()),
-        401 | 403 => Err("Finnhub API Key 无效或无权限".into()),
-        429 => Err("Finnhub 请求过于频繁，请稍后重试".into()),
-        code => Err(format!("Finnhub 返回异常状态 HTTP {code}")),
+        401 | 403 => Err("finnhub.unauthorized".into()),
+        429 => Err("finnhub.rateLimited".into()),
+        code => Err(json!({"key": "finnhub.httpStatus", "params": {"status": code}}).to_string()),
     }
 }
 
@@ -512,7 +517,7 @@ fn format_warnings(warnings: &[Value]) -> String {
 }
 
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
-    let resp = client.get(url).send().await.map_err(|e| {
+    let mut resp = client.get(url).send().await.map_err(|e| {
         if e.is_timeout() {
             "news.warn.requestTimeout".to_owned()
         } else {
@@ -522,18 +527,67 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String> {
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp
-        .bytes()
+    let bytes = crate::net::read_capped(&mut resp, MAX_FEED_BYTES)
         .await
-        .map_err(|_| "news.warn.readResponseFailed".to_owned())?;
-    if bytes.len() > MAX_FEED_BYTES {
-        return Err("news.warn.feedTooLarge".into());
-    }
+        .map_err(|err| match err {
+            crate::net::ReadCappedError::TooLarge => "news.warn.feedTooLarge".to_owned(),
+            crate::net::ReadCappedError::Interrupted => "news.warn.readResponseFailed".to_owned(),
+        })?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+async fn fetch_yahoo_rss_paced(
+    sources: &crate::sources::Sources,
+    epoch: u64,
+    url: &str,
+) -> Result<String> {
+    let req = sources.http_yahoo.get(url);
+    match sources
+        .paced_fetch(epoch, "feeds.finance.yahoo.com", req, MAX_FEED_BYTES)
+        .await
+    {
+        crate::warehouse::transport::PacedOutcome::Ok(bytes) => {
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        crate::warehouse::transport::PacedOutcome::Timeout => {
+            Err("news.warn.requestTimeout".into())
+        }
+        crate::warehouse::transport::PacedOutcome::TooLarge => Err("news.warn.feedTooLarge".into()),
+        crate::warehouse::transport::PacedOutcome::ReadFailed => {
+            Err("news.warn.readResponseFailed".into())
+        }
+        crate::warehouse::transport::PacedOutcome::RateLimited => Err("HTTP 429".into()),
+        crate::warehouse::transport::PacedOutcome::HttpStatus(code) => Err(format!("HTTP {code}")),
+        crate::warehouse::transport::PacedOutcome::Network(e) => Err(e),
+    }
+}
+
+async fn fetch_finnhub_endpoint(
+    sources: &crate::sources::Sources,
+    epoch: u64,
+    key: &str,
+    url: &str,
+    tag: &str,
+) -> std::result::Result<Vec<NewsStory>, crate::warehouse::transport::PacedOutcome> {
+    let req = sources.http_app.get(url).header("X-Finnhub-Token", key);
+    match sources
+        .paced_fetch(epoch, "finnhub.io", req, MAX_FEED_BYTES)
+        .await
+    {
+        crate::warehouse::transport::PacedOutcome::Ok(bytes) => {
+            let items = serde_json::from_slice::<Vec<Value>>(&bytes).unwrap_or_default();
+            Ok(items
+                .into_iter()
+                .take(40)
+                .filter_map(|v| parse_finnhub_item(&v, tag))
+                .collect())
+        }
+        other => Err(other),
+    }
+}
+
 async fn fetch_finnhub(
-    client: &reqwest::Client,
+    sources: &crate::sources::Sources,
     runtime: &NewsRuntime,
     key: &str,
     symbols: &[String],
@@ -547,27 +601,28 @@ async fn fetch_finnhub(
         if let Some(hit) = runtime.cached_source(input.epoch, "finnhub:market", input.force) {
             stories.extend(hit);
         } else {
-            match client
-                .get("https://finnhub.io/api/v1/news?category=general")
-                .header("X-Finnhub-Token", key)
-                .send()
-                .await
+            match fetch_finnhub_endpoint(
+                sources,
+                input.epoch,
+                key,
+                "https://finnhub.io/api/v1/news?category=general",
+                "宏观",
+            )
+            .await
             {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(items) = resp.json::<Vec<Value>>().await {
-                        let parsed: Vec<NewsStory> = items
-                            .into_iter()
-                            .take(40)
-                            .filter_map(|v| parse_finnhub_item(&v, "宏观"))
-                            .collect();
-                        runtime.put_source(input.epoch, "finnhub:market", parsed.clone());
-                        stories.extend(parsed);
-                    }
+                Ok(parsed) => {
+                    runtime.put_source(input.epoch, "finnhub:market", parsed.clone());
+                    stories.extend(parsed);
                 }
-                Ok(resp) => warnings.push(warning_with_params(
-                    "news.warn.finnhubGeneralHttp",
-                    json!({"status": resp.status().as_u16()}),
-                )),
+                Err(crate::warehouse::transport::PacedOutcome::RateLimited) => {
+                    warnings.push(warning_key("news.warn.finnhubRateLimited"));
+                }
+                Err(crate::warehouse::transport::PacedOutcome::HttpStatus(status)) => {
+                    warnings.push(warning_with_params(
+                        "news.warn.finnhubGeneralHttp",
+                        json!({"status": status}),
+                    ));
+                }
                 Err(_) => warnings.push(warning_key("news.warn.finnhubGeneralUnavailable")),
             }
         }
@@ -586,23 +641,16 @@ async fn fetch_finnhub(
         }
         let url =
             format!("https://finnhub.io/api/v1/company-news?symbol={sym}&from={from}&to={to}");
-        match client.get(&url).header("X-Finnhub-Token", key).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(items) = resp.json::<Vec<Value>>().await {
-                    let parsed: Vec<NewsStory> = items
-                        .into_iter()
-                        .take(40)
-                        .filter_map(|v| parse_finnhub_item(&v, sym))
-                        .collect();
-                    runtime.put_source(input.epoch, &cache_key, parsed.clone());
-                    stories.extend(parsed);
-                }
+        match fetch_finnhub_endpoint(sources, input.epoch, key, &url, sym).await {
+            Ok(parsed) => {
+                runtime.put_source(input.epoch, &cache_key, parsed.clone());
+                stories.extend(parsed);
             }
-            Ok(resp) if resp.status().as_u16() == 429 => {
+            Err(crate::warehouse::transport::PacedOutcome::RateLimited) => {
                 warnings.push(warning_key("news.warn.finnhubRateLimited"));
                 break;
             }
-            _ => {}
+            Err(_) => {}
         }
     }
     (stories, warnings)
@@ -643,9 +691,10 @@ pub async fn fetch_batch(
     store: &Store,
     runtime: &NewsRuntime,
     app_dir: &Path,
-    online: bool,
+    sources: &std::sync::Arc<crate::sources::Sources>,
     input: NewsFetchInput,
 ) -> Result<NewsBatch> {
+    let online = sources.access(input.epoch)?;
     let saved = store.saved_news()?;
     let saved_ids: HashSet<String> = saved.iter().map(|s| s.id.clone()).collect();
     if !online {
@@ -692,14 +741,13 @@ pub async fn fetch_batch(
             return Ok(batch);
         }
     }
-    let client = http_client()?;
     let mut raw = Vec::new();
     let mut sources_used = Vec::new();
     let mut warnings: Vec<Value> = Vec::new();
 
     // 1. Optional Finnhub source (fetches only missing tickers/market)
     if let Some((key, _, _)) = finnhub_key {
-        let (fh, fh_warn) = fetch_finnhub(&client, runtime, &key, &symbols, &input).await;
+        let (fh, fh_warn) = fetch_finnhub(sources, runtime, &key, &symbols, &input).await;
         if !fh.is_empty() {
             sources_used.push("Finnhub".into());
             raw.extend(fh);
@@ -726,9 +774,10 @@ pub async fn fetch_batch(
             let url = format!(
                 "https://feeds.finance.yahoo.com/rss/2.0/headline?s={sym}&region=US&lang=en-US"
             );
-            let c = client.clone();
+            let src = sources.clone();
+            let epoch = input.epoch;
             let s = sym.clone();
-            set.spawn(async move { (s, fetch_text(&c, &url).await) });
+            set.spawn(async move { (s, fetch_yahoo_rss_paced(&src, epoch, &url).await) });
         }
         while let Some(joined) = set.join_next().await {
             if let Ok((sym, Ok(xml))) = joined {
@@ -746,7 +795,7 @@ pub async fn fetch_batch(
             yahoo_hits += hit.len();
             raw.extend(hit);
         } else {
-            match fetch_text(&client, YAHOO_MARKET_RSS_URL).await {
+            match fetch_yahoo_rss_paced(sources, input.epoch, YAHOO_MARKET_RSS_URL).await {
                 Ok(xml) => {
                     let parsed: Vec<NewsStory> = parse_rss(&xml, "宏观", "Yahoo Finance")
                         .into_iter()
@@ -1258,6 +1307,7 @@ struct ReadNewsArgs {
     #[serde(default)]
     saved_only: bool,
     #[serde(default)]
+    #[schemars(range(min = 1, max = 40))]
     limit: Option<usize>,
 }
 
@@ -1286,20 +1336,18 @@ impl NewsContext {
         json!({ "quoted": self.quoted })
     }
 
-    pub fn tools(&self) -> Vec<Value> {
+    pub fn tools(&self) -> Vec<ToolSpec> {
         if self.recent.is_empty() && self.saved.is_empty() && self.quoted.is_empty() {
             return vec![];
         }
-        vec![json!({
-            "name": "read_news",
-            "description": "读取当前资讯流中已拉取或用户收藏的财经新闻标题、摘要、发布时间、来源和关联标的。可按 symbol 或 savedOnly 筛选，用于结合投资日记和研究方法解读催化事件。",
-            "parameters": parameters::<ReadNewsArgs>(),
-            "callers": ["agent"]
-        })]
+        vec![ToolSpec::agent::<ReadNewsArgs>(
+            "read_news",
+            "读取当前资讯流中已拉取或用户收藏的财经新闻标题、摘要、发布时间、来源和关联标的。可按 symbol 或 savedOnly 筛选，用于结合投资日记和研究方法解读催化事件。",
+        )]
     }
 
     pub fn read(&self, args: Value) -> Result<Value> {
-        let q: ReadNewsArgs = serde_json::from_value(args).map_err(|_| "请检查 read_news 参数")?;
+        let q: ReadNewsArgs = parse_validated(args)?;
         let sym = q
             .symbol
             .as_deref()
@@ -1484,5 +1532,14 @@ mod tests {
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0], "news.warn.finnhubRateLimited");
         assert_eq!(arr[1]["key"], "news.warn.yahooMarketUnavailable");
+    }
+
+    #[test]
+    fn normalizes_us_share_class_symbols_and_skips_indices_or_futures() {
+        assert_eq!(normalize_symbol("nvda").as_deref(), Some("NVDA"));
+        assert_eq!(normalize_symbol("BRK.B").as_deref(), Some("BRK-B"));
+        assert_eq!(normalize_symbol("BRK-B").as_deref(), Some("BRK-B"));
+        assert_eq!(normalize_symbol("^GSPC"), None);
+        assert_eq!(normalize_symbol("CL.F"), None);
     }
 }

@@ -5,7 +5,12 @@ import { AlertCircle, CheckCircle2, Loader2, RotateCw } from "lucide-react"
 import { testConnection } from "../../lib/ipc"
 import { AIRuntimeSetupModal } from "./AIRuntimeSetupModal"
 import { BrokerageStrip } from "./BrokerageStrip"
-import { formatBrokerCaption, summarizeCliBrokerages, useCliBrokerages } from "./brokerages"
+import {
+  formatBrokerCaption,
+  summarizeCliBrokerages,
+  useCliBrokerages,
+  type BrokerSyncRequest,
+} from "./brokerages"
 import type { PreferencesState } from "./preferences"
 import { RuntimeMark } from "./RuntimeMark"
 import {
@@ -26,10 +31,12 @@ function isCliRuntime(id: RuntimeId | null): id is CliRuntimeId {
 
 export function AIRuntimePicker({
   settings,
+  onSyncBrokerage,
   notify,
   visible = true,
 }: {
   settings: PreferencesState
+  onSyncBrokerage?: (req: BrokerSyncRequest) => void
   notify: (message: string) => void
   visible?: boolean
 }) {
@@ -309,6 +316,7 @@ export function AIRuntimePicker({
         error={brokerages.error}
         onRefresh={handleRefreshBrokerages}
         onOpenCliInstall={() => setSetupRuntime(inspectedSpec)}
+        onSyncBrokerage={onSyncBrokerage}
         notify={notify}
       />
 

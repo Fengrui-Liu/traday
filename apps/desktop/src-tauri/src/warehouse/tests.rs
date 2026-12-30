@@ -34,6 +34,12 @@ fn sql(statement: &str) -> Value {
 }
 
 #[test]
+fn warehouse_migrations_are_valid_and_idempotent() {
+    crate::db_migrations::validate(WAREHOUSE_MIGRATIONS, WAREHOUSE_PRAGMAS);
+    assert_eq!(WAREHOUSE_MIGRATIONS.last().unwrap().version, SCHEMA_VERSION);
+}
+
+#[test]
 fn typed_history_is_atomic_and_independent_from_the_system_database() {
     let tmp = tempfile::tempdir().unwrap();
     let system = tmp.path().join("traday.sqlite");
@@ -125,7 +131,7 @@ async fn sql_is_bounded_read_only_and_scoped_to_current_connections() {
         .run(Caller::Agent, "sqlite_tables", describe.clone(), "", 0)
         .await
         .unwrap();
-    assert_eq!(tables["rows"].as_array().unwrap().len(), 11);
+    assert_eq!(tables["rows"].as_array().unwrap().len(), 14);
     let cf_schema = tables["rows"]
         .as_array()
         .unwrap()
@@ -785,6 +791,10 @@ async fn pit_views_filter_financials_and_protect_private_tables() {
         "_sec_submissions",
         "_sec_insiders",
         "_financial_batches",
+        "_portfolio_holdings",
+        "_portfolio_cash",
+        "_portfolio_snapshots",
+        "_portfolio_batches",
     ] {
         assert!(
             s.run(
@@ -835,6 +845,65 @@ async fn pit_views_filter_financials_and_protect_private_tables() {
         )
         .await
         .is_err());
+
+    // Portfolio views hide batch_id, are unaffected by SEC filing cutoff date, and revoke on source disable.
+    crate::portfolio::sync_batch(
+        &s.warehouse,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***9999",
+            "baseCurrency": "USD",
+            "asOf": "2026-03-15",
+            "netLiquidation": 100000,
+            "totalCash": 25000,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 500, "avgCost": 130.0, "marketPrice": 150.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    let portfolio_rows = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT symbol, quantity, market_value FROM portfolio_holdings"),
+            "2025-01-01",
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(portfolio_rows["rows"].as_array().unwrap().len(), 1);
+    assert!(s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT batch_id FROM portfolio_holdings"),
+            "",
+            1,
+        )
+        .await
+        .is_err());
+    s.set_source(&db, 1, "portfolio".into(), Some(false))
+        .unwrap();
+    for table in [
+        "portfolio_holdings",
+        "portfolio_cash",
+        "portfolio_snapshots",
+    ] {
+        assert!(
+            s.run(
+                Caller::Agent,
+                "sqlite_query",
+                sql(&format!("SELECT * FROM {table}")),
+                "",
+                2,
+            )
+            .await
+            .is_err(),
+            "{table} must be revoked when portfolio source is disabled"
+        );
+    }
 }
 
 #[tokio::test]
@@ -861,12 +930,14 @@ async fn schema_contract_matches_datasets_sql_and_pit_views() {
             "PIT backing table {} missing from datasets.sql",
             v.internal
         );
-        assert!(
-            actual_cols.contains(v.date_col),
-            "PIT date_col {} missing from {}",
-            v.date_col,
-            v.internal
-        );
+        if let Some(date_col) = v.date_col {
+            assert!(
+                actual_cols.contains(date_col),
+                "PIT date_col {} missing from {}",
+                date_col,
+                v.internal
+            );
+        }
         let hidden: BTreeSet<String> = v.hidden.iter().map(|c| (*c).to_owned()).collect();
         for h in &hidden {
             assert!(

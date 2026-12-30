@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod connection_env;
+mod db_migrations;
 mod financials;
 mod installation;
+#[cfg(test)]
+mod ipc_types;
 mod journal;
 mod macos_translate;
 mod menu;
@@ -10,6 +13,7 @@ mod model;
 mod net;
 mod news;
 mod openui;
+mod portfolio;
 #[cfg(test)]
 mod regression;
 mod scripts;

@@ -26,6 +26,18 @@ describe("OpenDashboards 操作与 OpenUI 交互状态", () => {
       queried: [],
     }
     expect(() => preview(r, doc, b.id, names)).toThrow()
+    expect(() =>
+      preview(
+        {
+          ...r,
+          source: 'root = Col([Text("ok")])\nq = Query("market", {}, {rows: []}, 60)',
+          queried: ["market"],
+        },
+        doc,
+        b.id,
+        names,
+      ),
+    ).toThrow()
     expect(() => checked({ ...b.program, openUI: "root = Col([Text(@Random(1, 100))])" }, names)).toThrow()
   })
   test("将有效的卡片根组件放入官方 Col，保留其余查询语句并校验", () => {

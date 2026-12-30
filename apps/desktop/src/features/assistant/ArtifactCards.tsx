@@ -1,4 +1,4 @@
-import { createContext, useContext, useState } from "react"
+import { useContext, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useThread } from "@openuidev/react-headless"
 import {
@@ -12,6 +12,7 @@ import {
 import remarkGfm from "remark-gfm"
 import {
   BookOpen,
+  Briefcase,
   Database,
   Expand,
   ExternalLink,
@@ -21,58 +22,22 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react"
-import { openExternalUrl, undoFinancialsBatch, type TableInput } from "../../lib/ipc"
+import { openExternalUrl, type PortfolioReceipt } from "../../lib/ipc"
 import { resolveApproval, type ApprovalChoice } from "../../lib/ipc/assistant"
 import { parseClientApproval, type ClientApprovalValue } from "./approval"
-import { checked, targetChanged, uid, withFilters, type Proposal, type Target } from "../boards/board"
-import type { Board, Workspace } from "../../lib/workspace"
-import type { sessionChatStorage } from "./ChatStorage"
+import { parsePortfolioReceipt } from "./portfolioSync"
+import { ChatContext, type ChatProps } from "./chatContext"
+import { FinancialsReceiptResult, PortfolioReceiptResult, type FinancialsReceipt } from "./artifacts/Receipts"
+import { checked, targetChanged, uid, withFilters, type Proposal } from "../boards/board"
 import type { Preview } from "../boards/dashboardPlan"
 import { tr } from "../../lib/i18n"
-import {
-  formatPrice,
-  formatSignedPct,
-  formatTargetPrice,
-  upsidePct,
-  type JournalEntry,
-  type JournalFocus,
-  type JournalReview,
-} from "../journal"
-import { cardsOf, prefixFor } from "../boards/layout"
-import { type Kind, type Method, type Review } from "../methods/methods"
-import type { NewsStory } from "../news/types"
-import type { PreferencesState } from "../settings/preferences"
+import { formatPrice, formatSignedPct, formatTargetPrice, upsidePct, type JournalReview } from "../journal"
+import { cardsOf, patchPreview, prefixFor } from "../boards/layout"
+import type { Review } from "../methods/methods"
 import { sameProgram } from "../../openui/scripts"
 import { Surface } from "../boards/Surface"
-import type { Resolutions } from "./llm"
 
-export type ChatProps = {
-  board: Board
-  workspace: Workspace
-  savedWorkspace: Workspace
-  remove: (id: string) => void
-  choose: (id: string) => void
-  config: PreferencesState
-  startThread: React.Ref<() => void>
-  newChat: () => void
-  reference?: Method
-  review: (value: Review, done: (m: Method) => void) => void
-  journalFocus?: JournalFocus
-  quotedNews?: NewsStory[]
-  reviewJournal: (value: JournalReview, done: (e: JournalEntry) => void, editFirst?: boolean) => void
-  viewingBoard: boolean
-  methodKind?: Kind
-  target?: Target
-  draft: boolean
-  clear: () => void
-  pin: (p: Proposal) => void
-  settings: () => void
-  access: (input: TableInput) => void
-}
-
-export const ChatContext = createContext<
-  ChatProps & { resolved: Resolutions } & Pick<ReturnType<typeof sessionChatStorage>, "selections">
->(null!)
+export { ChatContext, type ChatProps }
 
 function JournalProposalResult({ value }: { value: JournalReview }) {
   const { t } = useTranslation()
@@ -236,6 +201,26 @@ function ProgramResult({ p, openDetail }: { p: Proposal; openDetail?: () => void
   const [program, setProgram] = useState(() =>
     initialState ? withFilters(p.program, initialState, checked(p.program)) : p.program,
   )
+  const [showFullBoard, setShowFullBoard] = useState(false)
+  const patchView = useMemo(
+    () => (p.target ? patchPreview(p.target.program, p.program) : null),
+    [p.target, p.program],
+  )
+  const focused = Boolean(openDetail && patchView?.isolated && !showFullBoard)
+  const surfaceProgram = focused ? patchView!.program : p.program
+  const targetTitle = workspace.boards.find((b) => b.id === p.board)?.title ?? t("artifact.targetBoard")
+  const scopeNotice =
+    openDetail && patchView?.isolated
+      ? patchView.added > 0 && patchView.modified > 0
+        ? t("artifact.previewAddedAndUpdated", {
+            title: targetTitle,
+            added: patchView.added,
+            modified: patchView.modified,
+          })
+        : patchView.added > 0
+          ? t("artifact.previewAdded", { title: targetTitle, count: patchView.added })
+          : t("artifact.previewUpdated", { title: targetTitle, count: patchView.modified })
+      : null
   const created = workspace.boards.find((b) => b.id === (p.create ? p.board : p.id))
   const open = () => choose(created!.id)
   const proposal = { ...p, program }
@@ -275,20 +260,35 @@ function ProgramResult({ p, openDetail }: { p: Proposal; openDetail?: () => void
       {!!p.removed?.length && (
         <p className="removed-cards">
           {t("artifact.removedCards", {
-            title: workspace.boards.find((b) => b.id === p.board)?.title ?? "",
+            title: targetTitle,
             cards: p.removed.join(", "),
           })}
         </p>
+      )}
+      {scopeNotice && (
+        <div className="proposal-scope">
+          <span>{scopeNotice}</span>
+          <button
+            type="button"
+            className="proposal-scope__toggle"
+            onClick={() => setShowFullBoard((prev) => !prev)}
+          >
+            {focused ? t("artifact.showFullBoard") : t("artifact.showChangesOnly")}
+          </button>
+        </div>
       )}
       {empty ? (
         <p>{t("artifact.emptyAfterRemove")}</p>
       ) : (
         <Surface
-          program={p.program}
+          program={surfaceProgram}
           initialState={initialState}
-          onProgram={(next, state) => {
+          onProgram={(_next, state) => {
             selections.set(p.id, state)
-            setProgram((old) => (old.openUI === next.openUI ? old : next))
+            setProgram((old) => {
+              const updated = withFilters(p.program, state, checked(p.program))
+              return old.openUI === updated.openUI ? old : updated
+            })
           }}
         />
       )}
@@ -361,143 +361,6 @@ export const assistantComponents = {
       }}
     />
   ),
-}
-
-type FinancialsReceiptItem = {
-  symbol: string
-  fiscalYear: number
-  fiscalPeriod: string
-  basis: string
-  periodEnd: string
-  filedDate: string
-  currency: string
-  revenue?: number | null
-  grossMarginPct?: number | null
-  operatingMarginPct?: number | null
-  netMarginPct?: number | null
-  freeCashFlow?: number | null
-  verification: string
-  sourceUrl?: string
-  accession?: string
-}
-
-type FinancialsReceipt = {
-  saved: boolean
-  batchId: string
-  symbols: string[]
-  periods: string[]
-  inserted: number
-  updated: number
-  secMatched: number
-  extraMetricsCount: number
-  items: FinancialsReceiptItem[]
-}
-
-function compactMoney(value: number | null | undefined, currency: string) {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "—"
-  const abs = Math.abs(value)
-  const prefix = currency === "USD" ? "$" : `${currency} `
-  if (abs >= 1e9) return `${prefix}${(value / 1e9).toFixed(2)}B`
-  if (abs >= 1e6) return `${prefix}${(value / 1e6).toFixed(1)}M`
-  if (abs >= 1e3) return `${prefix}${(value / 1e3).toFixed(1)}K`
-  return `${prefix}${value.toFixed(0)}`
-}
-
-function FinancialsReceiptResult({ value }: { value: FinancialsReceipt }) {
-  const { t } = useTranslation()
-  const { resolved } = useContext(ChatContext)
-  const [status, setStatus] = useState(() => resolved.get(value.batchId + "-financials"))
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState("")
-  const undone = status === "undone"
-
-  async function undo() {
-    if (busy || undone) return
-    setBusy(true)
-    setError("")
-    try {
-      await undoFinancialsBatch(value.batchId)
-      resolved.set(value.batchId + "-financials", "undone")
-      setStatus("undone")
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const subtitle = undone
-    ? t("artifact.financialsUndone")
-    : t("artifact.financialsSummary", {
-        periods: value.items.length,
-        matched: value.secMatched,
-        extras: value.extraMetricsCount,
-      })
-
-  return (
-    <Card width="full" className="financials-receipt">
-      <CardHeader
-        title={t("artifact.financialsTitle", { symbols: value.symbols.join(", ") })}
-        subtitle={subtitle}
-      />
-      <details>
-        <summary>{t("artifact.financialsDetails", { count: value.items.length })}</summary>
-        <div style={{ display: "grid", gap: "6px", marginTop: "6px", fontSize: "12px" }}>
-          {value.items.map((item) => (
-            <div
-              key={`${item.symbol}-${item.fiscalYear}-${item.fiscalPeriod}-${item.basis}`}
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                gap: "8px",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "4px 0",
-                borderBottom: "1px solid var(--border-subtle, rgba(128,128,128,0.16))",
-              }}
-            >
-              <span>
-                <strong>
-                  {item.symbol} FY{item.fiscalYear} {item.fiscalPeriod}
-                </strong>{" "}
-                ({item.basis} · {item.filedDate})
-              </span>
-              <span>
-                {t("artifact.financialsRev", { value: compactMoney(item.revenue, item.currency) })} ·{" "}
-                {item.grossMarginPct !== null && item.grossMarginPct !== undefined
-                  ? `GM ${item.grossMarginPct.toFixed(1)}%`
-                  : "GM —"}{" "}
-                · {t("artifact.financialsFcf", { value: compactMoney(item.freeCashFlow, item.currency) })} ·{" "}
-                {item.verification === "sec_matched"
-                  ? t("artifact.financialsSecMatched")
-                  : t("artifact.financialsAiExtracted")}
-                {item.sourceUrl && (
-                  <>
-                    {" · "}
-                    <button
-                      type="button"
-                      className="ai-inline-link"
-                      onClick={() => void openExternalUrl(item.sourceUrl!)}
-                    >
-                      {t("artifact.financialsSource")}
-                    </button>
-                  </>
-                )}
-              </span>
-            </div>
-          ))}
-        </div>
-      </details>
-      {error && <p className="secondary">{error}</p>}
-      {!undone && (
-        <div className="actions">
-          <Button size="small" variant="tertiary" disabled={busy} onClick={() => void undo()}>
-            {busy ? t("common.loading") : t("artifact.financialsUndo")}
-          </Button>
-        </div>
-      )}
-    </Card>
-  )
 }
 
 function ClientApprovalCard({ value }: { value: ClientApprovalValue }) {
@@ -641,6 +504,18 @@ export const artifactRenderers = [
     },
     preview: (value) => <ClientApprovalCard value={value} />,
     actual: (value) => <ClientApprovalCard value={value} />,
+  }),
+  defineArtifactRenderer<PortfolioReceipt>({
+    type: "portfolio-receipt",
+    toolName: "render_portfolio_receipt",
+    label: tr("artifact.portfolioLabel"),
+    icon: <Briefcase size={16} />,
+    parser: ({ response }) => {
+      const props = parsePortfolioReceipt(response)
+      return props ? { props, meta: null } : null
+    },
+    preview: (value) => <PortfolioReceiptResult value={value} />,
+    actual: (value) => <PortfolioReceiptResult value={value} />,
   }),
   defineArtifactRenderer<FinancialsReceipt>({
     type: "financials-receipt",

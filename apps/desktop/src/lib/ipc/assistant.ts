@@ -1,11 +1,28 @@
 import { invoke } from "./invoke"
 import type { Thread } from "@openuidev/react-headless"
+import type {
+  ApprovalChoice,
+  AssistantCapabilities,
+  Provider,
+  RemoteScope,
+  SlashCommandInfo,
+} from "./generated"
+export type {
+  ApprovalChoice,
+  AssistantCapabilities,
+  Provider,
+  RemoteScope,
+  SlashCommandInfo,
+} from "./generated"
+
 export const startTurn = (args: Record<string, unknown>) => invoke<void>("start_turn", args)
 export const cancelTurn = (runId: string) => invoke<void>("cancel_turn", { runId })
-export type ApprovalChoice = "allow_once" | "allow_session" | "deny"
 export const resolveApproval = (runId: string, approvalId: string, decision: ApprovalChoice) =>
   invoke<boolean>("resolve_approval", { runId, approvalId, decision })
-export type RemoteScope = { epoch: number; date: string; useMethods: boolean }
+
+export const assistantCapabilities = (provider: Provider) =>
+  invoke<AssistantCapabilities>("assistant_capabilities", { provider })
+
 export type Transcript = {
   role: "user" | "assistant"
   id: string

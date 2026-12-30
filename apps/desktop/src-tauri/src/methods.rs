@@ -1,4 +1,7 @@
-use crate::{store::Store, tools::parameters};
+use crate::{
+    store::Store,
+    tools::{parse_validated, ToolSpec},
+};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
@@ -8,7 +11,7 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Profile,
@@ -16,7 +19,7 @@ pub enum Kind {
     Experience,
 }
 
-#[derive(Clone, Deserialize, Serialize, PartialEq, Debug)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Debug, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Method {
     id: String,
@@ -63,7 +66,7 @@ fn current(conn: &Connection, id: &str) -> Result<Option<Method>> {
 
 impl Store {
     pub fn methods(&self, history: Option<&str>) -> Result<Vec<Method>> {
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let query = if history.is_some() {
             "SELECT document FROM method_versions WHERE id=?1 ORDER BY revision DESC"
         } else {
@@ -82,7 +85,7 @@ impl Store {
 
     pub fn change_method(&self, mut item: Method, remove: bool) -> Result<Option<Method>> {
         Uuid::parse_str(&item.id).map_err(|_| "无效的方法标识")?;
-        let mut conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(db)?;
         let old = current(&tx, &item.id)?;
         if old.as_ref().map_or(0, |m| m.revision) != item.revision
@@ -143,13 +146,17 @@ impl Store {
 }
 
 // A proposal has no authority to write, enable or choose an existing record.
-#[derive(Deserialize, Serialize, JsonSchema, Clone)]
+#[derive(Deserialize, Serialize, JsonSchema, Clone, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct Suggestion {
     kind: Kind,
+    #[schemars(length(min = 1, max = 80))]
     title: String,
+    #[schemars(length(min = 1, max = 6000))]
     body: String,
+    #[schemars(length(min = 1, max = 800))]
     quote: String,
+    #[schemars(length(max = 180))]
     scope: String,
 }
 impl Suggestion {
@@ -220,25 +227,30 @@ impl Research {
     pub fn input(&self) -> Value {
         json!({"reference":self.selected,"previousDraft":self.draft})
     }
-    pub fn tools(&self) -> Vec<Value> {
+    pub fn tools(&self) -> Vec<ToolSpec> {
         self.definitions(false)
     }
-    pub fn registration(&self) -> Vec<Value> {
+    pub fn registration(&self) -> Vec<ToolSpec> {
         self.definitions(true)
     }
-    fn definitions(&self, register: bool) -> Vec<Value> {
+    fn definitions(&self, register: bool) -> Vec<ToolSpec> {
         let mut tools = vec![];
         if self.suggest || register {
-            tools.push(json!({"name":"propose_method","description":"当用户在本轮明确表达自己的投资经验、规则、长期偏好或要求修改上一份方法草稿时，提议可编辑的研究方法。kind 分别为 experience、rule、profile。quote 必须逐字摘录本轮用户原话，限 800 字。title 限 80 字，body 为完整自然语言内容，scope 为适用范围，未知填空字符串。仅供确认，不能保存或启用。",
-                "parameters":parameters::<Suggestion>(),"callers":["agent"]}));
+            tools.push(ToolSpec::agent::<Suggestion>(
+                "propose_method",
+                "当用户在本轮明确表达自己的投资经验、规则、长期偏好或要求修改上一份方法草稿时，提议可编辑的研究方法。kind 分别为 experience、rule、profile。quote 必须逐字摘录本轮用户原话，限 800 字。title 限 80 字，body 为完整自然语言内容，scope 为适用范围，未知填空字符串。仅供确认，不能保存或启用。",
+            ));
         }
         if !self.available.is_empty() || register && self.enabled {
-            tools.push(json!({"name":"read_research_methods","description":"分析投资问题前读取已启用的研究方法，按范围选择适用的画像、规则与经验。offset 从 0 开始，按 nextOffset 翻页。","parameters":parameters::<Page>(),"callers":["agent"]}));
+            tools.push(ToolSpec::agent::<Page>(
+                "read_research_methods",
+                "分析投资问题前读取已启用的研究方法，按范围选择适用的画像、规则与经验。offset 从 0 开始，按 nextOffset 翻页。",
+            ));
         }
         tools
     }
     pub fn read(&self, args: Value) -> Result<Value> {
-        let Page { offset } = serde_json::from_value(args).map_err(|_| "请检查方法分页参数")?;
+        let Page { offset } = parse_validated(args)?;
         if offset >= self.available.len() {
             return Err("没有可读取的研究方法".into());
         }
@@ -259,8 +271,7 @@ impl Research {
         if !self.suggest {
             return Err("对话建议已关闭".into());
         }
-        let mut draft: Suggestion =
-            serde_json::from_value(args).map_err(|_| "请检查研究方法草稿字段")?;
+        let mut draft: Suggestion = parse_validated(args)?;
         draft.check()?;
         if !question.contains(&draft.quote) {
             return Err("请逐字引用本轮用户说过的原话，不能引用助手的回答".into());
@@ -379,7 +390,7 @@ mod tests {
             suggest: true,
             ..Default::default()
         };
-        let schema = &allowed.tools()[0]["parameters"];
+        let schema = &allowed.tools()[0].parameters;
         assert!(!schema.to_string().contains("$ref"));
         assert_eq!(
             schema["properties"]["kind"]["enum"],

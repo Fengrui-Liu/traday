@@ -36,13 +36,6 @@
   font-weight: 650;
   min-width: 100px;
 }
-.work-scroll {
-  overflow: auto;
-  flex: 1;
-  min-height: 0;
-  padding: 0 var(--margin-x) 32px;
-  scrollbar-width: thin;
-}
 .work-page select:not(.wp-select) {
   font: inherit;
   cursor: pointer;
@@ -266,6 +259,185 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
+
+/* Portfolio Sync Receipt Card */
+.portfolio-receipt {
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.portfolio-receipt.is-undone {
+  opacity: 0.72;
+}
+.pr-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.pr-head-copy {
+  min-width: 0;
+  flex: 1;
+}
+.pr-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pr-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 1px;
+}
+.pr-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.pr-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--surface-subtle, rgba(128, 128, 128, 0.07));
+  min-width: 0;
+}
+.pr-kpi-label {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.pr-kpi-val {
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pr-kpi-val.is-pos,
+.pr-kpi-delta.is-pos {
+  color: var(--positive);
+}
+.pr-kpi-val.is-neg,
+.pr-kpi-delta.is-neg {
+  color: var(--negative);
+}
+.pr-kpi-delta {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.pr-diff-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.pr-diff-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.pr-diff-pill.is-added {
+  background: var(--positive-bg);
+  color: var(--positive);
+}
+.pr-diff-pill.is-removed {
+  background: var(--negative-bg);
+  color: var(--negative);
+}
+.pr-diff-pill.is-changed {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+.pr-diff-pill.is-neutral {
+  background: var(--surface-subtle, rgba(128, 128, 128, 0.1));
+  color: var(--muted);
+}
+.pr-diff-preview {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  overflow-wrap: anywhere;
+}
+.pr-details summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pr-holdings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+.pr-holding-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.14));
+}
+.pr-holding-id {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.pr-holding-name {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pr-holding-nums {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.pr-holding-weight {
+  color: var(--muted);
+  font-size: 11px;
+  min-width: 36px;
+  text-align: right;
+}
+.pr-cash-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.pr-cash-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-subtle, rgba(128, 128, 128, 0.1));
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.pr-error {
+  margin: 0;
+  font-size: 12px;
+}
+.portfolio-receipt .actions {
+  margin-top: 0;
+}
 .method-version {
   border-top: 1px solid var(--hair);
   padding: 14px 0;
@@ -429,6 +601,11 @@
   border-color: color-mix(in srgb, var(--j-warn) 28%, var(--hair));
   color: var(--j-warn);
 }
+.settings-status-pill.is-compact {
+  padding: 1px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
 .settings-card-body {
   border-top: 1px solid var(--hair);
 }
@@ -577,47 +754,61 @@
 .conn-advanced {
   margin-top: 8px;
 }
-.conn-advanced-summary {
+.connections .conn-advanced-summary {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   font-size: 12px;
   color: var(--muted);
   cursor: pointer;
   user-select: none;
+  list-style: none;
+  border-radius: 6px;
+  transition: color 0.16s ease;
 }
-.conn-advanced-summary:hover {
+.conn-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+.conn-advanced-summary::before {
+  content: "";
+  inline-size: 12px;
+  block-size: 12px;
+  flex-shrink: 0;
+  color: var(--muted);
+  background-color: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='black' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  rotate: -90deg;
+  transition:
+    rotate 0.18s ease,
+    color 0.18s ease;
+}
+.conn-advanced[open] > .conn-advanced-summary::before {
+  rotate: 0deg;
+  color: var(--accent);
+}
+.connections .conn-advanced-summary:hover,
+.conn-advanced[open] > .conn-advanced-summary {
   color: var(--ink);
 }
+.conn-advanced-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .conn-key-panel {
-  margin-top: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
   background: var(--page);
   border: 1px solid var(--hair);
   display: flex;
   flex-direction: column;
-  gap: 8px;
-}
-.conn-key-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.conn-key-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink);
+  gap: 6px;
 }
 .conn-key-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 .conn-key-row > :first-child {
@@ -631,9 +822,9 @@
 .conn-key-feedback {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  line-height: 1.45;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 .conn-key-feedback.is-ok {
   color: var(--accent);
@@ -920,10 +1111,7 @@
   background: color-mix(in srgb, var(--muted) 55%, transparent);
 }
 .ai-dot.is-ready {
-  background: #16a34a;
-}
-.app.dark .ai-dot.is-ready {
-  background: #4ade80;
+  background: var(--positive);
 }
 .ai-picker-action {
   display: flex;
@@ -974,10 +1162,10 @@
   flex: none;
 }
 .broker-mini-dot.is-connected {
-  background: #16a34a;
+  background: var(--positive);
 }
 .broker-mini-dot.is-needs_auth {
-  background: #d97706;
+  background: var(--warning);
 }
 .ai-pill-btn {
   display: inline-flex;
@@ -1156,12 +1344,8 @@
   color: var(--accent);
 }
 .ai-feedback--err {
-  background: color-mix(in srgb, #dc2626 10%, var(--panel));
-  color: #dc2626;
-}
-.app.dark .ai-feedback--err {
-  background: color-mix(in srgb, #f87171 14%, var(--panel));
-  color: #fca5a5;
+  background: var(--negative-bg);
+  color: var(--negative);
 }
 
 .ai-picker-footer {
@@ -1335,13 +1519,8 @@
   gap: 8px;
   flex-wrap: wrap;
 }
-@keyframes aiSpin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 .ai-spin {
-  animation: aiSpin 0.9s linear infinite;
+  animation: traday-spin 0.9s linear infinite;
 }
 
 /* =========================================================
@@ -1501,16 +1680,10 @@
   opacity: 0.62;
 }
 .broker-gallery-detail.is-needs_auth {
-  color: #b45309;
-}
-.app.dark .broker-gallery-detail.is-needs_auth {
-  color: #fbbf24;
+  color: var(--warning);
 }
 .broker-gallery-detail.is-error {
-  color: #dc2626;
-}
-.app.dark .broker-gallery-detail.is-error {
-  color: #f87171;
+  color: var(--negative);
 }
 .broker-gallery-action {
   margin-top: 9px;
@@ -1543,15 +1716,14 @@
   background: currentColor;
 }
 .broker-pill.is-connected {
-  background: rgba(22, 163, 74, 0.11);
-  color: #15803d;
+  background: var(--positive-bg);
+  color: var(--positive);
 }
 .broker-pill.is-connected:hover {
-  background: rgba(22, 163, 74, 0.18);
+  background: color-mix(in srgb, var(--positive) 19%, var(--panel));
 }
-.app.dark .broker-pill.is-connected {
-  background: rgba(74, 222, 128, 0.15);
-  color: #4ade80;
+.broker-pill.is-sync svg {
+  flex: none;
 }
 .broker-pill.is-configured {
   background: color-mix(in srgb, var(--ink) 6%, transparent);
@@ -1561,15 +1733,11 @@
   background: color-mix(in srgb, var(--ink) 11%, transparent);
 }
 .broker-pill.is-error {
-  background: rgba(220, 38, 38, 0.1);
-  color: #dc2626;
+  background: var(--negative-bg);
+  color: var(--negative);
 }
 .broker-pill.is-error:hover {
-  background: rgba(220, 38, 38, 0.17);
-}
-.app.dark .broker-pill.is-error {
-  background: rgba(248, 113, 113, 0.15);
-  color: #fca5a5;
+  background: color-mix(in srgb, var(--negative) 19%, var(--panel));
 }
 .broker-pill.is-setup {
   background: transparent;
@@ -1691,16 +1859,16 @@
   color: #ffffff;
 }
 .broker-status-badge.is-connected {
-  background: #16a34a;
+  background: var(--positive);
 }
 .broker-status-badge.is-configured {
   background: #64748b;
 }
 .broker-status-badge.is-needs_auth {
-  background: #d97706;
+  background: var(--warning);
 }
 .broker-status-badge.is-error {
-  background: #dc2626;
+  background: var(--negative);
 }
 
 /* Brokerage Setup Modal Additions */
@@ -1720,32 +1888,20 @@
   flex: none;
 }
 .broker-modal-status.is-connected {
-  background: rgba(22, 163, 74, 0.1);
-  color: #15803d;
-}
-.app.dark .broker-modal-status.is-connected {
-  background: rgba(74, 222, 128, 0.14);
-  color: #4ade80;
+  background: var(--positive-bg);
+  color: var(--positive);
 }
 .broker-modal-status.is-needs_auth {
-  background: rgba(217, 119, 6, 0.1);
-  color: #b45309;
-}
-.app.dark .broker-modal-status.is-needs_auth {
-  background: rgba(251, 191, 36, 0.14);
-  color: #fbbf24;
+  background: var(--warning-bg);
+  color: var(--warning);
 }
 .broker-modal-status.is-configured {
   background: color-mix(in srgb, var(--ink) 6%, var(--panel));
   color: var(--ink);
 }
 .broker-modal-status.is-error {
-  background: rgba(220, 38, 38, 0.1);
-  color: #dc2626;
-}
-.app.dark .broker-modal-status.is-error {
-  background: rgba(248, 113, 113, 0.15);
-  color: #fca5a5;
+  background: var(--negative-bg);
+  color: var(--negative);
 }
 .broker-modal-status-copy {
   flex: 1;
@@ -1842,9 +1998,6 @@
   overflow-wrap: anywhere;
 }
 @container (max-width:640px) {
-  .work-scroll {
-    padding: 0 14px 20px;
-  }
   .dashboard-title.work-title {
     padding: 14px;
   }

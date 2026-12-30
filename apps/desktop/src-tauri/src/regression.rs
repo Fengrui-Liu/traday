@@ -11,7 +11,7 @@ use uuid::Uuid;
 async fn live_codex_theme() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.test-output");
     let request = Request {
-        provider: "codex".into(),
+        provider: model::Provider::Codex,
         endpoint: None,
         research: Default::default(),
         journal: Default::default(),
@@ -21,6 +21,7 @@ async fn live_codex_theme() {
         workspace: json!({"boards":[{"id":"test","title":"市场观察","program":{"openUI":"root = Dashboard([])"}}]}),
         draft_board: None,
         question: "帮我把美股稀土相关主题的股票都画在一个卡片上，展示近期的股价".into(),
+        images: Vec::new(),
         guide: String::new(),
         target: None,
         epoch: 0,
@@ -71,7 +72,10 @@ async fn live_codex_theme() {
 #[ignore = "explicit opt-in to send synthetic prompts to a real model"]
 async fn scenarios() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.test-output");
-    let provider = std::env::var("PROVIDER").unwrap_or_else(|_| "codex".into());
+    let provider: model::Provider = std::env::var("PROVIDER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(model::Provider::Codex);
     let fixtures: Vec<Value> = serde_json::from_str(include_str!(
         "../tests/fixtures/openui-board-scenarios.json"
     ))
@@ -103,8 +107,9 @@ async fn scenarios() {
             trust_client_permissions: false,
             current: "test".into(),
             run_id: Uuid::new_v4().to_string(),
-            provider: provider.clone(),
+            provider,
             question: case["question"].as_str().unwrap().into(),
+            images: Vec::new(),
             history: String::new(),
             guide: String::new(),
             target,
@@ -151,7 +156,7 @@ async fn scenarios() {
         fs::write(
             dir.join(format!(
                 "{}-{id}.json",
-                std::env::var("RESULT_TAG").unwrap_or(provider.clone())
+                std::env::var("RESULT_TAG").unwrap_or_else(|_| provider.as_str().to_owned())
             )),
             serde_json::to_vec(&json!({"ms":start.elapsed().as_millis(),"response":result}))
                 .unwrap(),
@@ -178,8 +183,12 @@ async fn live_agent_reads_before_answering() {
         locale: String::new(),
         trust_client_permissions: false,
         current:"test".into(),run_id: Uuid::new_v4().to_string(),
-        provider: std::env::var("PROVIDER").unwrap_or_else(|_| "codex".into()),
+        provider: std::env::var("PROVIDER")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(model::Provider::Codex),
         question: "请先调用工具查询 Netflix 最近 60 个交易日真实日线。只用一句话告诉我最后一个已收盘日期（YYYY-MM-DD）、美元收盘价（保留两位小数）和区间涨跌百分比（保留两位小数），不要画图。".into(),
+        images: Vec::new(),
         history: String::new(),
         guide: String::new(),
         target: None, epoch: 0, date: String::new(),

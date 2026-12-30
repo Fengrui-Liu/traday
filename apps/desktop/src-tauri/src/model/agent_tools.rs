@@ -1,7 +1,57 @@
-use super::{dashboards, Request, Result};
-use crate::{scripts, sources::Sources, tools::Caller};
+use super::{dashboards, Provider, Request, Result};
+use crate::{
+    scripts,
+    sources::Sources,
+    tools::{Caller, ToolSpec},
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+
+#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum PresentAction {
+    Preview,
+    Patch,
+}
+
+impl PresentAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Patch => "patch",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+enum PresentLibrary {
+    #[serde(rename = "intelligent-ui")]
+    IntelligentUi,
+    #[serde(rename = "dashboard")]
+    Dashboard,
+}
+
+impl PresentLibrary {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IntelligentUi => "intelligent-ui",
+            Self::Dashboard => "dashboard",
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PresentArgs {
+    action: PresentAction,
+    library: PresentLibrary,
+    #[schemars(length(min = 1, max = 80))]
+    title: String,
+    #[schemars(length(min = 1, max = 262144))]
+    source: String,
+}
 
 pub(super) const MAX_HTTP_CALLS: usize = 12;
 pub(super) const MAX_RESULT_BYTES: usize = 320 * 1024;
@@ -36,7 +86,7 @@ pub(super) struct AgentTools<'a> {
     sources: &'a Sources,
     pub(super) request: &'a Request,
     pub presentation: Option<Value>,
-    pub definitions: Value,
+    pub definitions: Vec<ToolSpec>,
     pub queried: std::collections::BTreeSet<String>,
     pub scripts: std::collections::BTreeMap<String, scripts::Script>,
     calls: HashSet<String>,
@@ -45,6 +95,7 @@ pub(super) struct AgentTools<'a> {
     pub method: Option<crate::methods::Suggestion>,
     pub journal: Option<crate::journal::JournalProposal>,
     pub financials_receipts: Vec<Value>,
+    pub portfolio_receipts: Vec<Value>,
 }
 pub(super) struct Outcome {
     pub success: bool,
@@ -62,64 +113,60 @@ impl Outcome {
     }
 }
 
-fn persistent_session(provider: &str) -> bool {
-    matches!(provider, "codex" | "claude" | "antigravity")
-}
-
 impl<'a> AgentTools<'a> {
+    fn table_enabled(&self, table: &str) -> bool {
+        self.sources
+            .authorized(self.request.epoch)
+            .is_ok_and(|t| t.contains_key(table))
+    }
+
     pub fn new(sources: &'a Sources, request: &'a Request) -> Result<Self> {
-        let mut definitions = sources.descriptors(Caller::Agent, request.epoch)?;
-        if definitions.as_array().unwrap().iter().any(|tool| {
-            tool["callers"]
-                .as_array()
-                .is_some_and(|cs| cs.iter().any(|c| c == "dashboard"))
-        }) {
-            definitions
-                .as_array_mut()
-                .unwrap()
-                .push(scripts::definition());
+        let mut definitions = sources.tool_specs(Caller::Agent, request.epoch)?;
+        if !sources.finnhub_configured() {
+            definitions.retain(|t| t.connection.as_deref() != Some("finnhub"));
         }
-        definitions
-            .as_array_mut()
-            .unwrap()
-            .extend(dashboards::definitions());
-        definitions
-            .as_array_mut()
-            .unwrap()
-            .extend(request.research.tools());
-        definitions
-            .as_array_mut()
-            .unwrap()
-            .extend(request.journal.tools());
-        definitions
-            .as_array_mut()
-            .unwrap()
-            .extend(request.news.tools());
-        if sources
-            .authorized(request.epoch)
-            .is_ok_and(|t| t.contains_key("company_financials"))
+        if definitions.iter().any(|t| t.has_caller(Caller::Dashboard)) {
+            definitions.push(scripts::definition());
+        }
+        definitions.extend(dashboards::definitions());
+        definitions.extend(request.research.tools());
+        definitions.extend(request.journal.tools());
+        definitions.extend(request.news.tools());
+        let authorized = sources.authorized(request.epoch).ok();
+        if authorized
+            .as_ref()
+            .is_some_and(|t| t.contains_key("company_financials"))
         {
-            definitions
-                .as_array_mut()
-                .unwrap()
-                .push(crate::financials::save_tool_definition());
+            definitions.push(crate::financials::save_tool_definition());
         }
+        if authorized
+            .as_ref()
+            .is_some_and(|t| t.contains_key("portfolio_holdings"))
+        {
+            definitions.push(crate::portfolio::save_tool_definition());
+        }
+        let en = super::is_english_locale(&request.locale);
         // All providers submit OpenUI previews & patches via traday_present so the host
         // validates syntax/AST/tool-authorization immediately and returns autofix feedback.
-        definitions.as_array_mut().unwrap().push(json!({
-            "name":"traday_present","description":"仅用于本轮 Traday 窗口的图表或看板草稿。提交 OpenUI 供宿主即时校验；通过后再用自然语言简短回复。不会自动保存。",
-            "parameters":{"type":"object","additionalProperties":false,"required":["action","library","title","source"],
-              "properties":{"action":{"type":"string","enum":["preview","patch"]},"library":{"type":"string","enum":["intelligent-ui","dashboard"]},"title":{"type":"string"},"source":{"type":"string"}}},
-            "callers":["agent"]
-        }));
+        definitions.push(ToolSpec::agent::<PresentArgs>(
+            "traday_present",
+            if en {
+                "Submit an OpenUI chart or dashboard draft for this Traday window. The host validates it immediately; after it succeeds, reply briefly in plain language. Never auto-saves."
+            } else {
+                "仅用于本轮 Traday 窗口的图表或看板草稿。提交 OpenUI 供宿主即时校验；通过后再用自然语言简短回复。不会自动保存。"
+            },
+        ));
         if sources.access(request.epoch)?
-            && (persistent_session(&request.provider) || request.question.contains("https://"))
+            && (request.provider.is_cli() || request.question.contains("https://"))
         {
-            definitions.as_array_mut().unwrap().push(json!({
-             "name":"request_connection","description":"用户给出了完整公开 HTTPS JSON 表地址并要求接入时使用。按用户原文提供 url 和名称 name，数组路径 path 用 JSON Pointer，根数组用空字符串。仅创建连接申请，不发送网络请求。",
-             "parameters":crate::tools::parameters::<crate::sources::Endpoint>(),
-             "callers":["agent"]
-            }));
+            definitions.push(ToolSpec::agent::<crate::sources::Endpoint>(
+                "request_connection",
+                if en {
+                    "Use when the user provides a full public HTTPS JSON table URL and asks to connect it. Pass the exact `url`, `name`, and JSON Pointer `path` (empty string for a top-level array). Creates a pending connection request only without fetching."
+                } else {
+                    "用户给出了完整公开 HTTPS JSON 表地址并要求接入时使用。按用户原文提供 url 和名称 name，数组路径 path 用 JSON Pointer，根数组用空字符串。仅创建连接申请，不发送网络请求。"
+                },
+            ));
         }
         Ok(Self {
             definitions,
@@ -131,73 +178,57 @@ impl<'a> AgentTools<'a> {
         Self {
             sources,
             request,
-            definitions: json!([]),
+            definitions: Vec::new(),
             emit: &|_| {},
             builder: Default::default(),
             method: None,
             journal: None,
             financials_receipts: Vec::new(),
+            portfolio_receipts: Vec::new(),
             presentation: None,
             calls: HashSet::new(),
             queried: Default::default(),
             scripts: Default::default(),
         }
     }
+
+    fn registered_tools(&self) -> Vec<ToolSpec> {
+        let mut out = self.definitions.clone();
+        if self.request.provider.is_cli() && !out.is_empty() {
+            for extra in self.request.research.registration() {
+                if !out.iter().any(|x| x.name == extra.name) {
+                    out.push(extra);
+                }
+            }
+        }
+        out
+    }
+
     pub fn codex(&self) -> Value {
         Value::Array(
-            self.definitions
-                .as_array()
-                .unwrap()
+            self.registered_tools()
                 .iter()
-                .chain(self.request.research.registration().iter().filter(|d| {
-                    persistent_session(&self.request.provider)
-                        && !self.definitions.as_array().unwrap().is_empty()
-                        && !self
-                            .definitions
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|x| x["name"] == d["name"])
-                }))
-                .map(|d| {
-                    json!({
-                        "type":"function","name":d["name"],"description":d["description"],
-                        "inputSchema":d["parameters"],"deferLoading":false
-                    })
-                })
+                .map(ToolSpec::to_codex_value)
                 .collect(),
         )
     }
+
     pub fn mcp_tools(&self) -> Value {
         Value::Array(
-            self.definitions
-                .as_array()
-                .unwrap()
+            self.registered_tools()
                 .iter()
-                .chain(self.request.research.registration().iter().filter(|d| {
-                    persistent_session(&self.request.provider)
-                        && !self.definitions.as_array().unwrap().is_empty()
-                        && !self
-                            .definitions
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|x| x["name"] == d["name"])
-                }))
-                .map(|d| {
-                    json!({
-                        "name":d["name"],"description":d["description"],
-                        "inputSchema":d["parameters"]
-                    })
-                })
+                .map(ToolSpec::to_mcp_value)
                 .collect(),
         )
     }
+
     pub fn chat_completions(&self) -> Value {
-        Value::Array(self.definitions.as_array().unwrap().iter().map(|d| json!({
-            "type":"function","function":{"name":d["name"],"description":d["description"],
-                                           "parameters":d["parameters"]}
-        })).collect())
+        Value::Array(
+            self.definitions
+                .iter()
+                .map(ToolSpec::to_chat_completion_value)
+                .collect(),
+        )
     }
     pub fn check(&self) -> Result<()> {
         self.sources.access(self.request.epoch).map(|_| ())
@@ -205,96 +236,154 @@ impl<'a> AgentTools<'a> {
     // Native searches are progress events only. They never grant a chart a
     // data binding, consume an app query, or expose the query text in chat.
     pub fn web_search_progress(&self, id: &str, completed: bool) {
-        let call = format!("{}-search-{id}", self.request.run_id);
-        if completed {
-            (self.emit)(json!({"type":"TOOL_CALL_RESULT","toolCallId":call,
-                "messageId":format!("{call}-result"),"content":"{}"}));
-        } else {
-            (self.emit)(
-                json!({"type":"TOOL_CALL_START","toolCallId":call,"toolCallName":"web_search"}),
-            );
-            (self.emit)(json!({"type":"TOOL_CALL_ARGS","toolCallId":call,"delta":"{}"}));
-            (self.emit)(json!({"type":"TOOL_CALL_END","toolCallId":call}));
-        }
+        emit_web_search_progress(self.emit, &self.request.run_id, id, completed);
     }
+
+    // External CLI MCP/Connector calls (e.g. IBKR Connector) are progress events only.
+    // Never expose raw arguments/payloads or grant chart bindings until normalized via Traday tools.
+    pub fn external_mcp_progress(&self, id: &str, label: &str, completed: bool, failed: bool) {
+        emit_external_mcp_progress(
+            self.emit,
+            &self.request.run_id,
+            id,
+            label,
+            completed,
+            failed,
+        );
+    }
+    fn emit_tool_start(&self, tool_id: &str, name: &str, args: &Value) {
+        (self.emit)(json!({"type":"TOOL_CALL_START","toolCallId":tool_id,"toolCallName":name}));
+        (self.emit)(json!({"type":"TOOL_CALL_ARGS","toolCallId":tool_id,"delta":args.to_string()}));
+        (self.emit)(json!({"type":"TOOL_CALL_END","toolCallId":tool_id}));
+    }
+
+    fn emit_tool_result(&self, tool_id: &str, receipt: &Value, is_error: bool) {
+        (self.emit)(json!({
+            "type": "TOOL_CALL_RESULT",
+            "messageId": format!("{tool_id}-result"),
+            "toolCallId": tool_id,
+            "content": receipt.to_string(),
+            "isError": is_error,
+            "error": receipt.get("error")
+        }));
+    }
+
+    fn receipt_for(name: &str, data: &Value, err_receipt: Option<Value>) -> Value {
+        let mut receipt = if let Some(err_receipt) = err_receipt {
+            err_receipt
+        } else if let Some(rows) = data["rows"].as_array() {
+            let count = if name == scripts::CREATE && data["truncated"] == true {
+                data["count"].as_u64().unwrap_or(rows.len() as u64)
+            } else {
+                rows.len() as u64
+            };
+            json!({"provider":data["provider"],"asOf":data["asOf"],"rows":count,"columns":data["columns"],"truncated":data["truncated"]})
+        } else if let Some(entries) = data.as_array() {
+            json!({"count":entries.len()})
+        } else if name == "sync_portfolio" && data["saved"] == true {
+            json!({
+                "saved": true,
+                "broker": data["broker"],
+                "account": data["accountName"],
+                "positions": data["summary"]["positionsCount"],
+                "asOf": data["asOf"]
+            })
+        } else if name == "save_company_financials" && data["saved"] == true {
+            json!({
+                "saved": true,
+                "symbols": data["symbols"],
+                "periods": data["items"].as_array().map(Vec::len).unwrap_or(0)
+            })
+        } else {
+            json!({"title":data["title"],"pending":data["pending"]})
+        };
+        if let Some(cache) = data.get("secCache") {
+            receipt["secCache"] = cache.clone();
+        }
+        receipt
+    }
+
     pub async fn call(&mut self, id: &str, name: &str, args: Value) -> Result<Outcome> {
         self.check()?;
-        if self.definitions.as_array().is_none_or(|v| v.is_empty()) {
-            return Err("表结构设计不允许使用工具".into());
+        if self.definitions.is_empty() {
+            return Err("Tools are not allowed during schema design".into());
         }
         // Codex owns its native turn loop. The HTTP adapter drives its own
         // retries and caps them separately from per-query authorization.
-        if self.request.provider == "http" && self.calls.len() >= MAX_HTTP_CALLS {
-            return Err("本轮数据调用已达上限，请缩小查询范围".into());
+        if self.request.provider == Provider::Http && self.calls.len() >= MAX_HTTP_CALLS {
+            return Err("Data tool call limit reached for this turn; narrow your query".into());
         }
         if id.is_empty() || id.len() > 512 || !self.calls.insert(id.into()) {
-            return Err("模型的工具调用 ID 缺失或重复".into());
+            return Err("Missing or duplicate model tool call ID".into());
         }
+        let tool_id = format!("{}-tool-{}", self.request.run_id, self.calls.len());
         if name == "traday_present" {
-            let tool_id = format!("{}-tool-{}", self.request.run_id, self.calls.len());
             let summary = json!({
                 "action": args["action"],
                 "library": args["library"],
                 "title": args["title"]
             });
-            (self.emit)(json!({"type":"TOOL_CALL_START","toolCallId":tool_id,"toolCallName":name}));
-            (self.emit)(
-                json!({"type":"TOOL_CALL_ARGS","toolCallId":tool_id,"delta":summary.to_string()}),
-            );
-            (self.emit)(json!({"type":"TOOL_CALL_END","toolCallId":tool_id}));
+            self.emit_tool_start(&tool_id, name, &summary);
             let outcome = self.validate_presentation(&args)?;
             let receipt = if outcome.success {
                 json!({"title": args["title"], "pending": true})
             } else {
                 outcome.data.clone()
             };
-            (self.emit)(json!({
-                "type": "TOOL_CALL_RESULT",
-                "messageId": format!("{tool_id}-result"),
-                "toolCallId": tool_id,
-                "content": receipt.to_string(),
-                "isError": !outcome.success,
-                "error": receipt.get("error")
-            }));
+            self.emit_tool_result(&tool_id, &receipt, !outcome.success);
             return Ok(outcome);
         }
-        let tool_id = format!("{}-tool-{}", self.request.run_id, self.calls.len());
         let managing = dashboards::manages(name);
-        (self.emit)(json!({"type":"TOOL_CALL_START","toolCallId":tool_id,"toolCallName":name}));
-        (self.emit)(json!({"type":"TOOL_CALL_ARGS","toolCallId":tool_id,"delta":args.to_string()}));
-        (self.emit)(json!({"type":"TOOL_CALL_END","toolCallId":tool_id}));
-        let result = if name == scripts::CREATE {
-            // The trial and a saved dashboard use exactly the same runtime.
-            // Failed scripts never enter a proposal, even for an HTTP model.
-            scripts::create(self.sources, args, &self.request.date, self.request.epoch)
-                .await
-                .map(|(script, data)| {
-                    self.queried.insert(script.name.clone());
-                    self.scripts.insert(script.name.clone(), script);
-                    trial_preview(data)
-                })
-        } else if name == "read_research_methods" {
-            self.request.research.read(args)
-        } else if name == "read_journal" {
-            self.request.journal.read(args)
-        } else if name == "read_news" {
-            self.request.news.read(args)
-        } else if name == "save_company_financials" {
-            if !self
-                .sources
-                .authorized(self.request.epoch)
-                .is_ok_and(|t| t.contains_key("company_financials"))
-            {
-                Err("公司财报库未启用".into())
-            } else {
-                crate::financials::save_batch(&self.sources.warehouse, args, &self.request.provider)
+        self.emit_tool_start(&tool_id, name, &args);
+        let en = super::is_english_locale(&self.request.locale);
+        let result = match name {
+            n if n == scripts::CREATE => {
+                // The trial and a saved dashboard use exactly the same runtime.
+                // Failed scripts never enter a proposal, even for an HTTP model.
+                scripts::create(self.sources, args, &self.request.date, self.request.epoch)
+                    .await
+                    .map(|(script, data)| {
+                        self.queried.insert(script.name.clone());
+                        self.scripts.insert(script.name.clone(), script);
+                        trial_preview(data)
+                    })
+            }
+            "read_research_methods" => self.request.research.read(args),
+            "read_journal" => self.request.journal.read(args),
+            "read_news" => self.request.news.read(args),
+            "save_company_financials" => {
+                if !self.table_enabled("company_financials") {
+                    Err("Company financials warehouse is disabled".into())
+                } else {
+                    crate::financials::save_batch(
+                        &self.sources.warehouse,
+                        args,
+                        self.request.provider.as_str(),
+                    )
                     .inspect(|receipt| {
                         self.queried.insert("company_financials".into());
                         self.financials_receipts.push(receipt.clone());
                     })
+                }
             }
-        } else if name == "propose_journal_entry" {
-            self.request
+            "sync_portfolio" => {
+                if !self.table_enabled("portfolio_holdings") {
+                    Err("Portfolio warehouse is disabled".into())
+                } else {
+                    crate::portfolio::sync_batch(
+                        &self.sources.warehouse,
+                        args,
+                        self.request.provider.as_str(),
+                    )
+                    .inspect(|receipt| {
+                        self.queried.insert("portfolio_holdings".into());
+                        self.queried.insert("portfolio_snapshots".into());
+                        self.portfolio_receipts.push(receipt.clone());
+                    })
+                }
+            }
+            "propose_journal_entry" => self
+                .request
                 .journal
                 .proposal(args, &self.request.date)
                 .map(|draft| {
@@ -302,11 +391,15 @@ impl<'a> AgentTools<'a> {
                     json!({
                         "pending": true,
                         "saved": false,
-                        "next": "请用户在投资日记确认卡片中核对三档目标价、立场和复核日期，确认后再写入本机数据库。"
+                        "next": if en {
+                            "Ask the user to review the 3-tier targets, stance, and review date in the journal confirmation card before saving."
+                        } else {
+                            "请用户在投资日记确认卡片中核对三档目标价、立场和复核日期，确认后再写入本机数据库。"
+                        }
                     })
-                })
-        } else if name == "propose_method" {
-            self.request
+                }),
+            "propose_method" => self
+                .request
                 .research
                 .proposal(args, &self.request.question)
                 .map(|draft| {
@@ -314,33 +407,49 @@ impl<'a> AgentTools<'a> {
                     json!({
                         "pending": true,
                         "saved": false,
-                        "next":"请用户核对方法草稿，确认后才能保存。"
+                        "next": if en {
+                            "Ask the user to review the method draft before saving."
+                        } else {
+                            "请用户核对方法草稿，确认后才能保存。"
+                        }
                     })
-                })
-        } else if name == "request_connection" && self.sources.access(self.request.epoch)? {
-            if self.builder.plan.is_some() {
-                Err("本轮已有待确认操作".into())
-            } else {
-                crate::sources::Endpoint::proposal(args,&self.request.question).map(|plan|{
-                    self.builder.plan=Some(plan);
-                    json!({"pending":true,"connected":false,"next":"用 answer 请用户核对连接。确认后可在新对话中读取该来源。"})
-                })
+                }),
+            "request_connection" if self.sources.access(self.request.epoch)? => {
+                if self.builder.plan.is_some() {
+                    Err(
+                        "Another pending action is already awaiting confirmation in this turn"
+                            .into(),
+                    )
+                } else {
+                    crate::sources::Endpoint::proposal(args, &self.request.question).map(|plan| {
+                        self.builder.plan = Some(plan);
+                        json!({
+                            "pending": true,
+                            "connected": false,
+                            "next": if en {
+                                "Reply with a brief answer asking the user to review the connection request."
+                            } else {
+                                "用 answer 请用户核对连接。确认后可在新对话中读取该来源。"
+                            }
+                        })
+                    })
+                }
             }
-        } else if managing {
-            self.builder.call(&self.request.workspace, name, &args)
-        } else {
-            self.sources
-                .run(
-                    Caller::Agent,
-                    name,
-                    args,
-                    &self.request.date,
-                    self.request.epoch,
-                )
-                .await
+            _ if managing => self.builder.call(&self.request.workspace, name, &args),
+            _ => {
+                self.sources
+                    .run(
+                        Caller::Agent,
+                        name,
+                        args,
+                        &self.request.date,
+                        self.request.epoch,
+                    )
+                    .await
+            }
         };
         self.check()?;
-        let outcome = match result {
+        let (outcome, ui_error_receipt) = match result {
             Ok(data)
                 if data.to_string().len()
                     <= if managing {
@@ -352,96 +461,112 @@ impl<'a> AgentTools<'a> {
                 if name != scripts::CREATE && data["rows"].is_array() {
                     self.queried.insert(name.to_owned());
                 }
-                Outcome {
-                    success: true,
-                    data,
-                }
+                (
+                    Outcome {
+                        success: true,
+                        data,
+                    },
+                    None,
+                )
             }
             failure => {
-                let message = failure
+                let raw = failure
                     .err()
-                    .unwrap_or_else(|| "数据过多，请缩小查询范围".into());
-                Outcome {
-                    success: false,
-                    data: json!({"error":message}),
-                }
+                    .unwrap_or_else(|| "Result too large; narrow the query scope".into());
+                let (model_error, receipt) = self.format_tool_error(&raw);
+                (
+                    Outcome {
+                        success: false,
+                        data: json!({"error": model_error}),
+                    },
+                    Some(receipt),
+                )
             }
         };
-        let data = &outcome.data;
-        let mut receipt = if !outcome.success {
-            data.clone()
-        } else if let Some(rows) = data["rows"].as_array() {
-            let count = if name == scripts::CREATE && data["truncated"] == true {
-                data["count"].as_u64().unwrap_or(rows.len() as u64)
-            } else {
-                rows.len() as u64
-            };
-            json!({"provider":data["provider"],"asOf":data["asOf"],"rows":count,"columns":data["columns"],"truncated":data["truncated"]})
-        } else if let Some(entries) = data.as_array() {
-            json!({"count":entries.len()})
-        } else {
-            json!({"title":data["title"],"pending":data["pending"]})
-        };
-        if let Some(cache) = data.get("secCache") {
-            receipt["secCache"] = cache.clone();
-        }
-        (self.emit)(
-            json!({"type":"TOOL_CALL_RESULT","messageId":format!("{tool_id}-result"),"toolCallId":tool_id,"content":receipt.to_string(),"isError":!outcome.success,"error":receipt.get("error")}),
-        );
+        let receipt = Self::receipt_for(name, &outcome.data, ui_error_receipt);
+        self.emit_tool_result(&tool_id, &receipt, !outcome.success);
         Ok(outcome)
     }
 
+    fn format_tool_error(&self, raw: &str) -> (String, Value) {
+        use crate::warehouse::transport::SecError;
+        let sec_err = SecError::from_code(raw);
+        let sec_wait = if matches!(sec_err, Some(SecError::Cooldown | SecError::RateLimited)) {
+            self.sources.warehouse.sec_cooldown_remaining_secs()
+        } else {
+            None
+        };
+        let mut receipt = json!({"error": raw});
+        if let Some(secs) = sec_wait {
+            receipt["retryAfterSeconds"] = json!(secs);
+        }
+        let model_error = match sec_err {
+            Some(SecError::Cooldown) => {
+                let wait_text = sec_wait
+                    .map(|s| format!(" (~{s}s remaining)"))
+                    .unwrap_or_default();
+                format!(
+                    "sec.cooldown: SEC EDGAR is in rate-limit cooldown{wait_text} across www.sec.gov and data.sec.gov. Do not retry any SEC tools (reports, sec_filings_list, sec_company_facts, sec_insider_trades) in this turn; use cached local tables or public research instead."
+                )
+            }
+            Some(SecError::RateLimited) => {
+                let wait_text = sec_wait
+                    .map(|s| format!(" (~{s}s cooldown)"))
+                    .unwrap_or_else(|| " (10-minute cooldown)".into());
+                format!(
+                    "sec.rateLimited: SEC EDGAR rate limit reached{wait_text}. Do not retry any SEC tools in this turn; use cached local tables or public research instead."
+                )
+            }
+            Some(SecError::Undeclared) => {
+                "sec.undeclared: SEC EDGAR rejected the request (HTTP 403 undeclared automated tool). Do not retry SEC tools in this turn; suggest configuring a contact email in Settings -> Data Sources -> SEC EDGAR.".into()
+            }
+            Some(SecError::Forbidden) => {
+                "sec.forbidden: SEC EDGAR denied access (HTTP 403). Do not retry SEC tools in this turn; use cached local tables or public research instead.".into()
+            }
+            Some(SecError::Disabled) => {
+                "sec.disabled: SEC EDGAR data source is disabled in Traday settings. Do not retry SEC tools in this turn.".into()
+            }
+            Some(SecError::Unavailable) => raw.to_owned(),
+            None if raw == "finnhub.missingKey" => {
+                "finnhub.missingKey: FINNHUB_API_KEY is not configured in Traday Settings -> Data Sources -> Finnhub. Do not retry Finnhub tools in this turn; use other available tools or public research instead.".into()
+            }
+            None => raw.to_owned(),
+        };
+        (model_error, receipt)
+    }
+
     fn validate_presentation(&mut self, args: &Value) -> Result<Outcome> {
-        let Some(action) = args["action"]
-            .as_str()
-            .filter(|v| matches!(*v, "preview" | "patch"))
-        else {
+        let parsed: PresentArgs = match crate::tools::parse_validated(args.clone()) {
+            Ok(v) => v,
+            Err(error) => {
+                return Ok(Outcome {
+                    success: false,
+                    data: json!({"error": error}),
+                });
+            }
+        };
+        let action = parsed.action.as_str();
+        let library = parsed.library.as_str();
+        let title = parsed.title.trim();
+        let source = parsed.source.trim();
+        if title.is_empty() || source.is_empty() {
             return Ok(Outcome {
                 success: false,
-                data: json!({"error":"action 必须是 preview 或 patch"}),
+                data: json!({"error":"`title` and `source` cannot be blank"}),
             });
-        };
-        let Some(library) = args["library"]
-            .as_str()
-            .filter(|v| matches!(*v, "dashboard" | "intelligent-ui"))
-        else {
-            return Ok(Outcome {
-                success: false,
-                data: json!({"error":"library 必须是 dashboard 或 intelligent-ui"}),
-            });
-        };
-        let Some(title) = args["title"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.chars().count() <= 80)
-        else {
-            return Ok(Outcome {
-                success: false,
-                data: json!({"error":"请提供 1-80 字以内的 title"}),
-            });
-        };
-        let Some(source) = args["source"]
-            .as_str()
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && v.len() <= 262_144)
-        else {
-            return Ok(Outcome {
-                success: false,
-                data: json!({"error":"source 不能为空且不能超过 256 KB"}),
-            });
-        };
+        }
         if let Some(plan) = &self.builder.plan {
             match plan["op"].as_str() {
                 Some("create") if action != "preview" || library != "dashboard" => {
                     return Ok(Outcome {
                         success: false,
-                        data: json!({"error":"已调用 create_dashboard，请使用 action='preview' 且 library='dashboard' 重新调用 traday_present"}),
+                        data: json!({"error":"After calling `create_dashboard`, call `traday_present` with action='preview' and library='dashboard'"}),
                     });
                 }
                 Some("edit") if action != "patch" || library != "dashboard" => {
                     return Ok(Outcome {
                         success: false,
-                        data: json!({"error":"已调用 edit_dashboard，请使用 action='patch' 且 library='dashboard' 重新调用 traday_present"}),
+                        data: json!({"error":"After calling `edit_dashboard`, call `traday_present` with action='patch' and library='dashboard'"}),
                     });
                 }
                 _ => {}
@@ -449,7 +574,7 @@ impl<'a> AgentTools<'a> {
         } else if action == "patch" {
             return Ok(Outcome {
                 success: false,
-                data: json!({"error":"使用 patch 前必须先调用 read_dashboard 与 edit_dashboard"}),
+                data: json!({"error":"Call `read_dashboard` and `edit_dashboard` before using action='patch'"}),
             });
         }
 
@@ -526,7 +651,7 @@ impl<'a> AgentTools<'a> {
                 return Ok(Outcome {
                     success: false,
                     data: json!({
-                        "error": format!("OpenUI 校验未通过，请根据错误修正源码后重新调用 traday_present：{diag}")
+                        "error": format!("OpenUI validation failed; fix source and call `traday_present` again: {diag}")
                     }),
                 });
             }
@@ -538,7 +663,7 @@ impl<'a> AgentTools<'a> {
             return Ok(Outcome {
                 success: false,
                 data: json!({
-                    "error": format!("OpenUI 引用了本轮尚未查询成功的数据工具 `{unqueried}`，请先调用 `{unqueried}` 获取真实数据后再重新调用 traday_present")
+                    "error": format!("OpenUI references data tool `{unqueried}` that has not been queried in this turn; call `{unqueried}` first then call `traday_present` again")
                 }),
             });
         }
@@ -555,12 +680,175 @@ impl<'a> AgentTools<'a> {
     }
 }
 
+pub(super) fn emit_web_search_progress(
+    emit: &(dyn Fn(Value) + Sync),
+    run_id: &str,
+    id: &str,
+    completed: bool,
+) {
+    let call = format!("{run_id}-search-{id}");
+    if completed {
+        emit(json!({"type":"TOOL_CALL_RESULT","toolCallId":call,
+            "messageId":format!("{call}-result"),"content":"{}"}));
+    } else {
+        emit(json!({"type":"TOOL_CALL_START","toolCallId":call,"toolCallName":"web_search"}));
+        emit(json!({"type":"TOOL_CALL_ARGS","toolCallId":call,"delta":"{}"}));
+        emit(json!({"type":"TOOL_CALL_END","toolCallId":call}));
+    }
+}
+
+pub(super) fn emit_external_mcp_progress(
+    emit: &(dyn Fn(Value) + Sync),
+    run_id: &str,
+    id: &str,
+    label: &str,
+    completed: bool,
+    failed: bool,
+) {
+    if id.is_empty() {
+        return;
+    }
+    let call = format!("{run_id}-ext-{id}");
+    if completed {
+        emit(json!({
+            "type": "TOOL_CALL_RESULT",
+            "toolCallId": call,
+            "messageId": format!("{call}-result"),
+            "content": "{}",
+            "isError": failed
+        }));
+    } else {
+        let safe_label: String = label
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        let tool_name = if safe_label.is_empty() {
+            "external_mcp".to_owned()
+        } else {
+            safe_label
+        };
+        emit(json!({
+            "type": "TOOL_CALL_START",
+            "toolCallId": call,
+            "toolCallName": tool_name
+        }));
+        emit(json!({"type": "TOOL_CALL_ARGS", "toolCallId": call, "delta": "{}"}));
+        emit(json!({"type": "TOOL_CALL_END", "toolCallId": call}));
+    }
+}
+
 #[cfg(test)]
-#[test]
-fn trial_preview_bounds_a_single_row() {
-    let data = json!({"source": "calc_trial", "rows": [{"text":"x".repeat(MAX_TOOL_BYTES)}]});
-    let preview = trial_preview(data);
-    assert_eq!(preview["count"], 1);
-    assert_eq!(preview["truncated"], true);
-    assert!(preview.to_string().len() <= MAX_TOOL_BYTES);
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn sample_request() -> Request {
+        serde_json::from_value(json!({
+            "provider": "codex",
+            "question": "Check cybersecurity valuation",
+            "guide": "",
+            "current": "",
+            "runId": "r1",
+            "history": "",
+            "workspace": {"boards": []},
+            "date": "",
+            "epoch": 0,
+            "locale": "zh-CN"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn trial_preview_bounds_a_single_row() {
+        let data = json!({"source": "calc_trial", "rows": [{"text":"x".repeat(MAX_TOOL_BYTES)}]});
+        let preview = trial_preview(data);
+        assert_eq!(preview["count"], 1);
+        assert_eq!(preview["truncated"], true);
+        assert!(preview.to_string().len() <= MAX_TOOL_BYTES);
+    }
+
+    #[test]
+    fn unconfigured_finnhub_tools_are_omitted_from_agent_definitions() {
+        if std::env::var("FINNHUB_API_KEY").is_ok() {
+            return;
+        }
+        let sources = Sources::default();
+        let req = sample_request();
+        let without_key = AgentTools::new(&sources, &req).unwrap();
+        assert!(
+            !without_key
+                .definitions
+                .iter()
+                .any(|t| t.connection.as_deref() == Some("finnhub")),
+            "Finnhub tools should not be exposed to agents when FINNHUB_API_KEY is missing"
+        );
+
+        std::fs::write(
+            sources.connection_dir.join("connection.env"),
+            "FINNHUB_API_KEY=test_finnhub_token_12345\n",
+        )
+        .unwrap();
+        let with_key = AgentTools::new(&sources, &req).unwrap();
+        assert!(with_key
+            .definitions
+            .iter()
+            .any(|t| t.name == "finnhub_metrics"));
+    }
+
+    #[tokio::test]
+    async fn tool_errors_send_no_retry_guidance_to_model_and_structured_code_to_ui() {
+        let sources = Sources::default();
+        let now = chrono::Utc::now().timestamp_millis();
+        sources
+            .warehouse
+            .with(|db| {
+                db.execute(
+                    "INSERT INTO _limits VALUES('www.sec.gov',?1,?2,1,'2026-12-30',1)",
+                    rusqlite::params![now, now + 420_000],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let req = sample_request();
+        let emitted = Mutex::new(Vec::<Value>::new());
+        let emit_fn = |event: Value| {
+            emitted.lock().unwrap().push(event);
+        };
+        let mut tools = AgentTools::new(&sources, &req).unwrap();
+        tools.emit = &emit_fn;
+
+        let outcome = tools
+            .call(
+                "call-sec-1",
+                "sec_filings_list",
+                json!({"connection": "sec", "symbol": "PANW"}),
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.success);
+        let model_msg = outcome.data["error"].as_str().unwrap();
+        assert!(model_msg.starts_with("sec.cooldown:"));
+        assert!(model_msg.contains("Do not retry"));
+        assert!(model_msg.contains("remaining"));
+
+        let events = emitted.lock().unwrap();
+        let result_ev = events
+            .iter()
+            .find(|e| e["type"] == "TOOL_CALL_RESULT")
+            .expect("TOOL_CALL_RESULT emitted");
+        assert_eq!(result_ev["isError"], true);
+        assert_eq!(result_ev["error"], "sec.cooldown");
+        let parsed: Value = serde_json::from_str(result_ev["content"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["error"], "sec.cooldown");
+        let secs = parsed["retryAfterSeconds"].as_i64().unwrap();
+        assert!((410..=425).contains(&secs));
+
+        if std::env::var("FINNHUB_API_KEY").is_err() {
+            let (fh_model, fh_receipt) = tools.format_tool_error("finnhub.missingKey");
+            assert!(fh_model.contains("Do not retry Finnhub tools"));
+            assert_eq!(fh_receipt, json!({"error": "finnhub.missingKey"}));
+        }
+    }
 }

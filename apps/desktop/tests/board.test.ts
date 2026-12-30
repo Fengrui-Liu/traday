@@ -8,7 +8,9 @@ import {
   cardsOf,
   contentKey,
   isolate,
+  isolateCards,
   normalizeDashboard,
+  patchPreview,
   removeCard,
   asBoard,
 } from "../src/features/boards/layout"
@@ -280,6 +282,44 @@ describe("OpenUI editor", () => {
       ["unknown_757"],
     )
     expect(checked(p.program, ["unknown_757"])).toEqual(["unknown_757"])
+  })
+  test("patchPreview isolates only added or modified cards while keeping layout-only edits full-board", () => {
+    const b = liveWorkspace().boards[0]
+    const withNew = add(b, priceProposal("NFLX", b.id))
+    const addedView = patchPreview(b.program, withNew.program)
+    expect(addedView.isolated).toBe(true)
+    expect(addedView.added).toBe(1)
+    expect(addedView.modified).toBe(0)
+    expect(cardsOf(addedView.program)).toHaveLength(1)
+    expect(cardsOf(addedView.program)[0].id).toBe(cardsOf(withNew.program)[2].id)
+    expect(cardsOf(addedView.program)[0].title).toBe(cardsOf(withNew.program)[2].title)
+    expect(checked(addedView.program, [...tools, "price_history"])).toEqual(["price_history"])
+
+    const editedTitle = adjustCard(b.program, "marginCard", { title: "更新后毛利率" })
+    const editedView = patchPreview(b.program, editedTitle)
+    expect(editedView.isolated).toBe(true)
+    expect(editedView.added).toBe(0)
+    expect(editedView.modified).toBe(1)
+    expect(cardsOf(editedView.program).map((c) => c.id)).toEqual(["marginCard"])
+    expect(checked(editedView.program, tools)).toEqual(["reports"])
+
+    const resizedOnly = adjustCard(b.program, "marketCard", { h: 19 })
+    const layoutView = patchPreview(b.program, resizedOnly)
+    expect(layoutView.isolated).toBe(false)
+    expect(layoutView.added).toBe(0)
+    expect(layoutView.modified).toBe(0)
+    expect(cardsOf(layoutView.program)).toHaveLength(2)
+
+    const removed = removeCard(b.program, "marginCard")
+    const removedView = patchPreview(b.program, removed)
+    expect(removedView.isolated).toBe(false)
+    expect(cardsOf(removedView.program).map((c) => c.id)).toEqual(["marketCard"])
+
+    const subset = isolateCards(withNew.program, ["marginCard", cardsOf(withNew.program)[2].id])
+    expect(cardsOf(subset)).toHaveLength(2)
+    expect(cardsOf(subset)[0]).toMatchObject({ x: 0, y: 0, w: 24 })
+    expect(cardsOf(subset)[1]).toMatchObject({ x: 0, y: cardsOf(subset)[0].h, w: 24 })
+    expect(checked(subset, [...tools, "price_history"]).sort()).toEqual(["price_history", "reports"])
   })
 })
 if (process.env.RESULTS && existsSync(".test-output")) {

@@ -1,49 +1,98 @@
 use super::*;
 
+async fn wait_for_stopping_chat(runs: &Runs, chat_id: Option<uuid::Uuid>) {
+    if chat_id.is_none() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let stopping = runs
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .any(|turn| turn.chat == chat_id && *turn.stop.borrow());
+        if !stopping {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn provider_chats(
     db: State<'_, store::Store>,
     dir: State<'_, PathBuf>,
     sources: State<'_, Arc<sources::Sources>>,
-    provider: String,
-    scope: codex::Scope,
+    runs: State<'_, Runs>,
+    provider: model::Provider,
+    scope: model::Scope,
     action: String,
     id: Option<uuid::Uuid>,
     title: Option<String>,
 ) -> Result<Value> {
+    use model::Provider;
     let key = scope.key(&sources)?;
-    let result = match (provider.as_str(), action.as_str(), id, title) {
-        ("codex", "create", None, None) => json!(codex::create(&db, &key)?),
-        ("codex", "list", None, None) => codex::list(&db, &key).await?,
-        ("codex", "read", Some(id), None) => codex::read(&db, &key, id, None).await?,
-        ("codex", "rename", Some(id), Some(title)) => {
+    if matches!(action.as_str(), "read" | "rename") {
+        wait_for_stopping_chat(&runs, id).await;
+    }
+    let result = match (provider, action.as_str(), id, title) {
+        (Provider::Codex, "create", None, None) => json!(codex::create(&db, &key)?),
+        (Provider::Codex, "list", None, None) => codex::list(&db, &key).await?,
+        (Provider::Codex, "read", Some(id), None) => codex::read(&db, &key, id, None).await?,
+        (Provider::Codex, "rename", Some(id), Some(title)) => {
             codex::read(&db, &key, id, Some(title)).await?
         }
-        ("codex", "forget", Some(id), None) => {
+        (Provider::Codex, "forget", Some(id), None) => {
             codex::forget(&db, &key, id)?;
             Value::Null
         }
-        ("claude" | "antigravity", "create", None, None) => {
-            json!(model::cli::create(&provider, &db, &key)?)
+        (Provider::Claude | Provider::Antigravity, "create", None, None) => {
+            json!(model::cli::create(provider.as_str(), &db, &key)?)
         }
-        ("claude" | "antigravity", "rename", Some(id), Some(title)) => {
-            model::cli::rename(&provider, &db, &key, id, title)?;
+        (Provider::Claude, "rename", Some(id), Some(title)) => {
+            model::cli::rename(provider.as_str(), &db, &key, id, title)?;
             Value::Null
         }
-        ("claude" | "antigravity", "forget", Some(id), None) => {
-            model::cli::forget(&provider, &db, &key, id)?;
+        (Provider::Antigravity, "rename", Some(id), Some(title)) => {
+            antigravity::rename(&db, &dir, &key, id, title).await?;
             Value::Null
         }
-        ("claude", "list", None, None) => claude::list(&db, &dir, &key).await?,
-        ("claude", "read", Some(id), None) => claude::read(&db, &dir, &key, id).await?,
-        ("antigravity", "list", None, None) => antigravity::list(&db, &dir, &key).await?,
-        ("antigravity", "read", Some(id), None) => antigravity::read(&db, &dir, &key, id).await?,
-        _ => return Err("对话操作无效".into()),
+        (Provider::Claude | Provider::Antigravity, "forget", Some(id), None) => {
+            model::cli::forget(provider.as_str(), &db, &key, id)?;
+            Value::Null
+        }
+        (Provider::Claude, "list", None, None) => claude::list(&db, &dir, &key).await?,
+        (Provider::Claude, "read", Some(id), None) => claude::read(&db, &dir, &key, id).await?,
+        (Provider::Antigravity, "list", None, None) => antigravity::list(&db, &dir, &key).await?,
+        (Provider::Antigravity, "read", Some(id), None) => {
+            antigravity::read(&db, &dir, &key, id).await?
+        }
+        _ => return Err("Invalid chat action".into()),
     };
     scope.key(&sources)?;
     Ok(result)
 }
+#[tauri::command]
+pub(crate) async fn assistant_capabilities(
+    dir: State<'_, PathBuf>,
+    provider: model::Provider,
+) -> Result<Value> {
+    use model::Provider;
+    match provider {
+        Provider::Antigravity => Ok(json!(antigravity::capabilities(&dir).await?)),
+        Provider::Codex | Provider::Http => Ok(json!({
+            "supportsImages": true,
+            "slashCommands": []
+        })),
+        Provider::Claude => Ok(json!({
+            "supportsImages": false,
+            "slashCommands": []
+        })),
+    }
+}
+
 #[tauri::command]
 pub(crate) fn cancel_turn(runs: State<Runs>, run_id: String) {
     if let Some(turn) = runs.active.lock().unwrap().get(&run_id) {
@@ -68,15 +117,16 @@ pub(crate) fn resolve_approval(
     Ok(hub.is_some_and(|h| h.resolve(&approval_id, decision)))
 }
 #[tauri::command]
-pub(crate) fn start_turn(
+pub(crate) async fn start_turn(
     app: tauri::AppHandle,
-    runs: State<Runs>,
-    sources: State<Arc<sources::Sources>>,
+    runs: State<'_, Runs>,
+    sources: State<'_, Arc<sources::Sources>>,
     http_id: Option<String>,
     chat_id: Option<uuid::Uuid>,
     mut request: model::Request,
     events: Channel<Value>,
 ) -> Result<String> {
+    wait_for_stopping_chat(&runs, chat_id).await;
     let dir = app.state::<PathBuf>();
     let db = app.state::<store::Store>();
     // Embed OpenUI guide & load authoritative workspace from Store to avoid multi-MB IPC copies.
@@ -102,7 +152,7 @@ pub(crate) fn start_turn(
         }
         request.workspace = workspace;
     }
-    if request.provider == "http" {
+    if request.provider == model::Provider::Http {
         let connections = app.state::<model::Connections>();
         request.endpoint = Some(connections.select(&dir, http_id.as_deref())?);
     }
@@ -114,23 +164,17 @@ pub(crate) fn start_turn(
         Codex(codex::Chat),
         Cli(model::cli::CliChat),
     }
-    let chat = match (request.provider.as_str(), chat_id) {
-        ("codex", Some(id)) => Some(OwnedChat::Codex(codex::Chat::open(
+    let chat = match (request.provider, chat_id) {
+        (model::Provider::Codex, Some(id)) => Some(OwnedChat::Codex(codex::Chat::open(
             &db, &dir, &sources, &request, id,
         )?)),
-        ("claude", Some(id)) => Some(OwnedChat::Cli(model::cli::CliChat::open(
-            "claude", &db, &dir, &sources, &request, id,
-        )?)),
-        ("antigravity", Some(id)) => Some(OwnedChat::Cli(model::cli::CliChat::open(
-            "antigravity",
-            &db,
-            &dir,
-            &sources,
-            &request,
-            id,
-        )?)),
-        ("http", None) => None,
-        _ => return Err("请重新打开当前对话".into()),
+        (provider @ (model::Provider::Claude | model::Provider::Antigravity), Some(id)) => {
+            Some(OwnedChat::Cli(model::cli::CliChat::open(
+                provider, &db, &dir, &sources, &request, id,
+            )?))
+        }
+        (model::Provider::Http, None) => None,
+        _ => return Err("Please reopen the current conversation".into()),
     };
     let id = request.run_id.clone();
     let sources = sources.inner().clone();
@@ -146,10 +190,10 @@ pub(crate) fn start_turn(
     {
         let mut guard = active.lock().unwrap();
         if guard.contains_key(&id) || guard.len() >= 4 {
-            return Err("已有任务正在运行".into());
+            return Err("A task is already running".into());
         }
         if chat_id.is_some() && guard.values().any(|turn| turn.chat == chat_id) {
-            return Err("这条对话正在生成回复".into());
+            return Err("This conversation is already generating a reply".into());
         }
         guard.insert(
             id.clone(),
@@ -174,9 +218,13 @@ pub(crate) fn start_turn(
         if !*stop.borrow() {
             match result {
                 Ok(mut v) => {
-                    send(json!({"type":"TEXT_MESSAGE_START","messageId":run,"role":"assistant"}));
                     let body = v["text"].take();
-                    send(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":run,"delta":body}));
+                    if body.as_str().is_some_and(|s| !s.is_empty()) {
+                        send(
+                            json!({"type":"TEXT_MESSAGE_START","messageId":run,"role":"assistant"}),
+                        );
+                        send(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":run,"delta":body}));
+                    }
                     if !*stop.borrow() {
                         send(json!({"type":"TEXT_MESSAGE_END","messageId":run}));
                         if v["action"] != "answer" {
@@ -210,6 +258,18 @@ pub(crate) fn start_turn(
                                     &send,
                                     &tool,
                                     "render_financials_receipt",
+                                    &format!("{tool}-result"),
+                                    receipt,
+                                );
+                            }
+                        }
+                        if let Some(receipts) = v["portfolio"].as_array() {
+                            for (idx, receipt) in receipts.iter().enumerate() {
+                                let tool = format!("{run}-portfolio-{idx}");
+                                emit_tool_card(
+                                    &send,
+                                    &tool,
+                                    "render_portfolio_receipt",
                                     &format!("{tool}-result"),
                                     receipt,
                                 );

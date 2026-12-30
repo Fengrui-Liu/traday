@@ -1,9 +1,4 @@
 -- The application database is never attached to this connection.
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA busy_timeout=5000;
-PRAGMA trusted_schema=OFF;
-
 CREATE TABLE IF NOT EXISTS _sync (
   resource TEXT PRIMARY KEY,
   observed TEXT NOT NULL,
@@ -242,6 +237,90 @@ CREATE TABLE IF NOT EXISTS _financial_batches (
   snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
   undone INTEGER NOT NULL CHECK(undone IN (0,1))
 ) STRICT;
+
+-- User brokerage portfolio snapshots, latest holdings, multi-currency cash, and atomic undo log.
+CREATE TABLE IF NOT EXISTS _portfolio_snapshots (
+  account_key TEXT NOT NULL,
+  as_of TEXT NOT NULL,
+  broker TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  account_name TEXT NOT NULL,
+  account_type TEXT NOT NULL CHECK(account_type IN ('cash','margin','ira','paper','other')),
+  base_currency TEXT NOT NULL,
+  net_liquidation REAL,
+  total_cash REAL,
+  market_value REAL,
+  unrealized_pnl REAL,
+  realized_pnl REAL,
+  day_pnl REAL,
+  buying_power REAL,
+  positions_count INTEGER NOT NULL CHECK(positions_count >= 0),
+  source_provider TEXT NOT NULL,
+  notes TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY(account_key, as_of)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS portfolio_snapshots_date ON _portfolio_snapshots(as_of);
+CREATE INDEX IF NOT EXISTS portfolio_snapshots_batch ON _portfolio_snapshots(batch_id);
+
+CREATE TABLE IF NOT EXISTS _portfolio_holdings (
+  account_key TEXT NOT NULL,
+  position_key TEXT NOT NULL,
+  broker TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  underlying TEXT NOT NULL,
+  name TEXT NOT NULL,
+  asset_class TEXT NOT NULL CHECK(asset_class IN ('equity','etf','option','bond','cash','crypto','fund','other')),
+  market TEXT NOT NULL CHECK(market IN ('US','HK','CN','SG','JP','EU','GLOBAL','OTHER')),
+  currency TEXT NOT NULL,
+  quantity REAL NOT NULL,
+  avg_cost REAL,
+  market_price REAL,
+  cost_basis REAL,
+  market_value REAL,
+  unrealized_pnl REAL,
+  unrealized_pnl_pct REAL,
+  day_pnl REAL,
+  weight_pct REAL,
+  expiry TEXT,
+  strike REAL,
+  put_call TEXT CHECK(put_call IS NULL OR put_call IN ('C','P')),
+  as_of TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY(account_key, position_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS portfolio_holdings_symbol ON _portfolio_holdings(symbol);
+CREATE INDEX IF NOT EXISTS portfolio_holdings_underlying ON _portfolio_holdings(underlying);
+CREATE INDEX IF NOT EXISTS portfolio_holdings_batch ON _portfolio_holdings(batch_id);
+
+CREATE TABLE IF NOT EXISTS _portfolio_cash (
+  account_key TEXT NOT NULL,
+  currency TEXT NOT NULL,
+  broker TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  amount REAL NOT NULL,
+  base_equivalent REAL,
+  as_of TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY(account_key, currency)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS portfolio_cash_batch ON _portfolio_cash(batch_id);
+
+CREATE TABLE IF NOT EXISTS _portfolio_batches (
+  batch_id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  account_key TEXT NOT NULL,
+  broker TEXT NOT NULL,
+  reported_by TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
+  undone INTEGER NOT NULL CHECK(undone IN (0,1))
+) STRICT;
+CREATE INDEX IF NOT EXISTS portfolio_batches_account ON _portfolio_batches(account_key, undone);
 
 -- Internal SEC identity map. Never exposed to model SQL.
 CREATE TABLE IF NOT EXISTS _sec_issuers (

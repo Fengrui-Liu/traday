@@ -1,17 +1,13 @@
 import { listMethods, changeMethod } from "../../lib/ipc/methods"
+import type { Kind, Method, Suggestion } from "../../lib/ipc/generated"
 import { useEffect, useState } from "react"
 import { tr } from "../../lib/i18n"
 
-export const kindTitle = { profile: "投资画像", rule: "研究规则", experience: "投资经验" } as const
-export type Kind = keyof typeof kindTitle
-export type Suggestion = { kind: Kind; title: string; body: string; scope: string; quote: string }
-export type Method = Suggestion & {
-  id: string
-  revision: number
-  updatedAt: string
-  group: string
-  tags: string[]
-  enabled: boolean
+export type { Kind, Method, Suggestion }
+export const kindTitle: Record<Kind, string> = {
+  profile: "投资画像",
+  rule: "研究规则",
+  experience: "投资经验",
 }
 export type MethodRef = Pick<Method, "id" | "revision">
 export type Review = Suggestion & { key: string; target?: MethodRef }

@@ -304,6 +304,23 @@ export function adjustCard(program: Program, id: string, change: Adjustment, aut
   g.nodes.set(card.panel, panelNode(id, next))
   return normalizeDashboard({ ...program, openUI: emit(g.nodes) }, program, autoArrange)
 }
+function collectStateRefs(nodes: Statements, roots: ASTNode[]) {
+  const refs = new Set<string>()
+  const visited = new Set<string>()
+  function visit(node: ASTNode | undefined) {
+    if (!node) return
+    walkAST(node, (n) => {
+      if (n.k === "StateRef") refs.add(n.n)
+      else if (n.k === "Ref" && !visited.has(n.n)) {
+        visited.add(n.n)
+        visit(nodes.get(n.n))
+      }
+    })
+  }
+  for (const r of roots) visit(r)
+  return refs
+}
+
 export function isolate(program: Program, id: string) {
   const g = graph(program.openUI)
   const c = cardIn(g, id)
@@ -311,6 +328,81 @@ export function isolate(program: Program, id: string) {
   g.nodes.set(c.panel, panelNode(id, { x: 0, y: 0, w: columns, h: 22 }))
   g.root.args[0] = arr([...(g.bar ? [g.bar] : []), ref(c.section)])
   return finish(g.nodes, program.scripts)
+}
+
+export function isolateCards(program: Program, ids: readonly string[]) {
+  const idSet = new Set(ids)
+  const g = graph(program.openUI)
+  const selected = g.cards.filter((c) => idSet.has(c.id))
+  if (!selected.length || selected.length === g.cards.length) return program
+  const panelsBySection = new Map<string, Ref[]>()
+  let y = 0
+  for (const card of selected) {
+    g.nodes.set(card.panel, panelNode(card.id, { x: 0, y, w: columns, h: card.h }))
+    y += card.h
+    const bucket = panelsBySection.get(card.section) ?? []
+    bucket.push(ref(card.panel))
+    panelsBySection.set(card.section, bucket)
+  }
+  const sections: Ref[] = []
+  for (const child of list(g.nodes, g.root)) {
+    if (child.k !== "Ref") continue
+    const kept = panelsBySection.get(child.n)
+    if (!kept?.length) continue
+    component(g.nodes.get(child.n), "Section").args[1] = arr(kept)
+    sections.push(child)
+  }
+  let keepBar = false
+  if (g.bar) {
+    const barVars = collectStateRefs(g.nodes, [g.bar])
+    const cardVars = collectStateRefs(
+      g.nodes,
+      selected.map((c) => ref(c.panel)),
+    )
+    keepBar = [...barVars].some((v) => cardVars.has(v))
+  }
+  g.root.args[0] = arr([...(keepBar && g.bar ? [g.bar] : []), ...sections])
+  return finish(g.nodes, program.scripts)
+}
+
+export type PatchPreview = {
+  program: Program
+  isolated: boolean
+  added: number
+  modified: number
+}
+
+export function patchPreview(before: Program, after: Program): PatchPreview {
+  if (before.libraryId !== "dashboard" || after.libraryId !== "dashboard") {
+    return { program: after, isolated: false, added: 0, modified: 0 }
+  }
+  const beforeCards = cardsOf(before)
+  const afterCards = cardsOf(after)
+  const beforeIds = new Set(beforeCards.map((c) => c.id))
+  const addedIds: string[] = []
+  const modifiedIds: string[] = []
+  for (const card of afterCards) {
+    if (!beforeIds.has(card.id)) {
+      addedIds.push(card.id)
+    } else if (contentKey(isolate(before, card.id)) !== contentKey(isolate(after, card.id))) {
+      modifiedIds.push(card.id)
+    }
+  }
+  const focusIds = [...addedIds, ...modifiedIds]
+  if (focusIds.length > 0 && focusIds.length < afterCards.length) {
+    return {
+      program: isolateCards(after, focusIds),
+      isolated: true,
+      added: addedIds.length,
+      modified: modifiedIds.length,
+    }
+  }
+  return {
+    program: after,
+    isolated: false,
+    added: addedIds.length,
+    modified: modifiedIds.length,
+  }
 }
 
 export const prefixFor = (id: string) => "p" + id.replaceAll("-", "") + "_"

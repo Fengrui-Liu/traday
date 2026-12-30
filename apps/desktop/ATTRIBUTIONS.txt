@@ -183,6 +183,127 @@ v. 2.0. The full Mozilla Public License Version 2.0 is included below.
 
 --------------------
 
+cargo agent-client-protocol@5.10.0
+cargo agent-client-protocol-derive@5.10.0
+cargo agent-client-protocol-schema@1.26.1
+
+Agent Client Protocol Rust SDK and Schema
+Copyright (c) Zed Industries and Agent Client Protocol Contributors
+Sources:
+- https://github.com/agentclientprotocol/rust-sdk
+- https://github.com/agentclientprotocol/agent-client-protocol
+Licensed under the Apache License, Version 2.0. The full Apache License 2.0 text is included above.
+
+--------------------
+
+cargo eventsource-stream@0.2.3
+
+eventsource-stream 0.2.3
+Copyright (c) Julian Popescu <jpopesculian@gmail.com>
+Source: https://github.com/jpopesculian/eventsource-stream
+Dual-licensed under the MIT License or the Apache License, Version 2.0.
+The full Apache License 2.0 text is included above.
+
+--------------------
+
+cargo diesel_attribute_parser@0.1.0
+
+diesel_attribute_parser 0.1.0
+Copyright (c) Sean Griffin and Diesel Contributors
+Source: https://github.com/diesel-rs/diesel
+Dual-licensed under the MIT License or the Apache License, Version 2.0.
+The full Apache License 2.0 text is included above.
+
+--------------------
+
+cargo jsonschema-graph@0.68.0
+cargo jsonschema-regex@0.68.0
+cargo jsonschema-value@0.68.0
+
+Source: https://github.com/Stranger6667/jsonschema
+
+MIT License
+
+Copyright (c) 2020-2026 Dmitry Dygalo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------
+
+cargo uuid-simd@0.8.0
+cargo vsimd@0.8.0
+
+Source: https://github.com/Nugine/simd
+
+MIT License
+
+Copyright (c) Nugine
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------
+
+cargo ts-rs@12.0.1
+cargo ts-rs-macros@12.0.1
+
+Source: https://github.com/Aleph-Alpha/ts-rs
+
+MIT License
+
+Copyright (c) Moritz Bischof and Aleph-Alpha contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------
+
 npm remark-math@6.0.0
 npm rehype-katex@7.0.1
 

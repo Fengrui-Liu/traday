@@ -2,12 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [[ $# -gt 1 ]]; then
+  echo "Usage: ./scripts/build-app.sh [--universal]" >&2
+  exit 1
+fi
 case "${1:-}" in
   "") target="" ;;
   --universal) target="universal-apple-darwin" ;;
   *) echo "Usage: ./scripts/build-app.sh [--universal]" >&2; exit 1 ;;
 esac
-[[ $# -le 1 ]] || exit 1
 output="$PWD/build/Release"
 mkdir -p "$output"
 app="$output/Traday.app"
@@ -15,11 +18,9 @@ app="$output/Traday.app"
   cd apps/desktop
   cargo fetch --locked --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin --target x86_64-apple-darwin
   pnpm notices --check
-  if [[ -n "$target" ]]; then
-    pnpm tauri build --target "$target" --bundles app --no-sign
-  else
-    pnpm tauri build --bundles app --no-sign
-  fi
+  build_args=(--bundles app --no-sign)
+  [[ -n "$target" ]] && build_args=(--target "$target" "${build_args[@]}")
+  pnpm tauri build "${build_args[@]}"
 )
 source_app="apps/desktop/src-tauri/target/${target:+$target/}release/bundle/macos/Traday.app"
 stage=$(mktemp -d "$output/.stage.XXXXXX")

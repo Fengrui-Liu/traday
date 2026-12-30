@@ -118,6 +118,8 @@ export function describeSource(catalog: import("../lib/workspace").Catalog, tool
     sec_company_facts: "SEC 财报原始事实",
     sec_insider_trades: "SEC Form 4 内部人交易",
     company_financials: "公司财报库",
+    portfolio_holdings: "持仓明细",
+    portfolio_snapshots: "持仓净值快照",
     macro_series: "FRED 宏观序列",
     macro_snapshot: "FRED 宏观快照",
     treasury_data: "美国财政部数据",

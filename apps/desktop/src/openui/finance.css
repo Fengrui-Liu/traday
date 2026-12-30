@@ -1,17 +1,12 @@
 /* Native investment primitives (ValuationBand & Candlestick) styled with traday theme tokens. */
 .fin-band {
-  --fin-up: var(--j-up, #1f7a4d);
-  --fin-down: var(--j-down, #c43e2f);
+  --fin-up: var(--positive);
+  --fin-down: var(--negative);
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 6px 2px;
   font-variant-numeric: tabular-nums;
-}
-.dark .fin-band,
-.dark .fin-candle {
-  --fin-up: var(--j-up, #52c48c);
-  --fin-down: var(--j-down, #eb786a);
 }
 .fin-band-head {
   display: flex;
@@ -44,11 +39,11 @@
   color: var(--muted);
 }
 .fin-band-badge--low {
-  background: var(--j-up-bg, color-mix(in srgb, var(--fin-up) 12%, transparent));
+  background: var(--positive-bg);
   color: var(--fin-up);
 }
 .fin-band-badge--high {
-  background: var(--j-down-bg, color-mix(in srgb, var(--fin-down) 12%, transparent));
+  background: var(--negative-bg);
   color: var(--fin-down);
 }
 .fin-band-badge--mid {
@@ -107,8 +102,8 @@
 }
 
 .fin-candle {
-  --fin-up: var(--j-up, #1f7a4d);
-  --fin-down: var(--j-down, #c43e2f);
+  --fin-up: var(--positive);
+  --fin-down: var(--negative);
   display: flex;
   flex-direction: column;
   gap: 6px;

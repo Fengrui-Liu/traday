@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest"
 import type { Message } from "@openuidev/react-headless"
-import { mergeHistory, sessionChatStorage } from "../src/features/assistant/ChatStorage"
+import { extractRetryableTurn, mergeHistory, sessionChatStorage } from "../src/features/assistant/ChatStorage"
 
 const first = { id: "1", role: "user" as const, content: "第一问" }
 const reply = { id: "a", role: "assistant" as const, content: "第一答" }
@@ -75,4 +75,31 @@ test("迟到的列表刷新不会抹掉刚创建的对话", async () => {
   const thread = await store.storage.thread!.createThread!(first)
   finish()
   expect((await pending).threads).toEqual([thread])
+})
+test("仅含工具回执卡片的轮次在窗口聚焦刷新后仍被保留", () => {
+  const receiptCall: Message = { id: "a-empty", role: "assistant", content: "" }
+  const receipt: Message = {
+    id: "pr",
+    role: "tool",
+    toolCallId: "1-portfolio",
+    content: '{"saved":true,"batchId":"b1"}',
+  }
+  const local: Message[] = [first, receiptCall, receipt]
+  const transcript = [
+    { ...first, id: "u", clientId: "traday-1", turnId: "1" },
+    { id: "a1", turnId: "1", role: "assistant" as const, content: "" },
+  ]
+  expect(mergeHistory(transcript, local)).toEqual(local)
+})
+test("extractRetryableTurn 提取最后一条用户提问并裁掉失败尾段", () => {
+  const failedUser: Message = { id: "u2", role: "user", content: "分析我的 IBKR 持仓" }
+  const partial: Message = { id: "a2", role: "assistant", content: "正在查询…" }
+  const turn = extractRetryableTurn([first, reply, failedUser, partial])
+  expect(turn).toEqual({
+    prompt: "分析我的 IBKR 持仓",
+    priorMessages: [first, reply],
+  })
+  expect(extractRetryableTurn([first])).toEqual({ prompt: "第一问", priorMessages: [] })
+  expect(extractRetryableTurn([])).toBeNull()
+  expect(extractRetryableTurn([{ id: "u0", role: "user", content: "   " }])).toBeNull()
 })
