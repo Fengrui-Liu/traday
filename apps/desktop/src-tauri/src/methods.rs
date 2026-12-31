@@ -496,7 +496,7 @@ impl Store {
         } else {
             item.constraints = None;
         }
-        if item.clauses.len() > 24 {
+        if item.clauses.len() > 16 {
             return Err("error.policyTooManyClauses".into());
         }
         let mut seen_clause_ids = std::collections::BTreeSet::new();

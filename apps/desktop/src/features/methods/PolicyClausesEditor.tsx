@@ -29,9 +29,23 @@ export const REQUIRED_CLAIM_KINDS: readonly RequiredClaimKind[] = [
   "argument_bear",
 ]
 
-function emptyClause(index: number): PolicyClause {
+function generateUniqueClauseId(existingIds: ReadonlySet<string>): string {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const candidate =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? `clause-${crypto.randomUUID().slice(0, 8)}`
+        : `clause-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    if (!existingIds.has(candidate)) return candidate
+  }
+  let n = existingIds.size + 1
+  while (existingIds.has(`clause-${n}`)) n += 1
+  return `clause-${n}`
+}
+
+export function createEmptyClause(existing: readonly PolicyClause[]): PolicyClause {
+  const existingIds = new Set(existing.map((c) => c.id.trim()).filter(Boolean))
   return {
-    id: `clause-${index + 1}`,
+    id: generateUniqueClauseId(existingIds),
     label: "",
     enforcement: "guidance",
     scope: "portfolio",
@@ -43,6 +57,60 @@ function emptyClause(index: number): PolicyClause {
     filterValue: null,
     requiredClaimKind: null,
   }
+}
+
+export function patchPolicyClause(c: PolicyClause, patch: Partial<PolicyClause>): PolicyClause {
+  const next: PolicyClause = { ...c, ...patch }
+  if (patch.scope && patch.scope !== c.scope) {
+    next.metric = METRICS_BY_SCOPE[patch.scope][0]
+    if (patch.scope === "research") {
+      next.op = "require"
+      next.threshold = null
+      next.thresholdMax = null
+      next.filterKey = null
+      next.filterValue = null
+      next.requiredClaimKind = next.requiredClaimKind ?? "condition_invalidation"
+    } else {
+      if (next.op === "require") next.op = "lte"
+      next.requiredClaimKind = null
+      if (patch.scope === "group") {
+        next.filterKey = next.filterKey ?? "market"
+        next.filterValue = next.filterValue ?? "US"
+      } else {
+        next.filterKey = null
+        next.filterValue = null
+      }
+    }
+  }
+  if (next.op !== "between") {
+    next.thresholdMax = null
+  }
+  return next
+}
+
+export function normalizeClausesForSave(clauses: readonly PolicyClause[]): PolicyClause[] {
+  const usedIds = new Set<string>()
+  const out: PolicyClause[] = []
+  for (const raw of clauses) {
+    const label = raw.label.trim()
+    if (!label) continue
+    let id = raw.id.trim()
+    if (!id || usedIds.has(id)) {
+      id = generateUniqueClauseId(usedIds)
+    }
+    usedIds.add(id)
+    out.push({
+      ...raw,
+      id,
+      label,
+      threshold: raw.scope === "research" ? null : raw.threshold,
+      thresholdMax: raw.scope !== "research" && raw.op === "between" ? raw.thresholdMax : null,
+      filterKey: raw.scope === "group" ? raw.filterKey : null,
+      filterValue: raw.scope === "group" ? (raw.filterValue?.trim() ?? null) : null,
+      requiredClaimKind: raw.scope === "research" ? raw.requiredClaimKind : null,
+    })
+  }
+  return out
 }
 
 function parseOptNum(raw: string): number | null {
@@ -62,34 +130,7 @@ export function PolicyClausesEditor({
   const { t } = useTranslation()
 
   function updateClause(idx: number, patch: Partial<PolicyClause>) {
-    onChange(
-      clauses.map((c, i) => {
-        if (i !== idx) return c
-        const next: PolicyClause = { ...c, ...patch }
-        if (patch.scope && patch.scope !== c.scope) {
-          next.metric = METRICS_BY_SCOPE[patch.scope][0]
-          if (patch.scope === "research") {
-            next.op = "require"
-            next.threshold = null
-            next.thresholdMax = null
-            next.filterKey = null
-            next.filterValue = null
-            next.requiredClaimKind = next.requiredClaimKind ?? "condition_invalidation"
-          } else {
-            if (next.op === "require") next.op = "lte"
-            next.requiredClaimKind = null
-            if (patch.scope === "group") {
-              next.filterKey = next.filterKey ?? "market"
-              next.filterValue = next.filterValue ?? "US"
-            } else {
-              next.filterKey = null
-              next.filterValue = null
-            }
-          }
-        }
-        return next
-      }),
-    )
+    onChange(clauses.map((c, i) => (i === idx ? patchPolicyClause(c, patch) : c)))
   }
 
   return (
@@ -101,7 +142,7 @@ export function PolicyClausesEditor({
       <p className="secondary">{t("methods.clauses.desc")}</p>
       <div className="method-clauses-list">
         {clauses.map((c, idx) => (
-          <div key={`${c.id}-${idx}`} className="method-clause-row">
+          <div key={c.id} className="method-clause-row">
             <div className="method-clause-top">
               <Input
                 placeholder={t("methods.clauses.labelPlaceholder")}
@@ -219,7 +260,7 @@ export function PolicyClausesEditor({
           variant="tertiary"
           disabled={clauses.length >= 16}
           iconLeft={<Plus size={12} />}
-          onClick={() => onChange([...clauses, emptyClause(clauses.length)])}
+          onClick={() => onChange([...clauses, createEmptyClause(clauses)])}
         >
           {t("methods.clauses.add")}
         </Button>

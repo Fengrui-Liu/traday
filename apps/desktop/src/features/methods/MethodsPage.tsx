@@ -37,7 +37,7 @@ import {
   type PolicyClause,
   type PortfolioConstraints,
 } from "./methods"
-import { PolicyClausesEditor, PolicyClausesStrip } from "./PolicyClausesEditor"
+import { normalizeClausesForSave, PolicyClausesEditor, PolicyClausesStrip } from "./PolicyClausesEditor"
 import { getStylePresets, type StylePreset } from "./presets"
 import { Modal } from "../../components/Modal"
 
@@ -134,15 +134,7 @@ export function MethodEditor({
   async function submit(enabled: boolean) {
     if (invalid) return
     try {
-      const cleanedClauses = supportsClauses
-        ? clauses
-            .filter((c) => c.label.trim().length > 0)
-            .map((c, idx) => ({
-              ...c,
-              id: c.id.trim() || `clause-${idx + 1}`,
-              label: c.label.trim(),
-            }))
-        : []
+      const cleanedClauses = supportsClauses ? normalizeClausesForSave(clauses) : []
       const saved = await library.persist({
         ...item,
         tags: tagsOf(tags),
