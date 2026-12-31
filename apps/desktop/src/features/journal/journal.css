@@ -1536,6 +1536,108 @@
   line-height: 1.45;
   word-break: break-word;
 }
+.jd-real-missing-inline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.jd-comp-notice {
+  font-size: 11.5px;
+  color: var(--control-ink);
+  background: var(--control-tint);
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+.jd-claims-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.jd-claim-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hair);
+  background: var(--page);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jd-claim-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.jd-claim-head code {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+}
+.jd-claim-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.jd-claim-outcomes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.jd-outcome-pill {
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.jd-outcome-pill em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--accent);
+}
+.jd-link-url {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.jd-link-url:hover {
+  text-decoration: underline;
+}
+.jd-linked-block + .jd-linked-block {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hair);
+}
+.jd-sub-heading {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.jd-method-item.is-linked {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--hair));
+  background: color-mix(in srgb, var(--accent) 4%, var(--panel));
+}
 
 @container (max-width: 780px) {
   .jd-dpad-hints {

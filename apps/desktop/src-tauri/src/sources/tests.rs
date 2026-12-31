@@ -434,13 +434,17 @@ async fn dynamic_comparison_and_per_connection_revocation() {
     assert_eq!(opened.catalog()["connections"][0]["id"], "sec");
     assert!(s.set_source(&db, 0, "yahoo".into(), Some(true)).is_err());
 
-    // Disabling Stooq as well removes both unified price tools completely.
+    // Disabling Stooq as well removes all three unified price tools completely
+    // (`price_history`, `market`, and `stock_indicators`).
     let no_prices = s.set_source(&db, 1, "stooq".into(), Some(false)).unwrap();
     assert_eq!(
         no_prices["tools"].as_array().unwrap().len(),
-        before_tools - 2
+        before_tools - 3
     );
     assert!(!no_prices["tools"].to_string().contains("\"price_history\""));
+    assert!(!no_prices["tools"]
+        .to_string()
+        .contains("\"stock_indicators\""));
     assert!(s
         .run(
             Caller::Agent,

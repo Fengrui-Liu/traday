@@ -9,6 +9,7 @@ import { tagsOf } from "../../lib/tags"
 import {
   addDaysIso,
   convictionLabel,
+  directionLabel,
   evidenceLabel,
   formatSignedPct,
   stanceLabel,
@@ -16,14 +17,16 @@ import {
   type CatalystKind,
   type Conviction,
   type EvidenceStatus,
+  type HorizonUnit,
   type JournalCatalyst,
   type JournalDay,
   type JournalEntry,
   type MacroJudgment,
+  type ResearchDirection,
   type SharedEvent,
   type Stance,
 } from "./index"
-import type { JournalEntryEditorState, JournalStore } from "./useJournal"
+import type { JournalDayEditorState, JournalEntryEditorState, JournalStore } from "./useJournal"
 
 function numOrNull(raw: string): number | null {
   const trimmed = raw.trim()
@@ -83,7 +86,12 @@ export function JournalEntryModal({
     setItem((old) => ({
       ...old,
       sessionDate: nextDate,
-      targetDate: old.targetHorizonDays ? addDaysIso(nextDate, old.targetHorizonDays) : old.targetDate,
+      targetDate:
+        old.targetHorizonDays && old.targetHorizonUnit === "calendar_days"
+          ? addDaysIso(nextDate, old.targetHorizonDays)
+          : old.targetHorizonUnit === "us_trading_days" && old.targetHorizonDays
+            ? ""
+            : old.targetDate,
     }))
   }
 
@@ -96,7 +104,29 @@ export function JournalEntryModal({
     setItem((old) => ({
       ...old,
       targetHorizonDays: days,
-      targetDate: addDaysIso(old.sessionDate, days),
+      targetDate: old.targetHorizonUnit === "calendar_days" ? addDaysIso(old.sessionDate, days) : "",
+    }))
+  }
+
+  function onHorizonUnitChange(unit: HorizonUnit) {
+    setItem((old) => ({
+      ...old,
+      targetHorizonUnit: unit,
+      targetDate:
+        old.targetHorizonDays && unit === "calendar_days"
+          ? addDaysIso(old.sessionDate, old.targetHorizonDays)
+          : old.targetHorizonDays && unit === "us_trading_days"
+            ? ""
+            : old.targetDate,
+    }))
+  }
+
+  function onDirectionChange(raw: string) {
+    const direction = (raw || null) as ResearchDirection | null
+    setItem((old) => ({
+      ...old,
+      direction,
+      conviction: direction === "no_consensus" ? null : old.conviction,
     }))
   }
 
@@ -127,7 +157,10 @@ export function JournalEntryModal({
   function addCatalyst() {
     setItem((old) => ({
       ...old,
-      catalysts: [...old.catalysts, { title: "", date: "", kind: "upcoming", note: "" }],
+      catalysts: [
+        ...old.catalysts,
+        { title: "", date: "", publishedDate: "", kind: "upcoming", note: "", sourceUrl: "" },
+      ],
     }))
   }
 
@@ -233,13 +266,40 @@ export function JournalEntryModal({
 
         <div className="jf-grid-4">
           <label>
+            {t("journal.modal.direction")}
+            <Select
+              size="md"
+              fullWidth
+              value={item.direction ?? ""}
+              onChange={(e) => onDirectionChange(e.target.value)}
+            >
+              <option value="">{t("journal.modal.optional")}</option>
+              {(Object.keys(directionLabel) as ResearchDirection[]).map((d) => (
+                <option key={d} value={d}>
+                  {t(`journal.direction.${d}`)}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <label>
             {t("journal.modal.conviction")}
             <Select
               size="md"
               fullWidth
-              value={item.conviction}
-              onChange={(e) => setItem({ ...item, conviction: e.target.value as Conviction })}
+              disabled={item.direction === "no_consensus"}
+              value={item.direction === "no_consensus" ? "" : (item.conviction ?? "")}
+              onChange={(e) =>
+                setItem({
+                  ...item,
+                  conviction: (e.target.value || null) as Conviction | null,
+                })
+              }
             >
+              <option value="">
+                {item.direction === "no_consensus"
+                  ? t("journal.modal.noConsensusConvictionDisabled")
+                  : t("journal.modal.optional")}
+              </option>
               {(Object.keys(convictionLabel) as Conviction[]).map((c) => (
                 <option key={c} value={c}>
                   {t(`journal.conviction.${c}`)}
@@ -267,12 +327,24 @@ export function JournalEntryModal({
               onChange={(e) => setChgStr(e.target.value)}
             />
           </label>
+        </div>
+
+        <div className="jf-grid-2">
           <label>
             {t("journal.modal.reviewDate")}
             <Input
               type="date"
               value={item.reviewDate}
               onChange={(e) => setItem({ ...item, reviewDate: e.target.value })}
+            />
+          </label>
+          <label>
+            {t("journal.modal.tagsPlaceholder")}
+            <Input
+              maxLength={120}
+              placeholder={t("journal.modal.tagsPlaceholder")}
+              value={tagsStr}
+              onChange={(e) => setTagsStr(e.target.value)}
             />
           </label>
         </div>
@@ -325,7 +397,7 @@ export function JournalEntryModal({
               />
             </label>
           </div>
-          <div className="jf-grid-2 jf-horizon-row">
+          <div className="jf-grid-3 jf-horizon-row">
             <label>
               {t("journal.modal.targetHorizon")}
               <Select
@@ -342,10 +414,27 @@ export function JournalEntryModal({
               </Select>
             </label>
             <label>
+              {t("journal.modal.horizonUnit")}
+              <Select
+                size="md"
+                fullWidth
+                value={item.targetHorizonUnit}
+                onChange={(e) => onHorizonUnitChange(e.target.value as HorizonUnit)}
+              >
+                <option value="calendar_days">{t("journal.horizonUnit.calendar_days")}</option>
+                <option value="us_trading_days">{t("journal.horizonUnit.us_trading_days")}</option>
+              </Select>
+            </label>
+            <label>
               {t("journal.modal.targetDate")}
               <Input
                 type="date"
                 min={item.sessionDate || undefined}
+                placeholder={
+                  item.targetHorizonUnit === "us_trading_days" && item.targetHorizonDays
+                    ? t("journal.modal.autoTradingDate")
+                    : undefined
+                }
                 value={item.targetDate}
                 onChange={(e) => setItem({ ...item, targetDate: e.target.value, targetHorizonDays: null })}
               />
@@ -474,23 +563,31 @@ export function JournalEntryModal({
 }
 
 export function JournalDayModal({
-  initial,
+  state,
   journal,
   notify,
 }: {
-  initial: JournalDay
+  state: JournalDayEditorState
   journal: JournalStore
   notify: (msg: string) => void
 }) {
   const { t } = useTranslation()
-  const [day, setDay] = useState<JournalDay>(initial)
+  const [day, setDay] = useState<JournalDay>(state.value)
   const [error, setError] = useState("")
   const close = () => {
     if (!journal.busy) journal.setDayEditor(null)
   }
 
   function addEvent() {
-    const next: SharedEvent = { category: "宏观", title: "", date: "", impact: "" }
+    const next: SharedEvent = {
+      id: "",
+      category: "宏观",
+      title: "",
+      date: "",
+      publishedDate: "",
+      impact: "",
+      sourceUrl: "",
+    }
     setDay((d) => ({ ...d, sharedEvents: [...d.sharedEvents, next] }))
   }
 
@@ -509,6 +606,7 @@ export function JournalDayModal({
           (m) => m.title.trim().length > 0 && m.rationale.trim().length > 0,
         ),
       })
+      state.after?.(saved)
       journal.setDayEditor(null)
       notify(t("journal.modal.daySaved", { date: saved.sessionDate }))
     } catch (e) {

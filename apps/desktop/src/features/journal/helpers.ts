@@ -70,8 +70,10 @@ export function entryFromNewsStory(
     {
       title: story.title.slice(0, 96),
       date: /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : todayIso(),
+      publishedDate: /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : "",
       kind: "past" as const,
       note: story.publisher,
+      sourceUrl: /^https:\/\//i.test(story.link) ? story.link : "",
     },
     ...draft.catalysts,
   ].slice(0, 12)

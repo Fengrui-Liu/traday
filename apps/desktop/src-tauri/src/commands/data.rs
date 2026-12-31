@@ -118,3 +118,18 @@ pub(crate) fn undo_portfolio_batch(
 ) -> Result<Value> {
     crate::portfolio::undo_batch(&sources.warehouse, &batch_id)
 }
+#[tauri::command]
+pub(crate) fn list_portfolio_plans(
+    sources: State<Arc<sources::Sources>>,
+    account_scope: Option<String>,
+) -> Result<Vec<crate::portfolio::PortfolioPlan>> {
+    crate::portfolio::list_portfolio_plans(&sources.warehouse, account_scope.as_deref())
+}
+#[tauri::command]
+pub(crate) fn save_portfolio_plan(
+    state: State<store::Store>,
+    sources: State<Arc<sources::Sources>>,
+    proposal: crate::portfolio::PortfolioPlanProposal,
+) -> Result<crate::portfolio::PortfolioPlan> {
+    crate::portfolio::save_portfolio_plan(&sources.warehouse, &state, proposal)
+}

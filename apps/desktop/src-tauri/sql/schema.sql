@@ -61,6 +61,45 @@ CREATE TABLE IF NOT EXISTS journal_days (
   document TEXT NOT NULL CHECK(json_valid(document))
 ) STRICT;
 
+-- Append-only revision history for daily macro judgments and shared events.
+CREATE TABLE IF NOT EXISTS journal_day_versions (
+  session_date TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK(revision > 0),
+  document TEXT NOT NULL CHECK(json_valid(document)),
+  PRIMARY KEY (session_date, revision)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS freeze_journal_day_versions_update
+BEFORE UPDATE ON journal_day_versions
+BEGIN
+  SELECT RAISE(ABORT, 'journal_day_versions rows are immutable');
+END;
+
+-- Universal immutable provenance & cross-entity reference graph.
+CREATE TABLE IF NOT EXISTS entity_links (
+  id TEXT PRIMARY KEY,
+  from_kind TEXT NOT NULL CHECK(from_kind IN ('journal_entry','journal_day','method','portfolio_plan','news','filing','event')),
+  from_id TEXT NOT NULL,
+  from_rev INTEGER NOT NULL CHECK(from_rev >= 0),
+  to_kind TEXT NOT NULL CHECK(to_kind IN ('journal_entry','journal_day','method','portfolio_plan','news','filing','event')),
+  to_id TEXT NOT NULL,
+  to_rev INTEGER NOT NULL CHECK(to_rev >= 0),
+  relation TEXT NOT NULL CHECK(relation IN ('applies_method','ignores_method','supports','refutes','cites_evidence','transmits_event','supersedes','backs_allocation')),
+  note TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(from_kind, from_id, from_rev, to_kind, to_id, to_rev, relation)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_entity_links_from
+  ON entity_links(from_kind, from_id);
+CREATE INDEX IF NOT EXISTS idx_entity_links_to
+  ON entity_links(to_kind, to_id);
+CREATE INDEX IF NOT EXISTS idx_entity_links_relation
+  ON entity_links(relation, from_kind, from_id);
+CREATE TRIGGER IF NOT EXISTS freeze_entity_links_update
+BEFORE UPDATE ON entity_links
+BEGIN
+  SELECT RAISE(ABORT, 'entity_links rows are immutable');
+END;
+
 CREATE TABLE IF NOT EXISTS journal_tickers (
   symbol TEXT PRIMARY KEY,
   document TEXT NOT NULL CHECK(json_valid(document))

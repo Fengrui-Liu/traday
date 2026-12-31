@@ -155,6 +155,14 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
         hidden: &["batch_id"],
         latest_by: None,
     },
+    PitView {
+        public: "portfolio_plans",
+        internal: "_portfolio_plans",
+        date_col: None,
+        columns: Some(crate::portfolio::PUBLIC_PLAN_COLUMNS),
+        hidden: &[],
+        latest_by: None,
+    },
 ];
 
 fn pit_view(table: &str) -> Option<&'static PitView> {
@@ -290,6 +298,7 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
             | "portfolio_holdings"
             | "portfolio_cash"
             | "portfolio_snapshots"
+            | "portfolio_plans"
             | "macro_series"
             | "treasury_data"
             | "finnhub_metrics"

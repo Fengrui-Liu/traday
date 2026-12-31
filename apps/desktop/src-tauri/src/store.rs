@@ -15,16 +15,57 @@ fn db(err: rusqlite::Error) -> String {
 
 const STORE_PRAGMAS: &str = "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;\n";
 
-const STORE_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_workspace_schema",
-    run: |tx| {
-        tx.execute_batch(include_str!("../sql/schema.sql"))?;
-        migrate_legacy_chats(tx)?;
-        backfill_board_revisions(tx)?;
-        Ok(())
+const STORE_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_workspace_schema",
+        run: |tx| {
+            tx.execute_batch(include_str!("../sql/schema.sql"))?;
+            migrate_legacy_chats(tx)?;
+            backfill_board_revisions(tx)?;
+            Ok(())
+        },
     },
-}];
+    Migration {
+        version: 2,
+        name: "add_journal_day_versions_and_entity_links",
+        run: |tx| {
+            tx.execute_batch(include_str!("../sql/schema.sql"))?;
+            // Backfill legacy journal_days rows into journal_day_versions at revision 1.
+            let mut stmt = tx.prepare("SELECT session_date, document FROM journal_days")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (session_date, doc_raw) in rows {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM journal_day_versions WHERE session_date=?1)",
+                    [&session_date],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    let normalized = match serde_json::from_str::<Value>(&doc_raw) {
+                        Ok(mut v) => {
+                            if v.get("revision").and_then(Value::as_i64).unwrap_or(0) <= 0 {
+                                v["revision"] = json!(1);
+                            }
+                            serde_json::to_string(&v).unwrap_or(doc_raw)
+                        }
+                        Err(_) => doc_raw,
+                    };
+                    tx.execute(
+                        "INSERT INTO journal_day_versions(session_date,revision,document) VALUES(?1,1,?2)",
+                        params![&session_date, &normalized],
+                    )?;
+                    tx.execute(
+                        "UPDATE journal_days SET document=?2 WHERE session_date=?1",
+                        params![&session_date, &normalized],
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    },
+];
 
 pub fn open(path: &std::path::Path) -> Result<Store> {
     if path.is_symlink() {

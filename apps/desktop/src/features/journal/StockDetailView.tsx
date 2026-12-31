@@ -8,14 +8,19 @@ import {
   ArrowUp,
   BookOpen,
   Calendar,
+  ExternalLink,
   History,
+  Link2,
   MessageSquareText,
   Pencil,
+  RefreshCw,
   ShieldAlert,
   Trash2,
+  Unlink,
 } from "lucide-react"
 import { LoadingPanel } from "../../components/Controls"
 import { getResolvedLocale } from "../../lib/i18n"
+import { openExternalUrl } from "../../lib/ipc"
 import { formatPortfolioQty } from "../assistant/portfolioSync"
 import { brokerDisplayName } from "../settings/brokerages"
 import type { Method } from "../methods/methods"
@@ -31,6 +36,7 @@ import {
   previousEntryFor,
   todayIso,
   type JournalEntry,
+  type LinkRelation,
   type ReviewVerdict,
 } from "./index"
 import { PriceTargetChart } from "./PriceTargetChart"
@@ -87,8 +93,25 @@ export function StockDetailView({
 
   const latestDateForSymbol = symbolHistory[symbolHistory.length - 1]?.sessionDate
 
+  const entryMethodLinks = useMemo(
+    () =>
+      (journal.bundle.links ?? []).filter(
+        (l) =>
+          (l.fromKind === "journal_entry" && l.fromId === entry.id && l.toKind === "method") ||
+          (l.toKind === "journal_entry" && l.toId === entry.id && l.fromKind === "method"),
+      ),
+    [journal.bundle.links, entry.id],
+  )
+
+  const methodsById = useMemo(() => new Map(methods.map((m) => [m.id, m])), [methods])
+
+  const linkedMethodIds = useMemo(
+    () => new Set(entryMethodLinks.map((l) => (l.toKind === "method" ? l.toId : l.fromId))),
+    [entryMethodLinks],
+  )
+
   const relatedMethods = useMemo(() => {
-    const enabled = methods.filter((m) => m.enabled)
+    const enabled = methods.filter((m) => m.enabled && !linkedMethodIds.has(m.id))
     const symLower = entry.symbol.toLowerCase()
     const tagSet = new Set(entry.tags.map((t) => t.toLowerCase()))
     return enabled.filter((m) => {
@@ -100,7 +123,34 @@ export function StockDetailView({
       }
       return m.kind === "rule"
     })
-  }, [methods, entry.symbol, entry.tags])
+  }, [methods, linkedMethodIds, entry.symbol, entry.tags])
+
+  async function bindMethod(m: Method, relation: LinkRelation) {
+    try {
+      await journal.linkEntity({
+        fromKind: "journal_entry",
+        fromId: entry.id,
+        fromRev: entry.revision,
+        toKind: "method",
+        toId: m.id,
+        toRev: m.revision,
+        relation,
+        note: "",
+      })
+      notify(t("links.toastLinked", { title: m.title, relation: t(`links.relation.${relation}`) }))
+    } catch (e) {
+      notify(String(e))
+    }
+  }
+
+  async function unbindLink(linkId: string) {
+    try {
+      await journal.unlinkEntity(linkId)
+      notify(t("links.toastUnlinked"))
+    } catch (e) {
+      notify(String(e))
+    }
+  }
 
   useEffect(() => {
     setConfirmDelete(false)
@@ -364,7 +414,7 @@ export function StockDetailView({
               className={"wp-tab" + (tab === "methods" ? " is-active" : "")}
               onClick={() => setTab("methods")}
             >
-              {t("journal.detail.tabMethods")} <span>{relatedMethods.length}</span>
+              {t("journal.detail.tabMethods")} <span>{entryMethodLinks.length + relatedMethods.length}</span>
             </button>
           </div>
 
@@ -420,32 +470,49 @@ export function StockDetailView({
                   <div className="jd-real-col">
                     <span className="jd-real-k">{t("journal.detail.realizationPrice")}</span>
                     <span className="jd-real-v">
-                      {realization?.status === "matured" && realization.realizedDate
-                        ? realization.realizedReturnPct !== null &&
-                          realization.realizedReturnPct !== undefined
-                          ? t("journal.detail.realizationMatured", {
-                              date: realization.realizedDate,
-                              price: formatPrice(realization.realizedPrice),
-                              ret: formatSignedPct(realization.realizedReturnPct, 1),
-                              tier: realization.nearestTier
-                                ? t(`journal.tier.${realization.nearestTier}`)
-                                : "—",
-                            })
-                          : t("journal.detail.realizationMaturedNoRet", {
-                              date: realization.realizedDate,
-                              price: formatPrice(realization.realizedPrice),
-                              tier: realization.nearestTier
-                                ? t(`journal.tier.${realization.nearestTier}`)
-                                : "—",
-                            })
-                        : realization?.status === "missing_price"
-                          ? t("journal.detail.realizationMissing", { date: realization.targetDate })
-                          : realization?.status === "pending"
-                            ? t("journal.detail.realizationPending", {
-                                date: realization.targetDate,
-                                days: Math.max(0, realization.daysRemaining ?? 0),
-                              })
-                            : t("journal.detail.realizationNoHorizon", { price: formatPrice(livePrice) })}
+                      {realization?.status === "matured" && realization.realizedDate ? (
+                        realization.realizedReturnPct !== null &&
+                        realization.realizedReturnPct !== undefined ? (
+                          t("journal.detail.realizationMatured", {
+                            date: realization.realizedDate,
+                            price: formatPrice(realization.realizedPrice),
+                            ret: formatSignedPct(realization.realizedReturnPct, 1),
+                            tier: realization.nearestTier
+                              ? t(`journal.tier.${realization.nearestTier}`)
+                              : "—",
+                          })
+                        ) : (
+                          t("journal.detail.realizationMaturedNoRet", {
+                            date: realization.realizedDate,
+                            price: formatPrice(realization.realizedPrice),
+                            tier: realization.nearestTier
+                              ? t(`journal.tier.${realization.nearestTier}`)
+                              : "—",
+                          })
+                        )
+                      ) : realization?.status === "missing_price" ? (
+                        <span className="jd-real-missing-inline">
+                          <span>
+                            {t("journal.detail.realizationMissing", { date: realization.targetDate })}
+                          </span>
+                          <Button
+                            size="extra-small"
+                            variant="secondary"
+                            disabled={journal.busy}
+                            iconLeft={<RefreshCw size={11} />}
+                            onClick={() => void journal.refreshQuotesNow([entry.symbol])}
+                          >
+                            {t("journal.detail.refreshQuotes")}
+                          </Button>
+                        </span>
+                      ) : realization?.status === "pending" ? (
+                        t("journal.detail.realizationPending", {
+                          date: realization.targetDate,
+                          days: Math.max(0, realization.daysRemaining ?? 0),
+                        })
+                      ) : (
+                        t("journal.detail.realizationNoHorizon", { price: formatPrice(livePrice) })
+                      )}
                     </span>
                   </div>
 
@@ -495,7 +562,23 @@ export function StockDetailView({
                   <span className={`jm-pill jm-stance-${entry.stance}`}>
                     {t(`journal.stance.${entry.stance}`)}
                   </span>
-                  <span className="jm-pill is-neutral">{t(`journal.conviction.${entry.conviction}`)}</span>
+                  {entry.direction && (
+                    <span
+                      className={
+                        "jm-pill " +
+                        (entry.direction === "no_consensus"
+                          ? "is-bronze"
+                          : entry.direction === "bullish"
+                            ? "is-pine"
+                            : "is-neutral")
+                      }
+                    >
+                      {t(`journal.direction.${entry.direction}`)}
+                    </span>
+                  )}
+                  {entry.conviction && (
+                    <span className="jm-pill is-neutral">{t(`journal.conviction.${entry.conviction}`)}</span>
+                  )}
                 </div>
               </div>
 
@@ -542,6 +625,134 @@ export function StockDetailView({
               </div>
             </section>
 
+            {/* Group 2.5 (Structured Claims): Distribution Scenarios, Conditions & Arguments */}
+            {(entry.claims?.length ?? 0) > 0 && (
+              <section className="jd-card">
+                <div className="jd-card-head">
+                  <div className="jd-review-title">
+                    <h2>{t("journal.claims.heading")}</h2>
+                    <span className="secondary">
+                      {t("journal.claims.count", { count: entry.claims.length })}
+                    </span>
+                  </div>
+                </div>
+                <div className="jd-claims-list">
+                  {entry.claims.map((claim) => {
+                    if (claim.kind === "distribution") {
+                      const cReal = realization?.claimRealizations?.find((r) => r.claimId === claim.id)
+                      return (
+                        <article key={claim.id} className="jd-claim-card">
+                          <div className="jd-claim-head">
+                            <span className="jm-pill is-pine">{t("journal.claims.kind.distribution")}</span>
+                            <b>{claim.metric}</b>
+                            {claim.role && <span className="secondary">· {claim.role}</span>}
+                            {claim.targetDate && (
+                              <span className="secondary">
+                                · {claim.targetDate} ({t(`journal.horizonUnit.${claim.horizonUnit}`)})
+                              </span>
+                            )}
+                            {cReal?.status === "matured" && cReal.nearestOutcome && (
+                              <span className="jm-pill is-pine">
+                                {t("journal.claims.realizedOutcome", {
+                                  outcome: cReal.nearestOutcome,
+                                  price: formatPrice(cReal.realizedValue),
+                                })}
+                              </span>
+                            )}
+                          </div>
+                          <div className="jd-claim-outcomes">
+                            {claim.outcomes.map((o) => (
+                              <div key={o.label} className="jd-outcome-pill">
+                                <span>{o.label}</span>
+                                <b>
+                                  {claim.metric.toLowerCase().includes("price")
+                                    ? formatTargetPrice(o.value)
+                                    : o.value}
+                                </b>
+                                {o.probabilityPct !== null && o.probabilityPct !== undefined && (
+                                  <em>{o.probabilityPct}%</em>
+                                )}
+                                {o.assumptions.length > 0 && (
+                                  <small className="secondary">{o.assumptions.join(" / ")}</small>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </article>
+                      )
+                    }
+                    if (claim.kind === "condition") {
+                      return (
+                        <article key={claim.id} className="jd-claim-card">
+                          <div className="jd-claim-head">
+                            <span className="jm-pill is-bronze">
+                              {t(`journal.claims.conditionRole.${claim.role}`)}
+                            </span>
+                            <span className="jm-pill is-neutral">
+                              {t(`journal.claims.conditionStatus.${claim.status}`)}
+                            </span>
+                            {claim.metric &&
+                              claim.op &&
+                              claim.threshold !== null &&
+                              claim.threshold !== undefined && (
+                                <code>
+                                  {claim.metric} {claim.op} {claim.threshold}
+                                </code>
+                              )}
+                            {claim.validUntil && (
+                              <span className="secondary">
+                                {t("journal.claims.validUntil", { date: claim.validUntil })}
+                              </span>
+                            )}
+                            {claim.fillProbabilityPct !== null && claim.fillProbabilityPct !== undefined && (
+                              <span className="secondary">
+                                {t("journal.claims.fillProb", { pct: claim.fillProbabilityPct })}
+                              </span>
+                            )}
+                          </div>
+                          <p className="jd-claim-body">{claim.statement}</p>
+                        </article>
+                      )
+                    }
+                    return (
+                      <article key={claim.id} className="jd-claim-card">
+                        <div className="jd-claim-head">
+                          <span
+                            className={
+                              "jm-pill " +
+                              (claim.side === "bull"
+                                ? "is-pine"
+                                : claim.side === "bear" || claim.side === "dissent"
+                                  ? "is-bronze"
+                                  : "is-neutral")
+                            }
+                          >
+                            {t(`journal.claims.argumentSide.${claim.side}`)}
+                          </span>
+                          <span className="secondary">{t(`journal.claims.author.${claim.author}`)}</span>
+                          {claim.pricedIn && (
+                            <span className="jm-pill is-neutral">
+                              {t(`journal.claims.pricedIn.${claim.pricedIn}`)}
+                            </span>
+                          )}
+                          {claim.sourceUrl && (
+                            <button
+                              type="button"
+                              className="jd-link-url"
+                              onClick={() => void openExternalUrl(claim.sourceUrl)}
+                            >
+                              <ExternalLink size={11} /> {t("artifact.financialsSource")}
+                            </button>
+                          )}
+                        </div>
+                        <p className="jd-claim-body">{claim.statement}</p>
+                      </article>
+                    )
+                  })}
+                </div>
+              </section>
+            )}
+
             {/* Group 3 (Catalysts): Clean Flat Hairline List */}
             <section className="jd-card">
               <div className="jd-card-head">
@@ -577,6 +788,12 @@ export function StockDetailView({
                           <div className="jd-catalyst-main">
                             <span className="jd-catalyst-title">{c.title}</span>
                             <span className="jd-catalyst-meta">
+                              {c.publishedDate && (
+                                <span>
+                                  {t("journal.detail.publishDate")} {c.publishedDate}
+                                </span>
+                              )}
+                              {c.publishedDate && c.date && <span>·</span>}
                               {c.date && (
                                 <span>
                                   {isUpcoming
@@ -585,8 +802,20 @@ export function StockDetailView({
                                   {c.date}
                                 </span>
                               )}
-                              {c.date && c.note && <span>·</span>}
+                              {(c.date || c.publishedDate) && c.note && <span>·</span>}
                               {c.note && <span>{c.note}</span>}
+                              {c.sourceUrl && (
+                                <>
+                                  <span>·</span>
+                                  <button
+                                    type="button"
+                                    className="jd-link-url"
+                                    onClick={() => void openExternalUrl(c.sourceUrl)}
+                                  >
+                                    <ExternalLink size={11} /> {t("artifact.financialsSource")}
+                                  </button>
+                                </>
+                              )}
                             </span>
                           </div>
                         </div>
@@ -688,21 +917,96 @@ export function StockDetailView({
               </Button>
             </div>
 
-            {relatedMethods.length === 0 ? (
+            {entryMethodLinks.length > 0 && (
+              <div className="jd-linked-block">
+                <h3 className="jd-sub-heading">
+                  <Link2 size={13} /> {t("links.pinnedMethodsHeading", { count: entryMethodLinks.length })}
+                </h3>
+                <div className="jd-methods-list">
+                  {entryMethodLinks.map((link) => {
+                    const methodId = link.toKind === "method" ? link.toId : link.fromId
+                    const methodRev = link.toKind === "method" ? link.toRev : link.fromRev
+                    const method = methodsById.get(methodId)
+                    return (
+                      <div key={link.id} className="jd-method-item is-linked">
+                        <div className="jd-method-top">
+                          <b onClick={() => method && openMethods(method.id)}>
+                            {method?.title ?? methodId}
+                            {methodRev > 0 ? ` (v${methodRev})` : ""}
+                          </b>
+                          <div className="jd-head-pills">
+                            <span
+                              className={
+                                "jm-pill " +
+                                (link.relation === "refutes" || link.relation === "ignores_method"
+                                  ? "is-bronze"
+                                  : "is-pine")
+                              }
+                            >
+                              {t(`links.relation.${link.relation}`)}
+                            </span>
+                            <Button
+                              size="extra-small"
+                              variant="tertiary"
+                              disabled={journal.busy}
+                              iconLeft={<Unlink size={11} />}
+                              onClick={() => void unbindLink(link.id)}
+                            >
+                              {t("links.unlink")}
+                            </Button>
+                          </div>
+                        </div>
+                        {link.note && <p>{link.note}</p>}
+                        {method && !link.note && <p>{method.body}</p>}
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
+            {relatedMethods.length === 0 && entryMethodLinks.length === 0 ? (
               <p className="secondary">{t("journal.detail.methodsEmpty")}</p>
             ) : (
-              <div className="jd-methods-list">
-                {relatedMethods.map((m) => (
-                  <div key={m.id} className="jd-method-item" onClick={() => openMethods(m.id)}>
-                    <div className="jd-method-top">
-                      <b>{m.title}</b>
-                      <span className="jm-pill is-pine">{t(`methods.kind.${m.kind}`)}</span>
-                    </div>
-                    <p>{m.body}</p>
-                    {m.scope && <span className="secondary">{t("artifact.scope", { scope: m.scope })}</span>}
+              relatedMethods.length > 0 && (
+                <div className="jd-linked-block">
+                  {entryMethodLinks.length > 0 && (
+                    <h3 className="jd-sub-heading">{t("links.suggestedMethodsHeading")}</h3>
+                  )}
+                  <div className="jd-methods-list">
+                    {relatedMethods.map((m) => (
+                      <div key={m.id} className="jd-method-item">
+                        <div className="jd-method-top">
+                          <b onClick={() => openMethods(m.id)}>{m.title}</b>
+                          <div className="jd-head-pills">
+                            <span className="jm-pill is-neutral">{t(`methods.kind.${m.kind}`)}</span>
+                            <Button
+                              size="extra-small"
+                              variant="secondary"
+                              disabled={journal.busy}
+                              onClick={() => void bindMethod(m, "applies_method")}
+                            >
+                              {t("links.relation.applies_method")}
+                            </Button>
+                            <Button
+                              size="extra-small"
+                              variant="tertiary"
+                              disabled={journal.busy}
+                              onClick={() => void bindMethod(m, "refutes")}
+                            >
+                              {t("links.relation.refutes")}
+                            </Button>
+                          </div>
+                        </div>
+                        <p onClick={() => openMethods(m.id)}>{m.body}</p>
+                        {m.scope && (
+                          <span className="secondary">{t("artifact.scope", { scope: m.scope })}</span>
+                        )}
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                </div>
+              )
             )}
           </section>
         )}

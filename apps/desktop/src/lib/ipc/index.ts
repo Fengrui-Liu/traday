@@ -5,8 +5,18 @@ import type { InterpreterRequest } from "@openuidev/server"
 import type { QueryResult } from "../../openui/opendashboards"
 import type { Script } from "../../openui/scripts"
 import type { Catalog } from "../workspace"
-import type { CliBrokeragesSnapshot, HttpConnectionInput, McpInput, Provider, TableInput } from "./generated"
+import type {
+  Broker,
+  CliBrokeragesSnapshot,
+  HttpConnectionInput,
+  McpInput,
+  PortfolioPlan,
+  PortfolioPlanProposal,
+  Provider,
+  TableInput,
+} from "./generated"
 export type {
+  Broker,
   BrokerageConnectionType,
   BrokerageDetailKind,
   BrokerageStatus,
@@ -15,15 +25,20 @@ export type {
   DetectedBrokerage,
   HttpConnectionInput,
   McpInput,
+  PlanAllocation,
+  PlanDiffRow,
   PortfolioCashSummary,
   PortfolioDiff,
   PortfolioDiffAdded,
   PortfolioDiffChanged,
   PortfolioDiffRemoved,
   PortfolioHoldingSummary,
+  PortfolioPlan,
+  PortfolioPlanProposal,
   PortfolioReceipt,
   PortfolioSummary,
   Provider,
+  ScenarioBridge,
   TableInput,
 } from "./generated"
 
@@ -154,3 +169,9 @@ export const undoPortfolioBatch = (batchId: string) =>
     restoredCash: number
     restoredSnapshot: boolean
   }>("undo_portfolio_batch", { batchId })
+
+export const listPortfolioPlans = (accountScope?: string | null) =>
+  invoke<PortfolioPlan[]>("list_portfolio_plans", { accountScope: accountScope ?? null })
+
+export const savePortfolioPlan = (proposal: PortfolioPlanProposal) =>
+  mutate<PortfolioPlan>("save_portfolio_plan", { proposal })

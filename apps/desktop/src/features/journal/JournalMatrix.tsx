@@ -216,9 +216,24 @@ export function JournalMatrix({
             <button
               type="button"
               role="tab"
-              aria-selected={!filters.onlyReview && !filters.onlyHeld}
-              className={"wp-tab" + (!filters.onlyReview && !filters.onlyHeld ? " is-active" : "")}
-              onClick={() => setFilters((f) => ({ ...f, onlyReview: false, onlyHeld: false }))}
+              aria-selected={
+                !filters.onlyReview && !filters.onlyHeld && !filters.onlyAbandoned && !filters.onlyExited
+              }
+              className={
+                "wp-tab" +
+                (!filters.onlyReview && !filters.onlyHeld && !filters.onlyAbandoned && !filters.onlyExited
+                  ? " is-active"
+                  : "")
+              }
+              onClick={() =>
+                setFilters((f) => ({
+                  ...f,
+                  onlyReview: false,
+                  onlyHeld: false,
+                  onlyAbandoned: false,
+                  onlyExited: false,
+                }))
+              }
             >
               {t("common.all")} <span>{journal.bundle.entries.length}</span>
             </button>
@@ -227,7 +242,15 @@ export function JournalMatrix({
               role="tab"
               aria-selected={filters.onlyReview}
               className={"wp-tab" + (filters.onlyReview ? " is-active" : "")}
-              onClick={() => setFilters((f) => ({ ...f, onlyReview: true, onlyHeld: false }))}
+              onClick={() =>
+                setFilters((f) => ({
+                  ...f,
+                  onlyReview: true,
+                  onlyHeld: false,
+                  onlyAbandoned: false,
+                  onlyExited: false,
+                }))
+              }
             >
               {t("journal.matrix.dueFilter")} <span>{matrix.dueCount}</span>
             </button>
@@ -237,9 +260,55 @@ export function JournalMatrix({
                 role="tab"
                 aria-selected={Boolean(filters.onlyHeld)}
                 className={"wp-tab" + (filters.onlyHeld ? " is-active" : "")}
-                onClick={() => setFilters((f) => ({ ...f, onlyReview: false, onlyHeld: true }))}
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    onlyReview: false,
+                    onlyHeld: true,
+                    onlyAbandoned: false,
+                    onlyExited: false,
+                  }))
+                }
               >
                 {t("journal.matrix.heldFilter")} <span>{matrix.heldCount}</span>
+              </button>
+            )}
+            {matrix.exitedCount > 0 && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={Boolean(filters.onlyExited)}
+                className={"wp-tab" + (filters.onlyExited ? " is-active" : "")}
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    onlyReview: false,
+                    onlyHeld: false,
+                    onlyAbandoned: false,
+                    onlyExited: true,
+                  }))
+                }
+              >
+                {t("journal.matrix.exitedFilter")} <span>{matrix.exitedCount}</span>
+              </button>
+            )}
+            {matrix.abandonedCount > 0 && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={Boolean(filters.onlyAbandoned)}
+                className={"wp-tab" + (filters.onlyAbandoned ? " is-active" : "")}
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    onlyReview: false,
+                    onlyHeld: false,
+                    onlyAbandoned: true,
+                    onlyExited: false,
+                  }))
+                }
+              >
+                {t("journal.matrix.abandonedFilter")} <span>{matrix.abandonedCount}</span>
               </button>
             )}
           </div>
@@ -333,6 +402,8 @@ export function JournalMatrix({
                   sort: "stance",
                   onlyReview: false,
                   onlyHeld: false,
+                  onlyAbandoned: false,
+                  onlyExited: false,
                 })
               }
             >
@@ -482,6 +553,11 @@ export function JournalMatrix({
                                   ) : (
                                     <span className={`jm-flow-curr jm-stance-txt-${entry.stance}`}>
                                       {t(`journal.stance.${entry.stance}`)}
+                                    </span>
+                                  )}
+                                  {entry.direction === "no_consensus" && (
+                                    <span className="jm-pill is-bronze">
+                                      {t("journal.direction.no_consensus")}
                                     </span>
                                   )}
                                   <span className="jm-detail-hint">

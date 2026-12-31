@@ -37,8 +37,26 @@ export function PriceTargetChart({
 
   const canPlotTrajectory = chronological.length >= 2
 
+  const targetHorizonKeys = new Set(
+    chronological
+      .filter((item) => isFiniteNum(item.targetBase))
+      .map((item) =>
+        item.targetHorizonDays
+          ? `${item.targetHorizonDays}:${item.targetHorizonUnit}`
+          : item.targetDate
+            ? `fixed:${item.targetDate}`
+            : "none",
+      ),
+  )
+  const mixedHorizons = targetHorizonKeys.size > 1
+
   return (
     <div className="jd-chart-stack">
+      {mixedHorizons && (
+        <div className="jd-comp-notice" role="status">
+          {t("journal.detail.mixedHorizonNotice")}
+        </div>
+      )}
       {canPlotTrajectory ? (
         <TrajectorySvg
           entry={entry}

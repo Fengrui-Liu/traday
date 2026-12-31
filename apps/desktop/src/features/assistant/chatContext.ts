@@ -1,13 +1,15 @@
 import { createContext } from "react"
-import type { TableInput } from "../../lib/ipc"
+import type { PortfolioPlan, PortfolioPlanProposal, TableInput } from "../../lib/ipc"
 import type { Board, Workspace } from "../../lib/workspace"
 import type { Proposal, Target } from "../boards/board"
-import type { JournalEntry, JournalFocus, JournalReview } from "../journal"
+import type { JournalDay, JournalDayReview, JournalEntry, JournalFocus, JournalReview } from "../journal"
 import type { Kind, Method, Review } from "../methods/methods"
 import type { NewsStory } from "../news/types"
 import type { PreferencesState } from "../settings/preferences"
 import type { sessionChatStorage } from "./ChatStorage"
 import type { Resolutions } from "./llm"
+
+export type PortfolioPlanReview = PortfolioPlanProposal & { key: string }
 
 export type ChatProps = {
   board: Board
@@ -25,6 +27,8 @@ export type ChatProps = {
   journalFocus?: JournalFocus
   quotedNews?: NewsStory[]
   reviewJournal: (value: JournalReview, done: (e: JournalEntry) => void, editFirst?: boolean) => void
+  reviewJournalDay: (value: JournalDayReview, done: (d: JournalDay) => void, editFirst?: boolean) => void
+  confirmPortfolioPlan: (value: PortfolioPlanReview, done: (p: PortfolioPlan) => void) => Promise<void>
   viewingBoard: boolean
   methodKind?: Kind
   target?: Target

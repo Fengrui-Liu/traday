@@ -82,7 +82,7 @@ export function DailyLayeredView({
               size="small"
               variant="secondary"
               iconLeft={<Pencil size={13} />}
-              onClick={() => journal.setDayEditor({ ...day })}
+              onClick={() => journal.setDayEditor({ value: { ...day } })}
             >
               {t("journal.day.editLayered")}
             </Button>
@@ -126,7 +126,11 @@ export function DailyLayeredView({
           {day.sharedEvents.length === 0 ? (
             <div className="jd-card jday-empty-inline">
               <span className="secondary">{t("journal.day.eventsEmpty")}</span>
-              <Button size="small" variant="tertiary" onClick={() => journal.setDayEditor({ ...day })}>
+              <Button
+                size="small"
+                variant="tertiary"
+                onClick={() => journal.setDayEditor({ value: { ...day } })}
+              >
                 {t("journal.day.addEvent")}
               </Button>
             </div>
@@ -175,7 +179,11 @@ export function DailyLayeredView({
           {day.macroJudgments.length === 0 ? (
             <div className="jd-card jday-empty-inline">
               <span className="secondary">{t("journal.day.macroEmpty")}</span>
-              <Button size="small" variant="tertiary" onClick={() => journal.setDayEditor({ ...day })}>
+              <Button
+                size="small"
+                variant="tertiary"
+                onClick={() => journal.setDayEditor({ value: { ...day } })}
+              >
                 {t("journal.day.addMacro")}
               </Button>
             </div>

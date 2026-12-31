@@ -43,13 +43,14 @@ function journalRecords(): JournalBundle {
     tickers: [],
     holdings: [],
     realizations: {},
+    links: [],
   }
 }
 
 describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
   it("leaves a new journal empty until the user writes an entry", () => {
     const model = buildMatrixModel(
-      { entries: [], days: [], tickers: [], holdings: [], realizations: {} },
+      { entries: [], days: [], tickers: [], holdings: [], realizations: {}, links: [] },
       defaultFilters,
     )
     expect(model.columns).toEqual([])
@@ -138,6 +139,9 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
         targetBear: 86,
         targetBase: 105,
         targetBull: 122,
+        targetHorizonUnit: "calendar_days",
+        claims: [],
+        methodLinks: [],
         summary: "合约价企稳，恢复观察。",
       },
       bundle,
@@ -153,6 +157,11 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
         symbol: "MU",
         sessionDate: "2026-12-26",
         stance: "watching",
+        direction: "no_consensus",
+        conviction: "high",
+        targetHorizonUnit: "us_trading_days",
+        claims: [],
+        methodLinks: [],
         summary: "节后重新跟踪。",
       },
       bundle,
@@ -170,6 +179,10 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(fresh.revision).toBe(0)
     expect(fresh.previousStance).toBe("abandoned")
     expect(fresh.anchorPrice).toBe(98.5)
+    expect(fresh.direction).toBe("no_consensus")
+    // Hard invariant mirrored in frontend mapper: no_consensus strips conviction.
+    expect(fresh.conviction).toBeNull()
+    expect(fresh.targetHorizonUnit).toBe("us_trading_days")
   })
 
   it("handles horizon dates, matured reviews, carried judgments, and synced holdings", () => {
@@ -234,5 +247,20 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     const groups = groupJournalTickers(bundle)
     expect(groups.holdings).toContain("AAPL")
     expect(groups.holdings).toContain("LITE")
+
+    // Abandoned and formerly-held (exited) filter tabs
+    const abandonedModel = buildMatrixModel(bundle, { ...defaultFilters, onlyAbandoned: true }, "2026-12-26")
+    expect(abandonedModel.abandonedCount).toBe(1)
+    expect(abandonedModel.columns.map((c) => c.symbol)).toEqual(["MU"])
+
+    bundle.entries.push({
+      ...freshEntry("TSM", "2026-12-26"),
+      stance: "watching",
+      previousStance: "holding",
+      summary: "Sold out into strength.",
+    })
+    const exitedModel = buildMatrixModel(bundle, { ...defaultFilters, onlyExited: true }, "2026-12-26")
+    expect(exitedModel.exitedCount).toBe(1)
+    expect(exitedModel.columns.map((c) => c.symbol)).toEqual(["TSM"])
   })
 })

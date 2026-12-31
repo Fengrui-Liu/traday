@@ -94,6 +94,8 @@ pub(super) struct AgentTools<'a> {
     pub builder: dashboards::Builder,
     pub method: Option<crate::methods::Suggestion>,
     pub journal: Option<crate::journal::JournalProposal>,
+    pub journal_day: Option<crate::journal::JournalDayProposal>,
+    pub portfolio_plan: Option<crate::portfolio::PortfolioPlanProposal>,
     pub financials_receipts: Vec<Value>,
     pub portfolio_receipts: Vec<Value>,
 }
@@ -144,6 +146,7 @@ impl<'a> AgentTools<'a> {
             .is_some_and(|t| t.contains_key("portfolio_holdings"))
         {
             definitions.push(crate::portfolio::save_tool_definition());
+            definitions.push(crate::portfolio::propose_plan_tool_definition());
         }
         let en = super::is_english_locale(&request.locale);
         // All providers submit OpenUI previews & patches via traday_present so the host
@@ -183,6 +186,8 @@ impl<'a> AgentTools<'a> {
             builder: Default::default(),
             method: None,
             journal: None,
+            journal_day: None,
+            portfolio_plan: None,
             financials_receipts: Vec::new(),
             portfolio_receipts: Vec::new(),
             presentation: None,
@@ -385,19 +390,64 @@ impl<'a> AgentTools<'a> {
             "propose_journal_entry" => self
                 .request
                 .journal
-                .proposal(args, &self.request.date)
+                .proposal(args, &self.request.date, self.sources.store.as_ref())
                 .map(|draft| {
                     self.journal = Some(draft);
                     json!({
                         "pending": true,
                         "saved": false,
                         "next": if en {
-                            "Ask the user to review the 3-tier targets, stance, and review date in the journal confirmation card before saving."
+                            "Ask the user to review the targets, direction, claims, stance, and review date in the journal confirmation card before saving."
                         } else {
-                            "请用户在投资日记确认卡片中核对三档目标价、立场和复核日期，确认后再写入本机数据库。"
+                            "请用户在投资日记确认卡片中核对立场、研究方向、目标价与可组合预测断言、复核日期，确认后再写入本机数据库。"
                         }
                     })
                 }),
+            "propose_journal_day" => self
+                .request
+                .journal
+                .day_proposal(args, &self.request.date)
+                .map(|draft| {
+                    self.journal_day = Some(draft);
+                    json!({
+                        "pending": true,
+                        "saved": false,
+                        "next": if en {
+                            "Ask the user to review the daily macro judgments and shared events in the confirmation card before saving."
+                        } else {
+                            "请用户在交易日分层研判确认卡片中核对宏观判断与共享事件，确认后再写入本机数据库。"
+                        }
+                    })
+                }),
+            "propose_portfolio_plan" => {
+                if !self.table_enabled("portfolio_holdings") {
+                    Err("error.portfolioDisabled".into())
+                } else {
+                    crate::portfolio::build_portfolio_plan_proposal(
+                        self.sources,
+                        self.request.epoch,
+                        args,
+                    )
+                    .await
+                    .map(|draft| {
+                        let summary = json!({
+                            "pending": true,
+                            "saved": false,
+                            "title": draft.title,
+                            "policyMode": draft.policy_mode,
+                            "policyPassed": draft.policy_passed,
+                            "violationsCount": draft.policy_violations.len(),
+                            "next": if en {
+                                "Ask the user to review the 3-way allocation diff, risk impact, and policy check in the portfolio plan card before saving."
+                            } else {
+                                "请用户在目标组合方案确认卡片中核对三方仓位对照、风险变化与约束检查，确认后再保存版本。"
+                            }
+                        });
+                        self.portfolio_plan = Some(draft);
+                        summary
+                    })
+                }
+            }
             "propose_method" => self
                 .request
                 .research

@@ -53,6 +53,31 @@ pub(crate) fn save_journal_day(
     state.save_journal_day(day)
 }
 #[tauri::command]
+pub(crate) fn journal_day_history(
+    state: State<store::Store>,
+    session_date: String,
+) -> Result<Vec<journal::JournalDay>> {
+    state.journal_day_history(&session_date)
+}
+#[tauri::command]
+pub(crate) fn list_entity_links(
+    state: State<store::Store>,
+    query: Option<links::EntityLinkQuery>,
+) -> Result<Vec<links::EntityLink>> {
+    state.list_entity_links(&query.unwrap_or_default())
+}
+#[tauri::command]
+pub(crate) fn create_entity_link(
+    state: State<store::Store>,
+    input: links::CreateEntityLinkInput,
+) -> Result<links::EntityLink> {
+    state.create_entity_link(input)
+}
+#[tauri::command]
+pub(crate) fn delete_entity_link(state: State<store::Store>, id: String) -> Result<bool> {
+    state.delete_entity_link(&id)
+}
+#[tauri::command]
 pub(crate) fn save_journal_ticker(
     state: State<store::Store>,
     ticker: journal::JournalTicker,

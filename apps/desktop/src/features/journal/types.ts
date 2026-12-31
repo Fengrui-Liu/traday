@@ -1,21 +1,39 @@
-import type { JournalProposal } from "../../lib/ipc/generated"
+import type { JournalDayProposal, JournalProposal } from "../../lib/ipc/generated"
 
 export type {
+  ArgumentSide,
   CatalystKind,
+  ClaimAuthor,
+  ClaimRealization,
+  ConditionRole,
+  ConditionStatus,
   Conviction,
+  CreateEntityLinkInput,
+  EntityKind,
+  EntityLink,
+  EntityLinkQuery,
   EvidenceStatus,
+  HorizonUnit,
   JournalBundle,
   JournalCatalyst,
   JournalDay,
+  JournalDayProposal,
   JournalEntry,
   JournalHolding,
   JournalProposal,
   JournalRealization,
   JournalTicker,
+  LinkRelation,
   MacroJudgment,
+  MethodLinkInput,
+  PredicateOp,
+  PricedInStatus,
   RealizationStatus,
   RealizationTier,
+  ResearchClaim,
+  ResearchDirection,
   ReviewVerdict,
+  ScenarioOutcome,
   SharedEvent,
   Stance,
 } from "../../lib/ipc/generated"
@@ -37,3 +55,4 @@ export type JournalFocus = {
 }
 
 export type JournalReview = JournalProposal & { key: string }
+export type JournalDayReview = JournalDayProposal & { key: string }

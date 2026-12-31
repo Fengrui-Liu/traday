@@ -6,13 +6,16 @@
 //! tokens. The user's local AI CLI reads balances/positions via its own authorized
 //! brokerage MCP/Connector and calls `sync_portfolio` with structured snapshot data.
 use crate::{
+    calendar::{fingerprint_hex, us_eastern_today},
+    links::{CreateEntityLinkInput, EntityKind, LinkRelation},
     methods::ConstraintMode,
     model::Result,
     portfolio_risk::{
-        calculate_portfolio_risk, evaluate_constraints, PortfolioRiskReport, PositionWeight,
-        ANNUALIZATION_FACTOR, DECAY_FACTOR, MIN_OBSERVATIONS, REBALANCE_COLUMNS, RISK_COLUMNS,
+        calculate_portfolio_risk, evaluate_constraints, evaluate_policy_clauses,
+        PortfolioRiskReport, PositionWeight, ANNUALIZATION_FACTOR, DECAY_FACTOR, MIN_OBSERVATIONS,
+        REBALANCE_COLUMNS, RISK_COLUMNS,
     },
-    tools::{i18n_err, Caller, ConnectionSource, SourceTool, ToolSpec, SHARED},
+    tools::{i18n_err, parse_validated, Caller, ConnectionSource, SourceTool, ToolSpec, SHARED},
     warehouse::Warehouse,
 };
 use chrono::{NaiveDate, Utc};
@@ -84,7 +87,163 @@ pub(crate) const PUBLIC_SNAPSHOT_COLUMNS: &[&str] = &[
     "observed_at",
 ];
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+/// Public columns exposed by `portfolio_plans` view.
+pub(crate) const PUBLIC_PLAN_COLUMNS: &[&str] = &[
+    "id",
+    "revision",
+    "account_scope",
+    "title",
+    "base_as_of",
+    "context_fingerprint",
+    "cash_target_weight_pct",
+    "allocations_json",
+    "rationale",
+    "risk_snapshot_json",
+    "policy_eval_json",
+    "status",
+    "created_at",
+];
+
+pub(crate) const PLAN_DIFF_COLUMNS: &[&str] = &[
+    "symbol",
+    "previous_target_weight_pct",
+    "current_weight_pct",
+    "target_weight_pct",
+    "target_delta_pp",
+    "allocation_gap_pp",
+    "action",
+    "rationale",
+    "base_scenario_return_pct",
+    "current_contribution_pct",
+    "proposed_contribution_pct",
+];
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct PlanAllocation {
+    #[schemars(length(min = 1, max = 36))]
+    pub symbol: String,
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub target_weight_pct: f64,
+    #[serde(default)]
+    #[schemars(length(max = 600))]
+    pub rationale: String,
+    #[serde(default)]
+    #[schemars(length(max = 64))]
+    pub entry_id: Option<String>,
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    pub entry_revision: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PlanDiffRow {
+    pub symbol: String,
+    pub previous_target_weight_pct: Option<f64>,
+    pub current_weight_pct: f64,
+    pub target_weight_pct: f64,
+    pub target_delta_pp: Option<f64>,
+    pub allocation_gap_pp: f64,
+    pub action: String,
+    pub rationale: String,
+    pub base_scenario_return_pct: Option<f64>,
+    pub current_contribution_pct: Option<f64>,
+    pub proposed_contribution_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct ScenarioBridge {
+    pub comparable: bool,
+    pub comparability_key: Option<String>,
+    pub current_base_return_pct: Option<f64>,
+    pub proposed_base_return_pct: Option<f64>,
+    pub delta_pp: Option<f64>,
+    pub missing_symbols: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PortfolioPlan {
+    pub id: String,
+    pub revision: i64,
+    pub account_scope: String,
+    pub title: String,
+    pub base_as_of: String,
+    pub context_fingerprint: String,
+    pub cash_target_weight_pct: f64,
+    pub allocations: Vec<PlanAllocation>,
+    pub rationale: String,
+    pub current_volatility_pct: Option<f64>,
+    pub proposed_volatility_pct: Option<f64>,
+    pub volatility_delta_pp: Option<f64>,
+    pub policy_mode: ConstraintMode,
+    pub policy_passed: bool,
+    pub policy_violations: Vec<String>,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PortfolioPlanProposal {
+    pub title: String,
+    pub account_scope: String,
+    pub broker: Option<Broker>,
+    pub account_id: Option<String>,
+    pub base_as_of: String,
+    pub context_fingerprint: String,
+    pub cash_target_weight_pct: f64,
+    pub allocations: Vec<PlanAllocation>,
+    pub rationale: String,
+    pub rows: Vec<PlanDiffRow>,
+    pub previous_plan_id: Option<String>,
+    pub previous_plan_revision: Option<i64>,
+    pub current_volatility_pct: Option<f64>,
+    pub proposed_volatility_pct: Option<f64>,
+    pub volatility_delta_pp: Option<f64>,
+    pub risk_issues: Vec<String>,
+    pub policy_mode: ConstraintMode,
+    pub policy_passed: bool,
+    pub policy_violations: Vec<String>,
+    pub scenario_bridge: ScenarioBridge,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProposePortfolioPlanArgs {
+    #[schemars(length(min = 1, max = 80))]
+    title: String,
+    #[serde(default)]
+    broker: Option<Broker>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[schemars(length(min = 8, max = 64))]
+    context_fingerprint: String,
+    #[schemars(range(min = 0.0, max = 100.0))]
+    cash_target_weight_pct: f64,
+    #[schemars(length(max = 100))]
+    target_allocations: Vec<PlanAllocation>,
+    #[schemars(length(min = 1, max = 1600))]
+    rationale: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PlanDiffQueryArgs {
+    #[serde(default)]
+    broker: Option<Broker>,
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum Broker {
     Ibkr,
@@ -439,6 +598,13 @@ struct PortfolioBatchSnapshot {
     prior_cash: Vec<StoredCash>,
 }
 
+pub fn propose_plan_tool_definition() -> ToolSpec {
+    ToolSpec::agent::<ProposePortfolioPlanArgs>(
+        "propose_portfolio_plan",
+        "提交一份可持久化版本化的目标组合配置方案供用户确认（包含上期目标 vs 当前实盘 vs 本期目标三方对照、EWMA 波动率变化、可比口径 BASE 情景收益桥）。必须传入从 portfolio_holdings 或 portfolio_rebalance_check 读取到的最新 contextFingerprint（持仓或策略变动将拒收防陈旧），必须显式覆盖所有当前非零股票持仓（清仓写 0），股票目标权重 + 现金目标权重必须合计 100%，且严禁违反已启用的 strict 组合约束或 PolicyClause。仅供确认，不会直接落库或下单。",
+    )
+}
+
 pub fn save_tool_definition() -> ToolSpec {
     ToolSpec::agent::<SyncPortfolioInput>(
         "sync_portfolio",
@@ -568,7 +734,18 @@ pub fn source() -> ConnectionSource {
                 }),
                 |ctx, args: QueryHoldingsArgs| {
                     Box::pin(async move {
-                        query_holdings(&ctx.sources.warehouse, args, ctx.caller)
+                        let broker = args.broker;
+                        let account_id = args.account_id.clone();
+                        let mut out = query_holdings(&ctx.sources.warehouse, args, ctx.caller)?;
+                        if let Ok(fp) = portfolio_context_fingerprint(
+                            &ctx.sources.warehouse,
+                            ctx.sources.store.as_ref(),
+                            broker,
+                            account_id.as_deref(),
+                        ) {
+                            out["contextFingerprint"] = json!(fp);
+                        }
+                        Ok(out)
                     })
                 },
             ),
@@ -738,14 +915,22 @@ pub fn source() -> ConnectionSource {
                                 json!({"symbols": current.unweighted_symbols.join(", ")}),
                             ));
                         }
+                        let policy_bundle = if let Some(store) = ctx.sources.store.as_ref() {
+                            store.enabled_policy_bundle()?
+                        } else {
+                            Default::default()
+                        };
                         let saved_constraints = if let Some(store) = ctx.sources.store.as_ref() {
                             store.profile_constraints()?
                         } else {
                             None
                         };
-                        let saved_strict = saved_constraints
-                            .as_ref()
-                            .filter(|c| c.mode == ConstraintMode::Strict);
+                        let saved_strict_list: Vec<&crate::methods::PortfolioConstraints> =
+                            policy_bundle
+                                .constraints
+                                .iter()
+                                .filter(|c| c.mode == ConstraintMode::Strict)
+                                .collect();
                         let (constraints, had_override) = match args.constraints {
                             Some(override_c) => {
                                 override_c.validate()?;
@@ -764,31 +949,30 @@ pub fn source() -> ConnectionSource {
                             &targets,
                             args.cash_target_weight_pct,
                         )?;
-                        // Saved enabled strict profile constraints can never be waived or loosened by tool arguments.
-                        let enforced_strict = if had_override {
-                            if let Some(strict_policy) = saved_strict {
-                                let strict_eval = evaluate_constraints(
-                                    strict_policy,
-                                    &current.weights,
-                                    &targets,
-                                    args.cash_target_weight_pct,
-                                )?;
-                                eval.mode = ConstraintMode::Strict;
-                                eval.passed = eval.passed && strict_eval.passed;
-                                let mut merged = strict_eval.violations;
-                                for v in eval.violations {
-                                    if !merged.contains(&v) {
-                                        merged.push(v);
-                                    }
-                                }
-                                eval.violations = merged;
-                                Some(strict_policy)
-                            } else {
-                                None
+                        // All saved enabled profile constraints (strict & guidance) apply and strict can never be waived.
+                        for extra_c in &policy_bundle.constraints {
+                            if !had_override && Some(extra_c) == saved_constraints.as_ref() {
+                                continue;
                             }
-                        } else {
-                            None
-                        };
+                            if had_override && extra_c.mode != ConstraintMode::Strict {
+                                continue;
+                            }
+                            let extra_eval = evaluate_constraints(
+                                extra_c,
+                                &current.weights,
+                                &targets,
+                                args.cash_target_weight_pct,
+                            )?;
+                            if extra_c.mode == ConstraintMode::Strict {
+                                eval.mode = ConstraintMode::Strict;
+                                eval.passed = eval.passed && extra_eval.passed;
+                            }
+                            for v in extra_eval.violations {
+                                if !eval.violations.contains(&v) {
+                                    eval.violations.push(v);
+                                }
+                            }
+                        }
                         let proposed_weights: Vec<PositionWeight> = eval
                             .rows
                             .iter()
@@ -811,8 +995,25 @@ pub fn source() -> ConnectionSource {
                             (!current.weights.is_empty()).then_some(current.weights.as_slice()),
                             None,
                         );
+                        let symbol_attrs =
+                            holding_attributes(&ctx.sources.warehouse, args.broker, args.account_id.as_deref())
+                                .unwrap_or_default();
+                        evaluate_policy_clauses(
+                            &policy_bundle.clauses,
+                            &mut eval,
+                            &symbol_attrs,
+                            proposed_risk.annualized_volatility_pct,
+                        );
+                        let fp = portfolio_context_fingerprint(
+                            &ctx.sources.warehouse,
+                            ctx.sources.store.as_ref(),
+                            args.broker,
+                            args.account_id.as_deref(),
+                        )
+                        .unwrap_or_default();
                         let mut out = json!({
                             "asOf": as_of,
+                            "contextFingerprint": fp,
                             "mode": eval.mode,
                             "passed": eval.passed,
                             "constraints": constraints,
@@ -827,10 +1028,48 @@ pub fn source() -> ConnectionSource {
                             "rows": eval.rows,
                             "truncated": false
                         });
-                        if let Some(strict_policy) = enforced_strict {
-                            out["savedStrictConstraints"] = json!(strict_policy);
+                        if had_override && !saved_strict_list.is_empty() {
+                            out["savedStrictConstraints"] = json!(saved_strict_list[0]);
                         }
                         Ok(out)
+                    })
+                },
+            ),
+            SourceTool::new(
+                "portfolio_plan_diff",
+                "读取最新已保存的目标组合方案，与当前已同步实盘持仓及上一版目标进行三方对照（区分目标变动 target_delta_pp 与实盘配置差额 allocation_gap_pp），并按可比日记口径计算 BASE 情景收益桥。适用于 OpenUI 组合看板。",
+                SHARED,
+                json!({
+                    "asOf": "date",
+                    "hasPlan": "boolean",
+                    "planId": "string | null",
+                    "planRevision": "integer | null",
+                    "title": "string | null",
+                    "cashTargetWeightPct": "number | null",
+                    "columns": PLAN_DIFF_COLUMNS,
+                    "rows": [{
+                        "symbol": "string",
+                        "previous_target_weight_pct": "number | null",
+                        "current_weight_pct": "number",
+                        "target_weight_pct": "number",
+                        "target_delta_pp": "number | null",
+                        "allocation_gap_pp": "number",
+                        "action": "string",
+                        "rationale": "string",
+                        "base_scenario_return_pct": "number | null",
+                        "current_contribution_pct": "number | null",
+                        "proposed_contribution_pct": "number | null"
+                    }],
+                    "truncated": false
+                }),
+                |ctx, args: PlanDiffQueryArgs| {
+                    Box::pin(async move {
+                        query_plan_diff(
+                            &ctx.sources.warehouse,
+                            ctx.sources.store.as_ref(),
+                            args.broker,
+                            args.account_id.as_deref(),
+                        )
                     })
                 },
             ),
@@ -2116,6 +2355,807 @@ fn insert_cash(c: &rusqlite::Connection, cash: &StoredCash) -> rusqlite::Result<
     Ok(())
 }
 
+// =========================================================================
+// Versioned Portfolio Plans, Context Fingerprint & 3-Way Allocation Diff
+// =========================================================================
+
+pub fn account_scope_key(broker: Option<Broker>, account_id: Option<&str>) -> String {
+    match (broker, trim_opt(account_id)) {
+        (Some(b), Some(id)) => format!("{}:{}", enum_str(b), id),
+        (Some(b), None) => format!("{}:all", enum_str(b)),
+        (None, Some(id)) => format!("all:{id}"),
+        (None, None) => "all".into(),
+    }
+}
+
+fn holding_attributes(
+    warehouse: &Warehouse,
+    broker: Option<Broker>,
+    account_id: Option<&str>,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let broker_filter = broker.map(enum_str);
+    let account_filter = trim_opt(account_id).map(str::to_owned);
+    warehouse.with(|db| {
+        let mut stmt = db.prepare(
+            "SELECT symbol, market, asset_class, currency
+             FROM _portfolio_holdings
+             WHERE (?1 IS NULL OR broker = ?1)
+               AND (?2 IS NULL OR account_id = ?2)",
+        )?;
+        let rows = stmt.query_map(params![broker_filter, account_filter], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for row in rows {
+            let (sym, market, asset_class, currency) = row?;
+            let canonical = crate::sources::Sources::canonical_symbol(&sym);
+            let entry = out.entry(canonical).or_default();
+            entry.insert("market".into(), market);
+            entry.insert("asset_class".into(), asset_class);
+            entry.insert("currency".into(), currency);
+        }
+        Ok(out)
+    })
+}
+
+/// Deterministic staleness fingerprint combining current holdings, cash, and enabled policies.
+pub fn portfolio_context_fingerprint(
+    warehouse: &Warehouse,
+    store: Option<&crate::store::Store>,
+    broker: Option<Broker>,
+    account_id: Option<&str>,
+) -> Result<String> {
+    let scope = account_scope_key(broker, account_id);
+    let broker_filter = broker.map(enum_str);
+    let account_filter = trim_opt(account_id).map(str::to_owned);
+    let mut parts: Vec<String> = vec![format!("scope:{scope}")];
+
+    let holdings = holdings_summary(warehouse, broker, account_id)?;
+    for h in &holdings {
+        parts.push(format!(
+            "h:{}:{:.4}:{:.2}:{}",
+            crate::sources::Sources::canonical_symbol(&h.symbol),
+            h.quantity,
+            h.weight_pct.unwrap_or(-1.0),
+            h.as_of
+        ));
+    }
+
+    let cash_parts: Vec<String> = warehouse.with(|db| {
+        let mut stmt = db.prepare(
+            "SELECT account_key, currency, amount, as_of
+             FROM _portfolio_cash
+             WHERE (?1 IS NULL OR broker = ?1)
+               AND (?2 IS NULL OR account_id = ?2)
+             ORDER BY account_key ASC, currency ASC",
+        )?;
+        let rows = stmt.query_map(params![broker_filter, account_filter], |r| {
+            Ok(format!(
+                "c:{}:{}:{:.2}:{}",
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, String>(3)?
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    parts.extend(cash_parts);
+
+    if let Some(db) = store {
+        let bundle = db.enabled_policy_bundle()?;
+        for (id, rev) in bundle.revisions {
+            parts.push(format!("p:{id}:{rev}"));
+        }
+    }
+
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    Ok(fingerprint_hex(&refs))
+}
+
+fn decode_plan_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PortfolioPlan> {
+    let alloc_raw: String = r.get(7)?;
+    let risk_raw: String = r.get(9)?;
+    let eval_raw: String = r.get(10)?;
+    let allocations: Vec<PlanAllocation> = serde_json::from_str(&alloc_raw).unwrap_or_default();
+    let risk_val: Value = serde_json::from_str(&risk_raw).unwrap_or(Value::Null);
+    let eval_val: Value = serde_json::from_str(&eval_raw).unwrap_or(Value::Null);
+    let policy_mode: ConstraintMode = eval_val
+        .get("mode")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(ConstraintMode::None);
+    let policy_passed = eval_val
+        .get("passed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let policy_violations = eval_val
+        .get("violations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(PortfolioPlan {
+        id: r.get(0)?,
+        revision: r.get(1)?,
+        account_scope: r.get(2)?,
+        title: r.get(3)?,
+        base_as_of: r.get(4)?,
+        context_fingerprint: r.get(5)?,
+        cash_target_weight_pct: r.get(6)?,
+        allocations,
+        rationale: r.get(8)?,
+        current_volatility_pct: risk_val.get("currentVolatilityPct").and_then(Value::as_f64),
+        proposed_volatility_pct: risk_val
+            .get("proposedVolatilityPct")
+            .and_then(Value::as_f64),
+        volatility_delta_pp: risk_val.get("volatilityDeltaPp").and_then(Value::as_f64),
+        policy_mode,
+        policy_passed,
+        policy_violations,
+        status: r.get(11)?,
+        created_at: r.get(12)?,
+    })
+}
+
+pub fn list_portfolio_plans(
+    warehouse: &Warehouse,
+    account_scope: Option<&str>,
+) -> Result<Vec<PortfolioPlan>> {
+    let scope_filter = trim_opt(account_scope).map(str::to_owned);
+    warehouse.with(|db| {
+        let mut stmt = db.prepare(
+            "SELECT id, revision, account_scope, title, base_as_of, context_fingerprint,
+                    cash_target_weight_pct, allocations_json, rationale,
+                    risk_snapshot_json, policy_eval_json, status, created_at
+             FROM _portfolio_plans
+             WHERE (?1 IS NULL OR account_scope = ?1)
+             ORDER BY created_at DESC, revision DESC
+             LIMIT 100",
+        )?;
+        let rows = stmt
+            .query_map(params![scope_filter], decode_plan_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+fn latest_active_plans(
+    warehouse: &Warehouse,
+    account_scope: &str,
+    limit: usize,
+) -> Result<Vec<PortfolioPlan>> {
+    warehouse.with(|db| {
+        let mut stmt = db.prepare(
+            "SELECT id, revision, account_scope, title, base_as_of, context_fingerprint,
+                    cash_target_weight_pct, allocations_json, rationale,
+                    risk_snapshot_json, policy_eval_json, status, created_at
+             FROM _portfolio_plans
+             WHERE account_scope = ?1 AND status = 'active'
+             ORDER BY created_at DESC, revision DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![account_scope, limit as i64], decode_plan_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+fn compute_diff_and_bridge(
+    warehouse: &Warehouse,
+    store: Option<&crate::store::Store>,
+    current_weights: &[PositionWeight],
+    previous_plan: Option<&PortfolioPlan>,
+    targets: &[PlanAllocation],
+) -> (Vec<PlanDiffRow>, ScenarioBridge) {
+    let curr_map: BTreeMap<String, f64> = current_weights
+        .iter()
+        .map(|p| {
+            (
+                crate::sources::Sources::canonical_symbol(&p.symbol),
+                p.weight_pct,
+            )
+        })
+        .collect();
+    let prev_map: BTreeMap<String, f64> = previous_plan
+        .map(|plan| {
+            plan.allocations
+                .iter()
+                .map(|a| {
+                    (
+                        crate::sources::Sources::canonical_symbol(&a.symbol),
+                        a.target_weight_pct,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let targ_map: BTreeMap<String, &PlanAllocation> = targets
+        .iter()
+        .map(|a| (crate::sources::Sources::canonical_symbol(&a.symbol), a))
+        .collect();
+
+    // Load latest journal entry per canonical symbol + latest stock_daily close for comparable BASE bridge.
+    let mut latest_journal: BTreeMap<String, crate::journal::JournalEntry> = BTreeMap::new();
+    if let Some(db) = store {
+        if let Ok(bundle) = db.journal_bundle() {
+            let mut sorted = bundle.entries;
+            sorted.sort_by(|a, b| {
+                b.session_date
+                    .cmp(&a.session_date)
+                    .then_with(|| b.revision.cmp(&a.revision))
+            });
+            for entry in sorted {
+                let sym = crate::sources::Sources::canonical_symbol(&entry.symbol);
+                latest_journal.entry(sym).or_insert(entry);
+            }
+        }
+    }
+
+    let all_syms: BTreeSet<String> = curr_map
+        .keys()
+        .chain(prev_map.keys())
+        .chain(targ_map.keys())
+        .cloned()
+        .collect();
+
+    let latest_closes: BTreeMap<String, f64> = warehouse
+        .with(|db| {
+            let mut out = BTreeMap::new();
+            let mut stmt = db.prepare(
+                "SELECT close FROM stock_daily WHERE symbol=?1 ORDER BY trade_date DESC LIMIT 1",
+            )?;
+            for sym in &all_syms {
+                if let Some(c) = stmt.query_row([sym], |r| r.get::<_, f64>(0)).optional()? {
+                    out.insert(sym.clone(), c);
+                }
+            }
+            Ok(out)
+        })
+        .unwrap_or_default();
+
+    // Check comparability across active target/held symbols with journal entries.
+    let mut comp_keys = BTreeSet::new();
+    let mut missing_symbols = Vec::new();
+    let mut base_returns: BTreeMap<String, f64> = BTreeMap::new();
+    for sym in &all_syms {
+        let curr = curr_map.get(sym).copied().unwrap_or(0.0);
+        let targ = targ_map
+            .get(sym)
+            .map(|a| a.target_weight_pct)
+            .unwrap_or(0.0);
+        if curr <= 1e-6 && targ <= 1e-6 {
+            continue;
+        }
+        let Some(entry) = latest_journal.get(sym) else {
+            missing_symbols.push(sym.clone());
+            continue;
+        };
+        let key = crate::journal::primary_comparability_key(entry);
+        let ref_price = latest_closes.get(sym).copied().or(entry.anchor_price);
+        match (entry.target_base, ref_price) {
+            (Some(base), Some(px)) if !key.is_empty() && px > 0.0 => {
+                comp_keys.insert(key);
+                base_returns.insert(sym.clone(), round2(((base / px) - 1.0) * 100.0));
+            }
+            _ => {
+                missing_symbols.push(sym.clone());
+            }
+        }
+    }
+    let comparable = comp_keys.len() == 1 && missing_symbols.is_empty() && !base_returns.is_empty();
+    let comparability_key = (comp_keys.len() == 1)
+        .then(|| comp_keys.iter().next().cloned())
+        .flatten();
+
+    let mut rows = Vec::with_capacity(all_syms.len());
+    let mut curr_bridge = 0.0_f64;
+    let mut prop_bridge = 0.0_f64;
+    for sym in all_syms {
+        let curr = curr_map.get(&sym).copied().unwrap_or(0.0);
+        let prev = previous_plan.map(|_| prev_map.get(&sym).copied().unwrap_or(0.0));
+        let targ_entry = targ_map.get(&sym).copied();
+        let targ = targ_entry.map(|a| a.target_weight_pct).unwrap_or(0.0);
+        let gap = round2(targ - curr);
+        let target_delta = prev.map(|p| round2(targ - p));
+        let action = if curr <= 1e-6 && targ > 1e-6 {
+            "new"
+        } else if curr > 1e-6 && targ <= 1e-6 {
+            "exit"
+        } else if gap > 0.01 {
+            "increase"
+        } else if gap < -0.01 {
+            "decrease"
+        } else {
+            "hold"
+        };
+        let base_ret = comparable
+            .then(|| base_returns.get(&sym).copied())
+            .flatten();
+        let curr_contrib = base_ret.map(|r| round2((curr / 100.0) * r));
+        let prop_contrib = base_ret.map(|r| round2((targ / 100.0) * r));
+        if let (Some(cc), Some(pc)) = (curr_contrib, prop_contrib) {
+            curr_bridge += cc;
+            prop_bridge += pc;
+        }
+        rows.push(PlanDiffRow {
+            symbol: sym,
+            previous_target_weight_pct: prev.map(round2),
+            current_weight_pct: round2(curr),
+            target_weight_pct: round2(targ),
+            target_delta_pp: target_delta,
+            allocation_gap_pp: gap,
+            action: action.into(),
+            rationale: targ_entry.map(|a| a.rationale.clone()).unwrap_or_default(),
+            base_scenario_return_pct: base_ret,
+            current_contribution_pct: curr_contrib,
+            proposed_contribution_pct: prop_contrib,
+        });
+    }
+    rows.sort_by(|a, b| {
+        b.allocation_gap_pp
+            .abs()
+            .total_cmp(&a.allocation_gap_pp.abs())
+            .then_with(|| b.target_weight_pct.total_cmp(&a.target_weight_pct))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+
+    let bridge = if comparable {
+        let cb = round2(curr_bridge);
+        let pb = round2(prop_bridge);
+        ScenarioBridge {
+            comparable: true,
+            comparability_key,
+            current_base_return_pct: Some(cb),
+            proposed_base_return_pct: Some(pb),
+            delta_pp: Some(round2(pb - cb)),
+            missing_symbols,
+        }
+    } else {
+        ScenarioBridge {
+            comparable: false,
+            comparability_key,
+            current_base_return_pct: None,
+            proposed_base_return_pct: None,
+            delta_pp: None,
+            missing_symbols,
+        }
+    };
+    (rows, bridge)
+}
+
+/// Validates and builds a confirmation-ready `PortfolioPlanProposal` from agent tool arguments.
+/// Enforces staleness fingerprint, full active-holding coverage, 100% sum, and non-waivable strict policies.
+pub async fn build_portfolio_plan_proposal(
+    sources: &crate::sources::Sources,
+    epoch: u64,
+    args: Value,
+) -> Result<PortfolioPlanProposal> {
+    let parsed: ProposePortfolioPlanArgs = parse_validated(args)?;
+    let title = parsed.title.trim().to_owned();
+    let rationale = parsed.rationale.trim().to_owned();
+    if title.is_empty() || rationale.is_empty() {
+        return Err("error.portfolioPlanBlankFields".into());
+    }
+    let current = current_position_weights(
+        &sources.warehouse,
+        parsed.broker,
+        parsed.account_id.as_deref(),
+    )?;
+    if !current.unsupported_option_symbols.is_empty() {
+        return Err(i18n_err(
+            "error.portfolioUnsupportedOptionPositions",
+            json!({"symbols": current.unsupported_option_symbols.join(", ")}),
+        ));
+    }
+    if !current.unweighted_symbols.is_empty() {
+        return Err(i18n_err(
+            "error.portfolioWeightsUnavailable",
+            json!({"symbols": current.unweighted_symbols.join(", ")}),
+        ));
+    }
+    // Hard invariant 1: Context fingerprint staleness guard
+    let live_fp = portfolio_context_fingerprint(
+        &sources.warehouse,
+        sources.store.as_ref(),
+        parsed.broker,
+        parsed.account_id.as_deref(),
+    )?;
+    if parsed.context_fingerprint.trim() != live_fp {
+        return Err("error.portfolioContextStale".into());
+    }
+
+    // Hard invariant 2: Full coverage of all active non-zero holdings (exits must be explicit 0%)
+    let mut normalized_allocs = Vec::with_capacity(parsed.target_allocations.len());
+    let mut target_syms = BTreeSet::new();
+    for mut alloc in parsed.target_allocations {
+        alloc.symbol = crate::sources::Sources::canonical_symbol(&alloc.symbol);
+        if alloc.symbol.is_empty() {
+            return Err("error.portfolioConstraintInvalidWeights".into());
+        }
+        alloc.rationale = alloc.rationale.trim().to_owned();
+        if !target_syms.insert(alloc.symbol.clone()) {
+            return Err(i18n_err(
+                "error.portfolioConstraintDuplicateSymbol",
+                json!({"symbol": alloc.symbol}),
+            ));
+        }
+        normalized_allocs.push(alloc);
+    }
+    let missing_held: Vec<String> = current
+        .weights
+        .iter()
+        .map(|p| crate::sources::Sources::canonical_symbol(&p.symbol))
+        .filter(|sym| !target_syms.contains(sym))
+        .collect();
+    if !missing_held.is_empty() {
+        return Err(i18n_err(
+            "error.portfolioPlanMissingHoldings",
+            json!({"symbols": missing_held.join(", ")}),
+        ));
+    }
+
+    // Hard invariant 3: Evaluate all enabled profile constraints + PolicyClauses + EWMA risk
+    let policy_bundle = if let Some(store) = sources.store.as_ref() {
+        store.enabled_policy_bundle()?
+    } else {
+        Default::default()
+    };
+    let targets_tuples: Vec<(String, f64, String)> = normalized_allocs
+        .iter()
+        .map(|a| (a.symbol.clone(), a.target_weight_pct, a.rationale.clone()))
+        .collect();
+    let base_constraint = policy_bundle
+        .constraints
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    let mut eval = evaluate_constraints(
+        &base_constraint,
+        &current.weights,
+        &targets_tuples,
+        parsed.cash_target_weight_pct,
+    )?;
+    for extra_c in policy_bundle.constraints.iter().skip(1) {
+        let extra_eval = evaluate_constraints(
+            extra_c,
+            &current.weights,
+            &targets_tuples,
+            parsed.cash_target_weight_pct,
+        )?;
+        if extra_c.mode == ConstraintMode::Strict {
+            eval.mode = ConstraintMode::Strict;
+            eval.passed = eval.passed && extra_eval.passed;
+        }
+        for v in extra_eval.violations {
+            if !eval.violations.contains(&v) {
+                eval.violations.push(v);
+            }
+        }
+    }
+
+    let proposed_weights: Vec<PositionWeight> = normalized_allocs
+        .iter()
+        .filter(|a| a.target_weight_pct > 0.0)
+        .map(|a| PositionWeight {
+            symbol: a.symbol.clone(),
+            weight_pct: a.target_weight_pct,
+        })
+        .collect();
+    let (closes, as_of) =
+        load_risk_closes(sources, epoch, eval.rows.iter().map(|r| r.symbol.clone())).await;
+    let proposed_risk = calculate_portfolio_risk(
+        &as_of,
+        &proposed_weights,
+        &closes,
+        (!current.weights.is_empty()).then_some(current.weights.as_slice()),
+        None,
+    );
+    let symbol_attrs = holding_attributes(
+        &sources.warehouse,
+        parsed.broker,
+        parsed.account_id.as_deref(),
+    )
+    .unwrap_or_default();
+    evaluate_policy_clauses(
+        &policy_bundle.clauses,
+        &mut eval,
+        &symbol_attrs,
+        proposed_risk.annualized_volatility_pct,
+    );
+
+    if eval.mode == ConstraintMode::Strict && !eval.passed {
+        return Err(i18n_err(
+            "error.portfolioStrictPolicyViolation",
+            json!({"violations": eval.violations.join("; ")}),
+        ));
+    }
+
+    let scope = account_scope_key(parsed.broker, parsed.account_id.as_deref());
+    let prev_plan = latest_active_plans(&sources.warehouse, &scope, 1)?
+        .into_iter()
+        .next();
+    let (diff_rows, scenario_bridge) = compute_diff_and_bridge(
+        &sources.warehouse,
+        sources.store.as_ref(),
+        &current.weights,
+        prev_plan.as_ref(),
+        &normalized_allocs,
+    );
+
+    Ok(PortfolioPlanProposal {
+        title,
+        account_scope: scope,
+        broker: parsed.broker,
+        account_id: parsed.account_id,
+        base_as_of: current.latest_as_of.unwrap_or(as_of),
+        context_fingerprint: live_fp,
+        cash_target_weight_pct: round2(parsed.cash_target_weight_pct),
+        allocations: normalized_allocs,
+        rationale,
+        rows: diff_rows,
+        previous_plan_id: prev_plan.as_ref().map(|p| p.id.clone()),
+        previous_plan_revision: prev_plan.as_ref().map(|p| p.revision),
+        current_volatility_pct: proposed_risk.previous_annualized_volatility_pct,
+        proposed_volatility_pct: proposed_risk.annualized_volatility_pct,
+        volatility_delta_pp: proposed_risk.allocation_effect_pct_point,
+        risk_issues: proposed_risk.issues,
+        policy_mode: eval.mode,
+        policy_passed: eval.passed,
+        policy_violations: eval.violations,
+        scenario_bridge,
+    })
+}
+
+/// Persists a user-confirmed `PortfolioPlanProposal` as an immutable append-only revision in
+/// `_portfolio_plans` after re-verifying context freshness and non-waivable strict policies.
+pub fn save_portfolio_plan(
+    warehouse: &Warehouse,
+    store: &crate::store::Store,
+    proposal: PortfolioPlanProposal,
+) -> Result<PortfolioPlan> {
+    let title = proposal.title.trim().to_owned();
+    let rationale = proposal.rationale.trim().to_owned();
+    if title.is_empty() || rationale.is_empty() {
+        return Err("error.portfolioPlanBlankFields".into());
+    }
+    let live_fp = portfolio_context_fingerprint(
+        warehouse,
+        Some(store),
+        proposal.broker,
+        proposal.account_id.as_deref(),
+    )?;
+    if proposal.context_fingerprint.trim() != live_fp {
+        return Err("error.portfolioContextStale".into());
+    }
+    if proposal.policy_mode == ConstraintMode::Strict && !proposal.policy_passed {
+        return Err(i18n_err(
+            "error.portfolioStrictPolicyViolation",
+            json!({"violations": proposal.policy_violations.join("; ")}),
+        ));
+    }
+
+    let scope = account_scope_key(proposal.broker, proposal.account_id.as_deref());
+    let created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let alloc_json =
+        serde_json::to_string(&proposal.allocations).map_err(|_| "error.portfolioSerialize")?;
+    let risk_json = serde_json::to_string(&json!({
+        "currentVolatilityPct": proposal.current_volatility_pct,
+        "proposedVolatilityPct": proposal.proposed_volatility_pct,
+        "volatilityDeltaPp": proposal.volatility_delta_pp,
+        "issues": proposal.risk_issues,
+    }))
+    .map_err(|_| "error.portfolioSerialize")?;
+    let eval_json = serde_json::to_string(&json!({
+        "mode": proposal.policy_mode,
+        "passed": proposal.policy_passed,
+        "violations": proposal.policy_violations,
+    }))
+    .map_err(|_| "error.portfolioSerialize")?;
+
+    let (id, revision) = warehouse.with(|db| {
+        let tx = db.transaction()?;
+        let latest: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, revision FROM _portfolio_plans
+                 WHERE account_scope = ?1
+                 ORDER BY created_at DESC, revision DESC LIMIT 1",
+                [&scope],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (plan_id, next_rev) = match latest {
+            Some((existing_id, rev)) => (existing_id, rev + 1),
+            None => (uuid::Uuid::new_v4().to_string(), 1),
+        };
+        tx.execute(
+            "INSERT INTO _portfolio_plans(
+                id, revision, account_scope, title, base_as_of, context_fingerprint,
+                cash_target_weight_pct, allocations_json, rationale,
+                risk_snapshot_json, policy_eval_json, status, created_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'active',?12)",
+            params![
+                &plan_id,
+                next_rev,
+                &scope,
+                &title,
+                &proposal.base_as_of,
+                &live_fp,
+                round2(proposal.cash_target_weight_pct),
+                &alloc_json,
+                &rationale,
+                &risk_json,
+                &eval_json,
+                &created_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok((plan_id, next_rev))
+    })?;
+
+    // Record provenance edges from the persisted plan to any cited journal entries.
+    for alloc in &proposal.allocations {
+        if let (Some(entry_id), Some(entry_rev)) = (alloc.entry_id.as_deref(), alloc.entry_revision)
+        {
+            let _ = store.create_entity_link(CreateEntityLinkInput {
+                from_kind: EntityKind::PortfolioPlan,
+                from_id: id.clone(),
+                from_rev: revision,
+                to_kind: EntityKind::JournalEntry,
+                to_id: entry_id.to_owned(),
+                to_rev: entry_rev,
+                relation: LinkRelation::BacksAllocation,
+                note: format!("{} -> {:.2}%", alloc.symbol, alloc.target_weight_pct),
+            });
+        }
+    }
+
+    Ok(PortfolioPlan {
+        id,
+        revision,
+        account_scope: scope,
+        title,
+        base_as_of: proposal.base_as_of,
+        context_fingerprint: live_fp,
+        cash_target_weight_pct: round2(proposal.cash_target_weight_pct),
+        allocations: proposal.allocations,
+        rationale,
+        current_volatility_pct: proposal.current_volatility_pct,
+        proposed_volatility_pct: proposal.proposed_volatility_pct,
+        volatility_delta_pp: proposal.volatility_delta_pp,
+        policy_mode: proposal.policy_mode,
+        policy_passed: proposal.policy_passed,
+        policy_violations: proposal.policy_violations,
+        status: "active".into(),
+        created_at,
+    })
+}
+
+fn parse_account_scope(scope: &str) -> (Option<Broker>, Option<String>) {
+    if scope == "all" {
+        return (None, None);
+    }
+    let Some((b_raw, a_raw)) = scope.split_once(':') else {
+        return (None, None);
+    };
+    let broker = if b_raw == "all" {
+        None
+    } else {
+        serde_json::from_value::<Broker>(json!(b_raw)).ok()
+    };
+    let account_id = if a_raw == "all" || a_raw.is_empty() {
+        None
+    } else {
+        Some(a_raw.to_owned())
+    };
+    (broker, account_id)
+}
+
+fn latest_active_scope(warehouse: &Warehouse) -> Result<Option<String>> {
+    warehouse.with(|db| {
+        db.query_row(
+            "SELECT account_scope FROM _portfolio_plans
+             WHERE status = 'active'
+             ORDER BY created_at DESC, revision DESC
+             LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    })
+}
+
+fn query_plan_diff(
+    warehouse: &Warehouse,
+    store: Option<&crate::store::Store>,
+    broker: Option<Broker>,
+    account_id: Option<&str>,
+) -> Result<Value> {
+    let mut eff_broker = broker;
+    let mut eff_account = trim_opt(account_id).map(str::to_owned);
+    let mut scope = account_scope_key(eff_broker, eff_account.as_deref());
+    let mut plans = latest_active_plans(warehouse, &scope, 2)?;
+    if plans.is_empty() && eff_broker.is_none() && eff_account.is_none() {
+        if let Some(fallback_scope) = latest_active_scope(warehouse)? {
+            let (b, a) = parse_account_scope(&fallback_scope);
+            eff_broker = b;
+            eff_account = a;
+            scope = fallback_scope;
+            plans = latest_active_plans(warehouse, &scope, 2)?;
+        }
+    }
+    let Some(latest) = plans.first() else {
+        return Ok(json!({
+            "asOf": us_eastern_today(),
+            "hasPlan": false,
+            "accountScope": scope,
+            "planId": Value::Null,
+            "planRevision": Value::Null,
+            "title": Value::Null,
+            "cashTargetWeightPct": Value::Null,
+            "columns": PLAN_DIFF_COLUMNS,
+            "rows": [],
+            "truncated": false
+        }));
+    };
+    let prev = plans.get(1);
+    let current = current_position_weights(warehouse, eff_broker, eff_account.as_deref())?;
+    let (diff_rows, bridge) = compute_diff_and_bridge(
+        warehouse,
+        store,
+        &current.weights,
+        prev,
+        &latest.allocations,
+    );
+    let rows: Vec<Value> = diff_rows
+        .iter()
+        .map(|r| {
+            json!({
+                "symbol": r.symbol,
+                "previous_target_weight_pct": r.previous_target_weight_pct,
+                "current_weight_pct": r.current_weight_pct,
+                "target_weight_pct": r.target_weight_pct,
+                "target_delta_pp": r.target_delta_pp,
+                "allocation_gap_pp": r.allocation_gap_pp,
+                "action": r.action,
+                "rationale": r.rationale,
+                "base_scenario_return_pct": r.base_scenario_return_pct,
+                "current_contribution_pct": r.current_contribution_pct,
+                "proposed_contribution_pct": r.proposed_contribution_pct,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "asOf": latest.base_as_of,
+        "hasPlan": true,
+        "accountScope": latest.account_scope,
+        "planId": latest.id,
+        "planRevision": latest.revision,
+        "title": latest.title,
+        "cashTargetWeightPct": latest.cash_target_weight_pct,
+        "rationale": latest.rationale,
+        "policyMode": latest.policy_mode,
+        "policyPassed": latest.policy_passed,
+        "policyViolations": latest.policy_violations,
+        "currentVolatilityPct": latest.current_volatility_pct,
+        "proposedVolatilityPct": latest.proposed_volatility_pct,
+        "volatilityDeltaPp": latest.volatility_delta_pp,
+        "scenarioBridge": bridge,
+        "columns": PLAN_DIFF_COLUMNS,
+        "rows": rows,
+        "truncated": false
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3190,5 +4230,217 @@ mod tests {
             .unwrap_err();
         let opt_err: Value = serde_json::from_str(&opt_rebal).unwrap();
         assert_eq!(opt_err["key"], "error.portfolioUnsupportedOptionPositions");
+    }
+
+    #[tokio::test]
+    async fn portfolio_plan_enforces_fingerprint_coverage_strict_policy_and_three_way_diff() {
+        let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+        let wh = Warehouse::temporary();
+        let dir = wh.test_directory().to_owned();
+
+        sync_batch(
+            &wh,
+            json!({
+                "broker": "ibkr",
+                "accountId": "U99",
+                "baseCurrency": "USD",
+                "asOf": "2026-06-10",
+                "netLiquidation": 100_000.0,
+                "totalCash": 40_000.0,
+                "positions": [
+                    {"symbol": "AAPL", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 200.0, "marketPrice": 200.0, "marketValue": 40_000.0},
+                    {"symbol": "NVDA", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 200.0, "marketPrice": 100.0, "marketValue": 20_000.0}
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        // Save strict profile enforcing min cash >= 15% and max single position <= 50%.
+        store
+            .change_method(
+                crate::methods::Method {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    revision: 0,
+                    kind: crate::methods::Kind::Profile,
+                    title: "核心组合".into(),
+                    body: "稳健核心".into(),
+                    group: String::new(),
+                    tags: vec![],
+                    scope: String::new(),
+                    quote: String::new(),
+                    enabled: true,
+                    constraints: Some(crate::methods::PortfolioConstraints {
+                        mode: ConstraintMode::Strict,
+                        min_cash_weight_pct: Some(15.0),
+                        max_position_weight_pct: Some(50.0),
+                        ..Default::default()
+                    }),
+                    clauses: vec![],
+                    updated_at: String::new(),
+                },
+                false,
+            )
+            .unwrap();
+
+        let sources = Sources::with_warehouse(true, crate::sources::Config::default(), wh, &dir)
+            .unwrap()
+            .with_store(store.clone());
+
+        let holdings_out = sources
+            .run(
+                Caller::Agent,
+                "portfolio_holdings",
+                json!({"connection": "portfolio", "broker": "ibkr", "accountId": "U99"}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        let fp = holdings_out["contextFingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(fp.len(), 32);
+
+        // 1. Stale fingerprint rejected
+        let stale_err = build_portfolio_plan_proposal(
+            &sources,
+            0,
+            json!({
+                "title": "Rebalance",
+                "broker": "ibkr",
+                "accountId": "U99",
+                "contextFingerprint": "deadbeefdeadbeef",
+                "cashTargetWeightPct": 20.0,
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "hold"},
+                    {"symbol": "NVDA", "targetWeightPct": 40.0, "rationale": "add"}
+                ],
+                "rationale": "Add NVDA"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale_err, "error.portfolioContextStale");
+
+        // 2. Omitting held symbol (NVDA) rejected (exits must be explicit 0%)
+        let miss_err = build_portfolio_plan_proposal(
+            &sources,
+            0,
+            json!({
+                "title": "Rebalance",
+                "broker": "ibkr",
+                "accountId": "U99",
+                "contextFingerprint": fp,
+                "cashTargetWeightPct": 60.0,
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "hold"}
+                ],
+                "rationale": "Forgot NVDA"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(miss_err.contains("error.portfolioPlanMissingHoldings"));
+
+        // 3. Strict cash violation (< 15%) rejected
+        let strict_err = build_portfolio_plan_proposal(
+            &sources,
+            0,
+            json!({
+                "title": "Too aggressive",
+                "broker": "ibkr",
+                "accountId": "U99",
+                "contextFingerprint": fp,
+                "cashTargetWeightPct": 10.0,
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 45.0, "rationale": "add"},
+                    {"symbol": "NVDA", "targetWeightPct": 45.0, "rationale": "add"}
+                ],
+                "rationale": "Low cash"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(strict_err.contains("error.portfolioStrictPolicyViolation"));
+
+        // 4. Valid plan v1 saves cleanly & v2 shows 3-way diff (previous target vs current actual vs new target)
+        let prop1 = build_portfolio_plan_proposal(
+            &sources,
+            0,
+            json!({
+                "title": "Q2 Target",
+                "broker": "ibkr",
+                "accountId": "U99",
+                "contextFingerprint": fp,
+                "cashTargetWeightPct": 30.0,
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "core"},
+                    {"symbol": "NVDA", "targetWeightPct": 30.0, "rationale": "add"}
+                ],
+                "rationale": "Increase NVDA from 20% to 30%"
+            }),
+        )
+        .await
+        .unwrap();
+        let plan1 = save_portfolio_plan(&sources.warehouse, &store, prop1).unwrap();
+        assert_eq!(plan1.revision, 1);
+
+        // Revision 2 trims NVDA target from 30% back to 20% (same as current actual 20% -> target_delta=-10, allocation_gap=0!)
+        let prop2 = build_portfolio_plan_proposal(
+            &sources,
+            0,
+            json!({
+                "title": "Q2 Revised",
+                "broker": "ibkr",
+                "accountId": "U99",
+                "contextFingerprint": fp,
+                "cashTargetWeightPct": 40.0,
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "core"},
+                    {"symbol": "NVDA", "targetWeightPct": 20.0, "rationale": "hold at actual"}
+                ],
+                "rationale": "Lower NVDA target back to live 20%"
+            }),
+        )
+        .await
+        .unwrap();
+        let nvda_row = prop2.rows.iter().find(|r| r.symbol == "NVDA").unwrap();
+        assert_eq!(nvda_row.previous_target_weight_pct, Some(30.0));
+        assert_eq!(nvda_row.current_weight_pct, 20.0);
+        assert_eq!(nvda_row.target_weight_pct, 20.0);
+        assert_eq!(nvda_row.target_delta_pp, Some(-10.0));
+        assert_eq!(nvda_row.allocation_gap_pp, 0.0);
+        let plan2 = save_portfolio_plan(&sources.warehouse, &store, prop2).unwrap();
+        assert_eq!(plan2.revision, 2);
+        assert_eq!(plan2.id, plan1.id);
+
+        // Dashboard tool portfolio_plan_diff returns the live 3-way diff (both explicit scope and default scope fallback)
+        let diff_out = sources
+            .run(
+                Caller::Dashboard,
+                "portfolio_plan_diff",
+                json!({"connection": "portfolio", "broker": "ibkr", "accountId": "U99"}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff_out["hasPlan"], true);
+        assert_eq!(diff_out["planRevision"], 2);
+        let default_diff = sources
+            .run(
+                Caller::Dashboard,
+                "portfolio_plan_diff",
+                json!({"connection": "portfolio"}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_diff["hasPlan"], true);
+        assert_eq!(default_diff["accountScope"], "ibkr:U99");
+        assert_eq!(default_diff["rows"].as_array().unwrap().len(), 2);
     }
 }

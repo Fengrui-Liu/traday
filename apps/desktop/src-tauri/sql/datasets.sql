@@ -322,6 +322,30 @@ CREATE TABLE IF NOT EXISTS _portfolio_batches (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS portfolio_batches_account ON _portfolio_batches(account_key, undone);
 
+-- Append-only versioned target portfolio plans with EWMA risk and policy evaluation snapshots.
+CREATE TABLE IF NOT EXISTS _portfolio_plans (
+  id TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK(revision > 0),
+  account_scope TEXT NOT NULL,
+  title TEXT NOT NULL,
+  base_as_of TEXT NOT NULL,
+  context_fingerprint TEXT NOT NULL,
+  cash_target_weight_pct REAL NOT NULL CHECK(cash_target_weight_pct >= 0.0 AND cash_target_weight_pct <= 100.0),
+  allocations_json TEXT NOT NULL CHECK(json_valid(allocations_json)),
+  rationale TEXT NOT NULL,
+  risk_snapshot_json TEXT NOT NULL CHECK(json_valid(risk_snapshot_json)),
+  policy_eval_json TEXT NOT NULL CHECK(json_valid(policy_eval_json)),
+  status TEXT NOT NULL CHECK(status IN ('active','archived')),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (id, revision)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS portfolio_plans_scope ON _portfolio_plans(account_scope, created_at DESC);
+CREATE TRIGGER IF NOT EXISTS freeze_portfolio_plans_update
+BEFORE UPDATE ON _portfolio_plans
+BEGIN
+  SELECT RAISE(ABORT, '_portfolio_plans rows are immutable');
+END;
+
 -- Internal SEC identity map. Never exposed to model SQL.
 CREATE TABLE IF NOT EXISTS _sec_issuers (
   symbol TEXT PRIMARY KEY, cik INTEGER NOT NULL CHECK(cik > 0)

@@ -50,7 +50,7 @@ export function JournalPage({
       {journal.entryEditor && (
         <JournalEntryModal state={journal.entryEditor} journal={journal} notify={notify} />
       )}
-      {journal.dayEditor && <JournalDayModal initial={journal.dayEditor} journal={journal} notify={notify} />}
+      {journal.dayEditor && <JournalDayModal state={journal.dayEditor} journal={journal} notify={notify} />}
     </>
   )
 }

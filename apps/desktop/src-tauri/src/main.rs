@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod calendar;
 mod connection_env;
 mod db_migrations;
 mod financials;
@@ -6,6 +7,7 @@ mod installation;
 #[cfg(test)]
 mod ipc_types;
 mod journal;
+mod links;
 mod macos_translate;
 mod menu;
 mod methods;

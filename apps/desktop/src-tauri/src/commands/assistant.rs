@@ -239,6 +239,8 @@ pub(crate) async fn start_turn(
                         for (field, suffix, tool_name) in [
                             ("method", "method", "render_method"),
                             ("journal", "journal", "render_journal_entry"),
+                            ("journalDay", "journal-day", "render_journal_day"),
+                            ("portfolioPlan", "portfolio-plan", "render_portfolio_plan"),
                         ] {
                             if !v[field].is_null() {
                                 let tool = format!("{run}-{suffix}");

@@ -1,9 +1,27 @@
 import { listMethods, changeMethod } from "../../lib/ipc/methods"
-import type { ConstraintMode, Kind, Method, PortfolioConstraints, Suggestion } from "../../lib/ipc/generated"
+import type {
+  ConstraintMode,
+  Kind,
+  Method,
+  PolicyClause,
+  PolicyOp,
+  PolicyScope,
+  PortfolioConstraints,
+  Suggestion,
+} from "../../lib/ipc/generated"
 import { useEffect, useState } from "react"
 import { tr } from "../../lib/i18n"
 
-export type { ConstraintMode, Kind, Method, PortfolioConstraints, Suggestion }
+export type {
+  ConstraintMode,
+  Kind,
+  Method,
+  PolicyClause,
+  PolicyOp,
+  PolicyScope,
+  PortfolioConstraints,
+  Suggestion,
+}
 export const kindTitle: Record<Kind, string> = {
   profile: "投资画像",
   rule: "研究规则",
@@ -26,6 +44,7 @@ export function fresh(kind: Kind): Method {
     quote: "",
     enabled: false,
     constraints: null,
+    clauses: [],
   }
 }
 export function matchesMethod(item: Method, term: string) {

@@ -131,7 +131,7 @@ async fn sql_is_bounded_read_only_and_scoped_to_current_connections() {
         .run(Caller::Agent, "sqlite_tables", describe.clone(), "", 0)
         .await
         .unwrap();
-    assert_eq!(tables["rows"].as_array().unwrap().len(), 14);
+    assert_eq!(tables["rows"].as_array().unwrap().len(), 15);
     let cf_schema = tables["rows"]
         .as_array()
         .unwrap()
@@ -890,6 +890,7 @@ async fn pit_views_filter_financials_and_protect_private_tables() {
         "portfolio_holdings",
         "portfolio_cash",
         "portfolio_snapshots",
+        "portfolio_plans",
     ] {
         assert!(
             s.run(

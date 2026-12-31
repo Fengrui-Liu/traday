@@ -7,6 +7,8 @@ export type MatrixFilters = {
   sort: "stance" | "symbol" | "recent"
   onlyReview: boolean
   onlyHeld?: boolean
+  onlyAbandoned?: boolean
+  onlyExited?: boolean
 }
 
 export type MatrixColumn = {
@@ -16,6 +18,7 @@ export type MatrixColumn = {
   latest?: JournalEntry
   stance: Stance
   hasReview: boolean
+  wasHeld?: boolean
 }
 
 export type MatrixModel = {
@@ -27,6 +30,8 @@ export type MatrixModel = {
   totalSymbols: number
   dueCount: number
   heldCount: number
+  abandonedCount: number
+  exitedCount: number
   hasSyncedPortfolio: boolean
 }
 
@@ -47,8 +52,12 @@ export function buildMatrixModel(
 
   const entriesBySymbol = new Map<string, JournalEntry[]>()
   const allDatesSet = new Set<string>()
+  const everHeldSymbols = new Set<string>()
   for (const entry of bundle.entries) {
     allDatesSet.add(entry.sessionDate)
+    if (entry.stance === "holding" || entry.previousStance === "holding") {
+      everHeldSymbols.add(entry.symbol)
+    }
     const list = entriesBySymbol.get(entry.symbol) ?? []
     list.push(entry)
     entriesBySymbol.set(entry.symbol, list)
@@ -73,20 +82,37 @@ export function buildMatrixModel(
 
   const latestBySymbol = new Map<string, JournalEntry>()
   let dueCount = 0
+  const abandonedSymbols = new Set<string>()
+  const exitedSymbols = new Set<string>()
   for (const [sym, list] of entriesBySymbol) {
     list.sort((a, b) => b.sessionDate.localeCompare(a.sessionDate))
     const latest = list[0]
     if (latest) {
       latestBySymbol.set(sym, latest)
       if (hasPendingReview(latest, today)) dueCount += 1
+      if (latest.stance === "abandoned") abandonedSymbols.add(sym)
+      if (everHeldSymbols.has(sym) && !holdingMap.has(sym) && latest.stance !== "holding") {
+        exitedSymbols.add(sym)
+      }
     }
   }
+
+  const symbolPassesScope = (sym: string) => {
+    if (filters.onlyHeld && !holdingMap.has(sym)) return false
+    if (filters.onlyAbandoned && !abandonedSymbols.has(sym)) return false
+    if (filters.onlyExited && !exitedSymbols.has(sym)) return false
+    return true
+  }
+
+  const hasScopeFilter = Boolean(
+    filters.onlyReview || filters.onlyHeld || filters.onlyAbandoned || filters.onlyExited,
+  )
 
   const matchingEntries = bundle.entries.filter((e) => {
     if (filters.fromDate && e.sessionDate < filters.fromDate) return false
     if (filters.toDate && e.sessionDate > filters.toDate) return false
     if (filters.onlyReview && !hasPendingReview(e, today)) return false
-    if (filters.onlyHeld && !holdingMap.has(e.symbol)) return false
+    if (!symbolPassesScope(e.symbol)) return false
     if (!q) return true
     const ticker = tickerMap.get(e.symbol)
     const haystack = [
@@ -114,7 +140,7 @@ export function buildMatrixModel(
     activeSymbols.add(e.symbol)
   }
 
-  if (!q && !filters.onlyReview && !filters.onlyHeld) {
+  if (!q && !hasScopeFilter) {
     for (const d of bundle.days) {
       if (filters.fromDate && d.sessionDate < filters.fromDate) continue
       if (filters.toDate && d.sessionDate > filters.toDate) continue
@@ -123,13 +149,13 @@ export function buildMatrixModel(
     for (const sym of tickerMap.keys()) {
       activeSymbols.add(sym)
     }
-  } else if (filters.onlyHeld && !q && !filters.onlyReview) {
+  } else if (hasScopeFilter && !q && !filters.onlyReview) {
     for (const sym of tickerMap.keys()) {
-      if (holdingMap.has(sym)) activeSymbols.add(sym)
+      if (symbolPassesScope(sym)) activeSymbols.add(sym)
     }
   } else if (q && !filters.onlyReview) {
     for (const [sym, t] of tickerMap) {
-      if (filters.onlyHeld && !holdingMap.has(sym)) continue
+      if (!symbolPassesScope(sym)) continue
       if ((sym + " " + t.companyName + " " + t.nextCatalyst).toLowerCase().includes(q)) {
         activeSymbols.add(sym)
       }
@@ -152,6 +178,7 @@ export function buildMatrixModel(
       latest,
       stance,
       hasReview: latest ? hasPendingReview(latest, today) : false,
+      wasHeld: exitedSymbols.has(sym),
     }
   })
 
@@ -179,6 +206,8 @@ export function buildMatrixModel(
     totalSymbols: tickerMap.size,
     dueCount,
     heldCount,
+    abandonedCount: abandonedSymbols.size,
+    exitedCount: exitedSymbols.size,
     hasSyncedPortfolio: holdingsList.length > 0,
   }
 }

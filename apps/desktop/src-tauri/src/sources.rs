@@ -1,6 +1,7 @@
 mod feed;
 mod finnhub;
 mod fred;
+mod indicators;
 mod mcp;
 mod prices;
 mod stooq;
@@ -189,6 +190,7 @@ fn price_tools() -> Vec<SourceTool> {
             },
         ),
         market(),
+        indicators::indicator_tool(),
     ]
 }
 
@@ -721,6 +723,7 @@ impl Sources {
             tables.insert("portfolio_holdings".into(), "持仓组合".into());
             tables.insert("portfolio_cash".into(), "持仓组合".into());
             tables.insert("portfolio_snapshots".into(), "持仓组合".into());
+            tables.insert("portfolio_plans".into(), "持仓组合".into());
         }
         if !s.config.disabled.contains("fred") {
             tables.insert("macro_series".into(), "FRED".into());

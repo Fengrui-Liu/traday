@@ -1,5 +1,8 @@
 import {
+  createEntityLink,
+  deleteEntityLink,
   fetchJournalQuotes,
+  journalDayHistory,
   journalEntryHistory,
   listJournal,
   saveJournalDay,
@@ -8,6 +11,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   buildMatrixModel,
+  type CreateEntityLinkInput,
   type JournalBundle,
   type JournalDay,
   type JournalEntry,
@@ -27,6 +31,11 @@ export type JournalEntryEditorState = {
   after?: (entry: JournalEntry) => void
 }
 
+export type JournalDayEditorState = {
+  value: JournalDay
+  after?: (day: JournalDay) => void
+}
+
 const JOURNAL_LIVE_REFRESH_MS = 5 * 60 * 1000
 
 export function useJournal(epoch: number, active = true) {
@@ -36,6 +45,7 @@ export function useJournal(epoch: number, active = true) {
     tickers: [],
     holdings: [],
     realizations: {},
+    links: [],
   })
   const [quotes, setQuotes] = useState<Record<string, JournalQuote>>({})
   const [loading, setLoading] = useState(true)
@@ -51,9 +61,11 @@ export function useJournal(epoch: number, active = true) {
     sort: "stance",
     onlyReview: false,
     onlyHeld: false,
+    onlyAbandoned: false,
+    onlyExited: false,
   })
   const [entryEditor, setEntryEditor] = useState<JournalEntryEditorState | null>(null)
-  const [dayEditor, setDayEditor] = useState<JournalDay | null>(null)
+  const [dayEditor, setDayEditor] = useState<JournalDayEditorState | null>(null)
   const quoteRun = useRef(0)
   const lastLiveFetch = useRef<{ key: string; at: number } | null>(null)
   const mounted = useRef(false)
@@ -114,6 +126,24 @@ export function useJournal(epoch: number, active = true) {
         if (shouldFetchLive && lastLiveFetch.current?.key === liveKey) lastLiveFetch.current = null
       })
   }, [symbolsKey, epoch, active, refresh])
+
+  const refreshQuotesNow = useCallback(
+    async (targetSymbols?: string[]) => {
+      const symbols =
+        targetSymbols && targetSymbols.length > 0 ? targetSymbols : symbolsKey.split(",").filter(Boolean)
+      if (!symbols.length) return
+      setBusy(true)
+      try {
+        const next = await fetchJournalQuotes(symbols, epoch, false)
+        setQuotes((old) => ({ ...old, ...next }))
+        lastLiveFetch.current = { key: `${epoch}:${symbolsKey}`, at: Date.now() }
+        await refresh(true)
+      } finally {
+        setBusy(false)
+      }
+    },
+    [epoch, symbolsKey, refresh],
+  )
 
   const matrix = useMemo(() => buildMatrixModel(bundle, filters), [bundle, filters])
 
@@ -187,6 +217,33 @@ export function useJournal(epoch: number, active = true) {
     }
   }
 
+  async function linkEntity(input: CreateEntityLinkInput) {
+    setBusy(true)
+    try {
+      const saved = await createEntityLink(input)
+      setBundle((old) => ({
+        ...old,
+        links: [saved, ...old.links.filter((l) => l.id !== saved.id)],
+      }))
+      return saved
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function unlinkEntity(id: string) {
+    setBusy(true)
+    try {
+      await deleteEntityLink(id)
+      setBundle((old) => ({
+        ...old,
+        links: old.links.filter((l) => l.id !== id),
+      }))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   function openDetail(entry: JournalEntry) {
     setSelectedCell({ symbol: entry.symbol, sessionDate: entry.sessionDate })
     setView({
@@ -212,6 +269,7 @@ export function useJournal(epoch: number, active = true) {
     error,
     busy,
     refresh,
+    refreshQuotesNow,
     matrix,
     view,
     focus,
@@ -227,7 +285,10 @@ export function useJournal(epoch: number, active = true) {
     setDayEditor,
     persistEntry,
     persistDay,
+    linkEntity,
+    unlinkEntity,
     journalEntryHistory,
+    journalDayHistory,
     openDetail,
     openDay,
     backToMatrix,

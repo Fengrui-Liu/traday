@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest"
 import { tagsOf } from "../src/lib/tags"
 import { fresh, matchesMethod, reviewDraft, type Review } from "../src/features/methods/methods"
+import { getStylePresets } from "../src/features/methods/presets"
 
 const example: Review = {
   kind: "experience",
@@ -19,6 +20,7 @@ describe("研究方法", () => {
     expect(value.revision).toBe(0)
     expect(value).not.toHaveProperty("key")
     expect(value.quote).toBe(example.quote)
+    expect(value.clauses).toEqual([])
     const saved = { ...value, revision: 1 }
     expect(reviewDraft([saved], example).original).toEqual(saved)
   })
@@ -44,5 +46,15 @@ describe("研究方法", () => {
     const item = { ...fresh("rule"), title: "营运效率", body: "季度变化", tags, group: "硬件", scope: "MU" }
     expect(matchesMethod(item, "硬件 季度 利润 mu")).toBe(true)
     expect(matchesMethod(item, "行业 现金")).toBe(false)
+  })
+  it("提供 4 套风格预设并包含现金下限与声明式策略条款", () => {
+    const presets = getStylePresets()
+    expect(presets).toHaveLength(4)
+    for (const p of presets) {
+      expect(p.title.length).toBeGreaterThan(0)
+      expect(p.body.length).toBeGreaterThan(0)
+      expect(p.constraints.minCashWeightPct).toBeGreaterThan(0)
+      expect(p.clauses.length).toBeGreaterThan(0)
+    }
   })
 })

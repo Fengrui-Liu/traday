@@ -1,5 +1,12 @@
 import { tr } from "../../lib/i18n"
-import type { Stance, Conviction, EvidenceStatus, JournalEntry } from "./types"
+import type {
+  Stance,
+  Conviction,
+  EvidenceStatus,
+  JournalEntry,
+  LinkRelation,
+  ResearchDirection,
+} from "./types"
 export const stanceLabel: Record<Stance, string> = {
   get holding() {
     return tr("journal.stance.holding")
@@ -31,6 +38,48 @@ export const convictionLabel: Record<Conviction, string> = {
   },
   get low() {
     return tr("journal.conviction.low")
+  },
+}
+
+export const directionLabel: Record<ResearchDirection, string> = {
+  get bullish() {
+    return tr("journal.direction.bullish")
+  },
+  get bearish() {
+    return tr("journal.direction.bearish")
+  },
+  get neutral() {
+    return tr("journal.direction.neutral")
+  },
+  get no_consensus() {
+    return tr("journal.direction.no_consensus")
+  },
+}
+
+export const linkRelationLabel: Record<LinkRelation, string> = {
+  get applies_method() {
+    return tr("links.relation.applies_method")
+  },
+  get ignores_method() {
+    return tr("links.relation.ignores_method")
+  },
+  get supports() {
+    return tr("links.relation.supports")
+  },
+  get refutes() {
+    return tr("links.relation.refutes")
+  },
+  get cites_evidence() {
+    return tr("links.relation.cites_evidence")
+  },
+  get transmits_event() {
+    return tr("links.relation.transmits_event")
+  },
+  get supersedes() {
+    return tr("links.relation.supersedes")
+  },
+  get backs_allocation() {
+    return tr("links.relation.backs_allocation")
   },
 }
 

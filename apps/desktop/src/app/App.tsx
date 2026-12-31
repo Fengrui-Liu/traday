@@ -15,7 +15,7 @@ import { useTranslation } from "react-i18next"
 import { MessageCircle } from "lucide-react"
 import { ThemeProvider, useSystemThemeMode } from "@openuidev/react-ui"
 import { tradayDarkTheme, tradayLightTheme } from "../styles/theme"
-import type { TableInput } from "../lib/ipc"
+import { savePortfolioPlan, type TableInput } from "../lib/ipc"
 import { getResolvedLocale } from "../lib/i18n"
 import type { Setup } from "./workspaceSession"
 import { useBoardSession } from "./useBoardSession"
@@ -29,7 +29,12 @@ import { runtimeCopy } from "../features/settings/runtime"
 import type { BrokerSyncRequest } from "../features/settings/brokerages"
 import { cardsOf, type CardInfo } from "../features/boards/layout"
 import { JournalPage } from "../features/journal/JournalPage"
-import { entryFromNewsStory, groupJournalTickers, proposalToEntry } from "../features/journal"
+import {
+  dayProposalToDay,
+  entryFromNewsStory,
+  groupJournalTickers,
+  proposalToEntry,
+} from "../features/journal"
 import { useJournal } from "../features/journal/useJournal"
 import { useMethods, reviewDraft } from "../features/methods/methods"
 import { MethodsPage } from "../features/methods/MethodsPage"
@@ -341,12 +346,31 @@ export function App({ setup }: { setup: Setup }) {
                 reviewJournal={(value, done, editFirst) => {
                   const draft = proposalToEntry(value, journal.bundle, journal.quotes)
                   const isNew = draft.revision === 0
+                  const attachLinks = async (saved: { id: string; revision: number }) => {
+                    for (const link of value.methodLinks ?? []) {
+                      try {
+                        await journal.linkEntity({
+                          fromKind: "journal_entry",
+                          fromId: saved.id,
+                          fromRev: saved.revision,
+                          toKind: "method",
+                          toId: link.methodId,
+                          toRev: link.methodRevision,
+                          relation: link.relation,
+                          note: link.note ?? "",
+                        })
+                      } catch {
+                        // Keep saved journal entry intact even if a referenced method changed.
+                      }
+                    }
+                  }
                   if (editFirst) {
                     navigate("journal")
                     journal.setEntryEditor({
                       value: draft,
                       isNew,
                       after: (saved) => {
+                        void attachLinks(saved)
                         done(saved)
                         journal.openDetail(saved)
                       },
@@ -355,8 +379,9 @@ export function App({ setup }: { setup: Setup }) {
                   }
                   void journal
                     .persistEntry(draft, false)
-                    .then((saved) => {
+                    .then(async (saved) => {
                       if (!saved) return
+                      await attachLinks(saved)
                       done(saved)
                       notify(
                         t("modals.journalWritten", {
@@ -366,6 +391,33 @@ export function App({ setup }: { setup: Setup }) {
                       )
                     })
                     .catch((e) => notify(String(e)))
+                }}
+                reviewJournalDay={(value, done, editFirst) => {
+                  const draft = dayProposalToDay(value, journal.bundle)
+                  if (editFirst) {
+                    navigate("journal")
+                    journal.setDayEditor({
+                      value: draft,
+                      after: (saved) => {
+                        done(saved)
+                        journal.openDay(saved.sessionDate)
+                      },
+                    })
+                    return
+                  }
+                  void journal
+                    .persistDay(draft)
+                    .then((saved) => {
+                      done(saved)
+                      notify(t("journal.modal.daySaved", { date: saved.sessionDate }))
+                    })
+                    .catch((e) => notify(String(e)))
+                }}
+                confirmPortfolioPlan={async (value, done) => {
+                  const { key: _key, ...proposal } = value
+                  const saved = await savePortfolioPlan(proposal)
+                  done(saved)
+                  notify(t("modals.portfolioPlanSaved", { title: saved.title, rev: saved.revision }))
                 }}
                 methodKind={page === "methods" ? methods.kind : undefined}
                 startThread={startThread}
