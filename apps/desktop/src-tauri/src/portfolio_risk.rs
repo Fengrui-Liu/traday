@@ -7,6 +7,7 @@
 //! - Strict constraints report every violation explicitly and cannot be self-waived by an agent.
 use crate::{
     methods::{ConstraintMode, PortfolioConstraints},
+    sources::Sources,
     tools::i18n_err,
 };
 use schemars::JsonSchema;
@@ -153,7 +154,7 @@ fn aggregate_weights(
 ) -> Result<BTreeMap<String, f64>, String> {
     let mut by_sym: BTreeMap<String, f64> = BTreeMap::new();
     for p in positions {
-        let sym = p.symbol.trim().to_ascii_uppercase();
+        let sym = Sources::canonical_symbol(&p.symbol);
         if sym.is_empty() || !p.weight_pct.is_finite() {
             if strict {
                 return Err("error.portfolioConstraintInvalidWeights".into());
@@ -352,11 +353,40 @@ pub fn calculate_portfolio_risk(
 
     if current.is_empty() {
         report.annualized_volatility_pct = Some(0.0);
-        report
-            .issues
-            .push("No non-cash holdings; portfolio market risk is 0.".into());
+        let mut issues = vec!["No non-cash holdings; portfolio market risk is 0.".to_owned()];
+        if let Some(prev_positions) = previous_positions.filter(|p| !p.is_empty()) {
+            let prev_report =
+                calculate_portfolio_risk(as_of_date, prev_positions, closes, None, None);
+            if prev_report.status == "available" {
+                if let Some(prev_under_current_pct) = prev_report.annualized_volatility_pct {
+                    report.observation_count = prev_report.observation_count;
+                    report.history_start_date = prev_report.history_start_date;
+                    report.history_end_date = prev_report.history_end_date;
+                    report.allocation_effect_pct_point = Some(round(-prev_under_current_pct, 4));
+                    if let Some(prev_vol_pct) = previous_volatility_pct.filter(|v| v.is_finite()) {
+                        report.change_pct_point = Some(round(-prev_vol_pct, 4));
+                        report.market_effect_pct_point =
+                            Some(round(prev_under_current_pct - prev_vol_pct, 4));
+                    } else {
+                        report.previous_annualized_volatility_pct =
+                            Some(round(prev_under_current_pct, 4));
+                        report.change_pct_point = Some(round(-prev_under_current_pct, 4));
+                    }
+                }
+            } else {
+                issues.extend(prev_report.issues);
+            }
+        } else if let Some(prev_vol_pct) = previous_volatility_pct.filter(|v| v.is_finite()) {
+            report.change_pct_point = Some(round(-prev_vol_pct, 4));
+        }
+        report.issues = finish_issues(issues);
         return report;
     }
+
+    let canonical_closes: BTreeMap<String, &BTreeMap<String, f64>> = closes
+        .iter()
+        .map(|(k, v)| (Sources::canonical_symbol(k), v))
+        .collect();
 
     let previous = previous_positions
         .and_then(|p| aggregate_weights(p, false).ok())
@@ -372,8 +402,9 @@ pub fn calculate_portfolio_risk(
     let mut returns_by_sym = BTreeMap::new();
     let mut issues = Vec::new();
     for sym in &all_symbols {
-        let ret = log_returns(closes.get(sym), as_of_date);
-        if !closes.contains_key(sym) {
+        let series = canonical_closes.get(sym).copied();
+        let ret = log_returns(series, as_of_date);
+        if series.is_none() {
             issues.push(format!("{sym}: missing price history."));
         } else if ret.len() < MIN_OBSERVATIONS {
             issues.push(format!(
@@ -519,7 +550,7 @@ pub fn evaluate_constraints(
     let mut target_map: BTreeMap<String, (f64, String)> = BTreeMap::new();
     let mut total_target = cash_target_weight_pct;
     for (raw_sym, weight, rationale) in targets {
-        let sym = raw_sym.trim().to_ascii_uppercase();
+        let sym = Sources::canonical_symbol(raw_sym);
         if sym.is_empty() || !weight.is_finite() || !(0.0..=100.0).contains(weight) {
             return Err("error.portfolioConstraintInvalidWeights".into());
         }
@@ -814,5 +845,41 @@ mod tests {
 
         // Reject targets + cash != 100%.
         assert!(evaluate_constraints(&guidance, &current, &targets, 10.0).is_err());
+    }
+
+    #[test]
+    fn all_cash_target_preserves_previous_risk_comparison_and_canonicalizes_aliases() {
+        let mut closes = BTreeMap::new();
+        closes.insert("BRK-B".into(), synthetic_series(160, 420.0, 0.2, 0.011));
+        closes.insert("NVDA".into(), synthetic_series(160, 120.0, 1.1, 0.028));
+        let as_of = closes["NVDA"].keys().last().unwrap().clone();
+
+        // Alias inputs (`BRK.B`, `NVDA.US`) must match canonical `stock_daily` keys (`BRK-B`, `NVDA`).
+        let prev = vec![
+            PositionWeight {
+                symbol: "BRK.B".into(),
+                weight_pct: 50.0,
+            },
+            PositionWeight {
+                symbol: "NVDA.US".into(),
+                weight_pct: 50.0,
+            },
+        ];
+        let active = calculate_portfolio_risk(&as_of, &prev, &closes, None, None);
+        assert_eq!(active.status, "available");
+        assert_eq!(active.coverage_pct, 100.0);
+        let active_vol = active.annualized_volatility_pct.unwrap();
+        assert!(active_vol > 0.0);
+
+        // Full liquidation to cash must still report previous volatility and negative delta.
+        let cash = calculate_portfolio_risk(&as_of, &[], &closes, Some(&prev), None);
+        assert_eq!(cash.status, "available");
+        assert_eq!(cash.annualized_volatility_pct, Some(0.0));
+        assert_eq!(cash.previous_annualized_volatility_pct, Some(active_vol));
+        assert_eq!(
+            cash.allocation_effect_pct_point,
+            Some(round(-active_vol, 4))
+        );
+        assert_eq!(cash.change_pct_point, Some(round(-active_vol, 4)));
     }
 }

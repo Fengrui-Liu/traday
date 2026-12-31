@@ -3039,6 +3039,45 @@ mod tests {
         assert_eq!(ok_plan["passed"], true);
         assert!(ok_plan["violations"].as_array().unwrap().is_empty());
 
+        // Alias symbol inputs (`NVDA.US`) must match canonical `NVDA` history in `portfolio_risk`.
+        let alias_risk = sources
+            .run(
+                Caller::Agent,
+                "portfolio_risk",
+                json!({
+                    "connection": "portfolio",
+                    "positions": [
+                        {"symbol": "AAPL.US", "weightPct": 60.0},
+                        {"symbol": "NVDA.US", "weightPct": 40.0}
+                    ]
+                }),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias_risk["status"], "available");
+        assert_eq!(alias_risk["coveragePct"], 100.0);
+
+        // Full liquidation to 100% cash preserves before/after volatility comparison.
+        let cash_plan = sources
+            .run(
+                Caller::Agent,
+                "portfolio_rebalance_check",
+                json!({
+                    "connection": "portfolio",
+                    "cashTargetWeightPct": 100.0,
+                    "targetAllocations": []
+                }),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cash_plan["proposedVolatilityPct"], 0.0);
+        assert!(cash_plan["currentVolatilityPct"].as_f64().unwrap() > 0.0);
+        assert!(cash_plan["volatilityDeltaPp"].as_f64().unwrap() < 0.0);
+
         // Add a second account in HKD so aggregate weights across accounts cannot be computed.
         sync_batch(
             &sources.warehouse,
