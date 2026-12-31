@@ -70,15 +70,25 @@ describe("bilingual i18n dictionary and locale switching", () => {
       key: "error.envControlChars",
       params: { field: "ai.setup.modelIdLabel" },
     })
+    const stalePortfolioPayload = JSON.stringify({
+      key: "error.portfolioStaleSnapshot",
+      params: { account: "ibkr:U***5555", asOf: "2026-03-29", latest: "2026-03-30" },
+    })
     syncAppLocale("en")
     expect(localizeIpcMessage(httpStatusPayload)).toBe("Compatible endpoint returned HTTP 502 Bad Gateway.")
     expect(localizeIpcMessage(controlCharsPayload)).toBe(
       "Model ID cannot contain newlines or control characters.",
     )
+    expect(localizeIpcMessage(stalePortfolioPayload)).toBe(
+      "Account ibkr:U***5555 already has a newer portfolio snapshot (2026-03-30); older snapshot 2026-03-29 cannot overwrite current holdings. Undo the newer sync batch first to roll back.",
+    )
     expect(localizeIpcError("error.chatBusy")).toBe("This conversation is already generating a reply.")
     syncAppLocale("zh-CN")
     expect(localizeIpcMessage(httpStatusPayload)).toBe("兼容接口返回 HTTP 502 Bad Gateway")
     expect(localizeIpcMessage(controlCharsPayload)).toBe("模型 ID 不能包含换行或控制字符")
+    expect(localizeIpcMessage(stalePortfolioPayload)).toBe(
+      "账户 ibkr:U***5555 已有更新的持仓快照（2026-03-30），不能用更早的 2026-03-29 覆盖当前持仓；如需回退请先撤销更新的同步批次",
+    )
     expect(localizeIpcError("error.chatBusy")).toBe("这条对话正在生成回复")
 
     const multiWarn = JSON.stringify([

@@ -69,6 +69,8 @@ export const zhCN = {
   "error.portfolioBatchAlreadyUndone": "该持仓同步批次已撤销，无需重复操作",
   "error.portfolioBatchSuperseded": "该账户存在更新的持仓同步记录，无法乱序撤销；请先撤销最新一次同步",
   "error.portfolioBatchSnapshotCorrupt": "持仓同步回滚快照损坏：{{detail}}",
+  "error.portfolioStaleSnapshot":
+    "账户 {{account}} 已有更新的持仓快照（{{latest}}），不能用更早的 {{asOf}} 覆盖当前持仓；如需回退请先撤销更新的同步批次",
   "error.file": "connection.env 不能是符号链接",
   "error.dbBusy": "数据库繁忙，请稍后重试",
   "error.connectionFileOpen": "无法打开连接配置",

@@ -350,7 +350,6 @@ pub struct SyncPortfolioInput {
     #[serde(default)]
     #[schemars(length(max = 24))]
     pub cash_balances: Vec<CashBalanceInput>,
-    #[serde(default)]
     #[schemars(length(max = 500))]
     pub positions: Vec<HoldingInput>,
     #[serde(default)]
@@ -438,7 +437,7 @@ struct PortfolioBatchSnapshot {
 pub fn save_tool_definition() -> ToolSpec {
     ToolSpec::agent::<SyncPortfolioInput>(
         "sync_portfolio",
-        "将从用户券商 MCP 或 Connector 只读获取的真实账户净值、多币种现金和当前持仓（股票/ETF/期权/基金等）标准化写入 Traday 本地持仓仓（portfolio_holdings、portfolio_cash、portfolio_snapshots），自动与上次同步对比新增/清仓/调仓差异，并生成可一键撤销的同步回执。请务必只传入券商返回的真实持仓数据，绝不编造数字，也不传递密码、Cookie 或 Token；若某账号当前全部清仓可传空 positions 数组，数量为 0 的已平仓行会被自动忽略。",
+        "将从用户券商 MCP 或 Connector 只读获取的真实账户净值、多币种现金和当前持仓（股票/ETF/期权/基金等）标准化写入 Traday 本地持仓仓（portfolio_holdings、portfolio_cash、portfolio_snapshots），自动与上次同步对比新增/清仓/调仓差异，并生成可一键撤销的同步回执。请务必只传入券商返回的真实持仓数据，绝不编造数字，也不传递密码、Cookie 或 Token；必须显式传入 positions 数组，若某账号当前全部清仓请显式传空数组 []，数量为 0 的已平仓行会被自动忽略。",
     )
 }
 
@@ -917,43 +916,58 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
     };
 
     // Execute atomic DB update while computing diff against prior account state.
-    let (prior_holdings, previous_latest_snapshot) = warehouse.with(|db| {
-        let tx = db.transaction()?;
-        let prior_holdings = read_account_holdings(&tx, &account_key)?;
-        let prior_cash = read_account_cash(&tx, &account_key)?;
-        let prior_same_day = read_snapshot(&tx, &account_key, &as_of)?;
-        let previous_latest = read_latest_snapshot(&tx, &account_key)?;
+    let (prior_holdings, previous_latest_snapshot) = warehouse.with(
+        |db| -> rusqlite::Result<Result<(Vec<StoredHolding>, Option<StoredSnapshot>)>> {
+            let tx = db.transaction()?;
+            let previous_latest = read_latest_snapshot(&tx, &account_key)?;
+            if let Some(latest) = &previous_latest {
+                if as_of < latest.as_of {
+                    return Ok(Err(json!({
+                        "key": "error.portfolioStaleSnapshot",
+                        "params": {
+                            "account": account_key,
+                            "asOf": as_of,
+                            "latest": latest.as_of
+                        }
+                    })
+                    .to_string()));
+                }
+            }
+            let prior_holdings = read_account_holdings(&tx, &account_key)?;
+            let prior_cash = read_account_cash(&tx, &account_key)?;
+            let prior_same_day = read_snapshot(&tx, &account_key, &as_of)?;
 
-        replace_account_state(&tx, &account_key, &prepared_holdings, &prepared_cash)?;
-        upsert_snapshot(&tx, &snapshot_row)?;
+            replace_account_state(&tx, &account_key, &prepared_holdings, &prepared_cash)?;
+            upsert_snapshot(&tx, &snapshot_row)?;
 
-        let summary = format!(
-            "{account_name} · {as_of} ({} 项持仓)",
-            prepared_holdings.len()
-        );
-        let rollback = serde_json::to_string(&PortfolioBatchSnapshot {
-            written_as_of: as_of.clone(),
-            prior_snapshot: prior_same_day,
-            prior_holdings: prior_holdings.clone(),
-            prior_cash,
-        })
-        .unwrap_or_else(|_| "{}".into());
-        tx.execute(
-            "INSERT INTO _portfolio_batches(batch_id,created_at,account_key,broker,reported_by,summary,snapshot,undone)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
-            params![
-                batch_id,
-                observed_at,
-                account_key,
-                broker,
-                reported_by,
-                summary,
-                rollback
-            ],
-        )?;
-        tx.commit()?;
-        Ok((prior_holdings, previous_latest))
-    })?;
+            let summary = format!(
+                "{account_name} · {as_of} ({} 项持仓)",
+                prepared_holdings.len()
+            );
+            let rollback = serde_json::to_string(&PortfolioBatchSnapshot {
+                written_as_of: as_of.clone(),
+                prior_snapshot: prior_same_day,
+                prior_holdings: prior_holdings.clone(),
+                prior_cash,
+            })
+            .unwrap_or_else(|_| "{}".into());
+            tx.execute(
+                "INSERT INTO _portfolio_batches(batch_id,created_at,account_key,broker,reported_by,summary,snapshot,undone)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
+                params![
+                    batch_id,
+                    observed_at,
+                    account_key,
+                    broker,
+                    reported_by,
+                    summary,
+                    rollback
+                ],
+            )?;
+            tx.commit()?;
+            Ok(Ok((prior_holdings, previous_latest)))
+        },
+    )??;
 
     let is_initial_sync = prior_holdings.is_empty() && previous_latest_snapshot.is_none();
 
@@ -1741,14 +1755,19 @@ mod tests {
             json!({"broker": "ibkr", "positions": [{"symbol": "AAPL", "assetClass": "option", "quantity": 1, "strike": 0.0}]}),
             json!({"broker": "ibkr", "notes": "x".repeat(601), "positions": []}),
             json!({"broker": "ibkr", "accountId": "Bearer secret-token", "positions": []}),
+            // Omitting `positions` must be rejected rather than silently liquidating holdings.
+            json!({"broker": "ibkr", "totalCash": 50_000.0}),
         ] {
             assert!(sync_batch(&w, bad, "codex").is_err());
         }
-        // Verify JSON Schema publishes strict enum + pattern + range constraints for `sync_portfolio`.
+        // Verify JSON Schema publishes strict enum + pattern + range constraints and requires `positions`.
         let schema = save_tool_definition().parameters;
         let text = schema.to_string();
         assert!(text.contains("\"ibkr\"") && text.contains("\"other\""));
         assert!(text.contains("exclusiveMinimum") && text.contains("^[A-Za-z]{3}$"));
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "broker"));
+        assert!(required.iter().any(|v| v == "positions"));
     }
 
     #[test]
@@ -2057,5 +2076,89 @@ mod tests {
 
         assert_eq!(third["diff"]["changedCount"], 0);
         assert_eq!(third["diff"]["unchangedCount"], 1);
+    }
+
+    #[test]
+    fn rejects_stale_as_of_and_missing_positions_without_mutating_state() {
+        let w = Warehouse::temporary();
+
+        let latest = sync_account(
+            &w,
+            "ibkr",
+            "U***5555",
+            "2026-03-30",
+            120_000.0,
+            20_000.0,
+            json!([{"symbol": "NVDA", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0}]),
+        );
+        let latest_batch = latest["batchId"].as_str().unwrap().to_owned();
+
+        // Syncing an older asOf must fail atomically and leave 2026-03-30 holdings/cash intact.
+        let stale_err = sync_batch(
+            &w,
+            json!({
+                "broker": "ibkr",
+                "accountId": "U***5555",
+                "asOf": "2026-03-29",
+                "netLiquidation": 110_000.0,
+                "totalCash": 10_000.0,
+                "positions": [
+                    {"symbol": "AAPL", "quantity": 50, "avgCost": 190.0, "marketPrice": 200.0}
+                ]
+            }),
+            "codex",
+        )
+        .unwrap_err();
+        let err_json: Value = serde_json::from_str(&stale_err).unwrap();
+        assert_eq!(err_json["key"], "error.portfolioStaleSnapshot");
+        assert_eq!(err_json["params"]["asOf"], "2026-03-29");
+        assert_eq!(err_json["params"]["latest"], "2026-03-30");
+
+        // Omitting `positions` on an account with holdings must also fail without clearing holdings.
+        assert!(sync_batch(
+            &w,
+            json!({
+                "broker": "ibkr",
+                "accountId": "U***5555",
+                "asOf": "2026-03-31",
+                "netLiquidation": 125_000.0,
+                "totalCash": 25_000.0
+            }),
+            "codex",
+        )
+        .is_err());
+
+        // Account holdings, cash, and snapshots remain untouched at 2026-03-30.
+        let holdings = query_all_holdings(&w, Some(Broker::Ibkr), Some("U***5555"));
+        assert_eq!(holdings["asOf"], "2026-03-30");
+        assert_eq!(holdings["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(holdings["rows"][0]["symbol"], "NVDA");
+        assert_eq!(holdings["cashBalances"][0]["amount"], 20_000.0);
+
+        let snapshots = query_snapshots(
+            &w,
+            QuerySnapshotsArgs {
+                broker: Some(Broker::Ibkr),
+                account_id: Some("U***5555".into()),
+                limit: 10,
+            },
+            Caller::Agent,
+        )
+        .unwrap();
+        assert_eq!(snapshots["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshots["rows"][0]["as_of"], "2026-03-30");
+
+        // After undoing 2026-03-30, syncing 2026-03-29 succeeds cleanly.
+        assert_eq!(undo_batch(&w, &latest_batch).unwrap()["undone"], true);
+        let backfilled = sync_account(
+            &w,
+            "ibkr",
+            "U***5555",
+            "2026-03-29",
+            110_000.0,
+            10_000.0,
+            json!([{"symbol": "AAPL", "quantity": 50, "avgCost": 190.0, "marketPrice": 200.0}]),
+        );
+        assert_eq!(backfilled["asOf"], "2026-03-29");
     }
 }

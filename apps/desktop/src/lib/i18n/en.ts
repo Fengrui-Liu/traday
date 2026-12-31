@@ -73,6 +73,8 @@ export const en: Record<keyof TranslationDict, string> = {
   "error.portfolioBatchSuperseded":
     "A newer portfolio sync exists for this account; undo the latest sync first.",
   "error.portfolioBatchSnapshotCorrupt": "Portfolio rollback snapshot is corrupted: {{detail}}",
+  "error.portfolioStaleSnapshot":
+    "Account {{account}} already has a newer portfolio snapshot ({{latest}}); older snapshot {{asOf}} cannot overwrite current holdings. Undo the newer sync batch first to roll back.",
   "error.file": "The connection.env file cannot be a symbolic link.",
   "error.dbBusy": "Local database is busy. Please retry.",
   "error.connectionFileOpen": "Cannot open connection.env.",
