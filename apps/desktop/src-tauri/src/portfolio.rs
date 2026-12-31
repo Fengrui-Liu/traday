@@ -655,25 +655,30 @@ fn normalize_symbol(raw: &str) -> Result<String> {
 fn build_position_key(
     symbol: &str,
     asset_class: AssetClass,
+    market: MarketRegion,
+    currency: &str,
     expiry: Option<&str>,
     strike: Option<f64>,
     put_call: Option<PutCall>,
 ) -> String {
     let class = enum_str(asset_class);
+    let market_str = enum_str(market);
     if asset_class == AssetClass::Option {
         let strike_str = strike
             .map(|s| format!("{:.4}", round4(s)))
             .unwrap_or_default();
         format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             symbol,
             class,
+            market_str,
+            currency,
             expiry.unwrap_or(""),
             strike_str,
             put_call.map(enum_str).unwrap_or_default(),
         )
     } else {
-        format!("{symbol}|{class}")
+        format!("{symbol}|{class}|{market_str}|{currency}")
     }
 }
 
@@ -802,6 +807,8 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
         let position_key = build_position_key(
             &symbol,
             pos.asset_class,
+            market,
+            &currency,
             expiry.as_deref(),
             strike,
             pos.put_call,
@@ -2245,5 +2252,103 @@ mod tests {
             json!([{"symbol": "AAPL", "quantity": 50, "avgCost": 190.0, "marketPrice": 200.0}]),
         );
         assert_eq!(backfilled["asOf"], "2026-03-29");
+    }
+
+    #[test]
+    fn distinguishes_dual_listed_positions_by_market_and_currency() {
+        let w = Warehouse::temporary();
+
+        // One IBKR account holding both SAP US ADR (USD) and SAP German ordinary shares (EUR).
+        let first = sync_batch(
+            &w,
+            json!({
+                "broker": "ibkr",
+                "accountId": "U***7777",
+                "baseCurrency": "USD",
+                "asOf": "2026-03-28",
+                "netLiquidation": 50_000.0,
+                "totalCash": 5_000.0,
+                "positions": [
+                    {
+                        "symbol": "SAP",
+                        "assetClass": "equity",
+                        "market": "US",
+                        "currency": "USD",
+                        "quantity": 100.0,
+                        "avgCost": 250.0,
+                        "marketPrice": 260.0
+                    },
+                    {
+                        "symbol": "SAP",
+                        "assetClass": "equity",
+                        "market": "GLOBAL",
+                        "currency": "EUR",
+                        "quantity": 80.0,
+                        "avgCost": 220.0,
+                        "marketPrice": 230.0
+                    }
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+        assert_eq!(first["summary"]["positionsCount"], 2);
+
+        // Changing only the EUR ordinary shares must diff independently without conflating the US ADR.
+        let second = sync_batch(
+            &w,
+            json!({
+                "broker": "ibkr",
+                "accountId": "U***7777",
+                "baseCurrency": "USD",
+                "asOf": "2026-03-29",
+                "netLiquidation": 55_000.0,
+                "totalCash": 5_000.0,
+                "positions": [
+                    {
+                        "symbol": "SAP",
+                        "assetClass": "equity",
+                        "market": "US",
+                        "currency": "USD",
+                        "quantity": 100.0,
+                        "avgCost": 250.0,
+                        "marketPrice": 265.0
+                    },
+                    {
+                        "symbol": "SAP",
+                        "assetClass": "equity",
+                        "market": "GLOBAL",
+                        "currency": "EUR",
+                        "quantity": 95.0,
+                        "avgCost": 222.0,
+                        "marketPrice": 235.0
+                    }
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+        assert_eq!(second["diff"]["changedCount"], 1);
+        assert_eq!(second["diff"]["unchangedCount"], 1);
+        assert_eq!(second["diff"]["changed"][0]["quantityDelta"], 15.0);
+
+        // Duplicate entries for the exact same listing (same symbol, class, market, currency) still fail.
+        let dup_err = sync_batch(
+            &w,
+            json!({
+                "broker": "ibkr",
+                "accountId": "U***7777",
+                "baseCurrency": "USD",
+                "asOf": "2026-03-30",
+                "positions": [
+                    {"symbol": "SAP", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 10.0},
+                    {"symbol": "SAP", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 20.0}
+                ]
+            }),
+            "codex",
+        )
+        .unwrap_err();
+        let dup_json: Value = serde_json::from_str(&dup_err).unwrap();
+        assert_eq!(dup_json["key"], "error.portfolioDuplicatePosition");
     }
 }
