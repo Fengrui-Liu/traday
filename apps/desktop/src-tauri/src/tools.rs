@@ -135,26 +135,91 @@ fn compile_validator(schema: &Value) -> std::result::Result<jsonschema::Validato
     jsonschema::draft7::options()
         .build(schema)
         .or_else(|_| jsonschema::validator_for(schema))
-        .map_err(|e| format!("Invalid tool JSON Schema: {e}"))
+        .map_err(|e| {
+            json!({
+                "key": "error.toolSchemaInvalid",
+                "params": {"detail": e.to_string()}
+            })
+            .to_string()
+        })
+}
+
+fn localize_validation_error(err: &jsonschema::ValidationError<'_>) -> Value {
+    use jsonschema::error::ValidationErrorKind;
+    let raw_path = err.instance_path().to_string();
+    let path = if raw_path.is_empty() {
+        "error.toolValidation.root".to_owned()
+    } else {
+        raw_path.clone()
+    };
+    match err.kind() {
+        ValidationErrorKind::Required { property } => {
+            let prop = property
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| property.to_string());
+            let field = if raw_path.is_empty() {
+                prop
+            } else {
+                format!("{raw_path}/{prop}")
+            };
+            json!({
+                "key": "error.toolValidation.required",
+                "params": {"field": field}
+            })
+        }
+        ValidationErrorKind::AdditionalProperties { unexpected } => json!({
+            "key": "error.toolValidation.additionalProperties",
+            "params": {"fields": unexpected.join(", ")}
+        }),
+        ValidationErrorKind::Enum { .. } => json!({
+            "key": "error.toolValidation.enum",
+            "params": {"path": path}
+        }),
+        ValidationErrorKind::Type { .. } => json!({
+            "key": "error.toolValidation.type",
+            "params": {"path": path}
+        }),
+        ValidationErrorKind::Pattern { .. } => json!({
+            "key": "error.toolValidation.pattern",
+            "params": {"path": path}
+        }),
+        ValidationErrorKind::MinLength { .. } | ValidationErrorKind::MaxLength { .. } => json!({
+            "key": "error.toolValidation.length",
+            "params": {"path": path}
+        }),
+        ValidationErrorKind::Minimum { .. }
+        | ValidationErrorKind::Maximum { .. }
+        | ValidationErrorKind::ExclusiveMinimum { .. }
+        | ValidationErrorKind::ExclusiveMaximum { .. } => json!({
+            "key": "error.toolValidation.range",
+            "params": {"path": path}
+        }),
+        ValidationErrorKind::MinItems { .. } | ValidationErrorKind::MaxItems { .. } => json!({
+            "key": "error.toolValidation.items",
+            "params": {"path": path}
+        }),
+        _ => json!({
+            "key": "error.toolValidation.detail",
+            "params": {"path": path, "detail": err.to_string()}
+        }),
+    }
 }
 
 fn format_validation_errors(validator: &jsonschema::Validator, args: &Value) -> Result<()> {
-    let msgs: Vec<String> = validator
+    let reasons: Vec<Value> = validator
         .iter_errors(args)
         .take(3)
-        .map(|err| {
-            let path = err.instance_path().to_string();
-            if path.is_empty() {
-                err.to_string()
-            } else {
-                format!("{path}: {err}")
-            }
-        })
+        .map(|err| localize_validation_error(&err))
         .collect();
-    if msgs.is_empty() {
+    if reasons.is_empty() {
         Ok(())
     } else {
-        Err(format!("Invalid tool arguments: {}", msgs.join("; ")))
+        Err(json!({
+            "key": "error.toolArgsInvalid",
+            "params": {"detail": reasons}
+        })
+        .to_string())
     }
 }
 
@@ -183,7 +248,13 @@ pub fn parse_validated<T: DeserializeOwned + JsonSchema + 'static>(args: Value) 
         }
     };
     format_validation_errors(&validator, &args)?;
-    serde_json::from_value(args).map_err(|e| format!("Invalid tool arguments: {e}"))
+    serde_json::from_value(args).map_err(|e| {
+        json!({
+            "key": "error.toolArgsInvalid",
+            "params": {"detail": e.to_string()}
+        })
+        .to_string()
+    })
 }
 
 impl SourceTool {
@@ -361,14 +432,14 @@ impl Registry {
         let (source, tool) = self
             .tools_for(caller, online)
             .find(|(_, t)| t.name == name)
-            .ok_or("工具未注册或此调用方未获授权")?;
+            .ok_or("error.toolUnauthorized")?;
         if !args.is_object() || args.to_string().len() > 16_384 {
-            return Err("工具参数必须为长度合理的对象".into());
+            return Err("error.toolArgsObject".into());
         }
         if let Some(s) = source {
             let id = args.as_object_mut().unwrap().remove("connection");
             if id.as_ref().and_then(Value::as_str) != Some(s.id.as_str()) {
-                return Err("连接未授权或与工具不匹配".into());
+                return Err("error.toolConnectionMismatch".into());
             }
         }
         if let Some(validator) = &tool.validator {
@@ -385,7 +456,7 @@ impl Registry {
         sources.access(epoch)?;
         if let Some(s) = source {
             if !result["rows"].is_array() {
-                return Err("数据源未返回行集".into());
+                return Err("error.toolMissingRows".into());
             }
             if !result["columns"].is_array() {
                 result["columns"] = if result["rows"][0].is_object() {
@@ -446,6 +517,27 @@ mod tests {
         assert!(parse_validated::<Sample>(json!({"code": "usd", "limit": 5})).is_err());
         assert!(parse_validated::<Sample>(json!({"code": "USD", "limit": 0})).is_err());
         assert!(parse_validated::<Sample>(json!({"code": "USD", "limit": 11})).is_err());
-        assert!(parse_validated::<Sample>(json!({"code": "USD", "limit": 5, "extra": 1})).is_err());
+        let extra_err = parse_validated::<Sample>(json!({"code": "USD", "limit": 5, "extra": 1}))
+            .err()
+            .unwrap();
+        let extra_json: Value = serde_json::from_str(&extra_err).unwrap();
+        assert_eq!(extra_json["key"], "error.toolArgsInvalid");
+        assert_eq!(
+            extra_json["params"]["detail"][0]["key"],
+            "error.toolValidation.additionalProperties"
+        );
+        let missing_err = parse_validated::<Sample>(json!({"limit": 5}))
+            .err()
+            .unwrap();
+        let missing_json: Value = serde_json::from_str(&missing_err).unwrap();
+        assert_eq!(missing_json["key"], "error.toolArgsInvalid");
+        assert_eq!(
+            missing_json["params"]["detail"][0]["key"],
+            "error.toolValidation.required"
+        );
+        assert_eq!(
+            missing_json["params"]["detail"][0]["params"]["field"],
+            "code"
+        );
     }
 }

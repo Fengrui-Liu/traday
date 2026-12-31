@@ -862,8 +862,8 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
             market: enum_str(market),
             currency,
             quantity: pos.quantity,
-            avg_cost: avg_cost.map(round4),
-            market_price: market_price.map(round4),
+            avg_cost,
+            market_price,
             cost_basis: cost_basis.map(round2),
             market_value: h_market_value.map(round2),
             unrealized_pnl: h_unrealized_pnl.map(round2),
@@ -2129,6 +2129,38 @@ mod tests {
 
         assert_eq!(third["diff"]["changedCount"], 0);
         assert_eq!(third["diff"]["unchangedCount"], 1);
+
+        // Low-priced crypto unit prices (< 0.0001) must also preserve full precision.
+        let micro = sync_batch(
+            &w,
+            json!({
+                "broker": "robinhood",
+                "accountId": "crypto-micro",
+                "asOf": "2026-03-12",
+                "positions": [
+                    {
+                        "symbol": "PEPE",
+                        "name": "Pepe",
+                        "assetClass": "crypto",
+                        "market": "GLOBAL",
+                        "quantity": 1_000_000.0,
+                        "avgCost": 0.000008,
+                        "marketPrice": 0.00001
+                    }
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+        assert_eq!(micro["topHoldings"][0]["avgCost"], 0.000008);
+        assert_eq!(micro["topHoldings"][0]["marketPrice"], 0.00001);
+        assert_eq!(micro["topHoldings"][0]["marketValue"], 10.0);
+
+        let stored_micro = query_all_holdings(&w, Some(Broker::Robinhood), Some("crypto-micro"));
+        assert_eq!(stored_micro["rows"][0]["avg_cost"], 0.000008);
+        assert_eq!(stored_micro["rows"][0]["market_price"], 0.00001);
+        assert_eq!(stored_micro["rows"][0]["cost_basis"], 8.0);
+        assert_eq!(stored_micro["rows"][0]["market_value"], 10.0);
     }
 
     #[test]

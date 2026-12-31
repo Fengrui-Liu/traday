@@ -306,15 +306,15 @@ impl<'a> AgentTools<'a> {
     pub async fn call(&mut self, id: &str, name: &str, args: Value) -> Result<Outcome> {
         self.check()?;
         if self.definitions.is_empty() {
-            return Err("Tools are not allowed during schema design".into());
+            return Err("error.toolsNotAllowedInSchema".into());
         }
         // Codex owns its native turn loop. The HTTP adapter drives its own
         // retries and caps them separately from per-query authorization.
         if self.request.provider == Provider::Http && self.calls.len() >= MAX_HTTP_CALLS {
-            return Err("Data tool call limit reached for this turn; narrow your query".into());
+            return Err("error.toolCallLimit".into());
         }
         if id.is_empty() || id.len() > 512 || !self.calls.insert(id.into()) {
-            return Err("Missing or duplicate model tool call ID".into());
+            return Err("error.toolCallIdInvalid".into());
         }
         let tool_id = format!("{}-tool-{}", self.request.run_id, self.calls.len());
         if name == "traday_present" {

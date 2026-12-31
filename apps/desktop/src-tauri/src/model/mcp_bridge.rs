@@ -150,10 +150,10 @@ impl McpBridge {
     pub(super) async fn start(tools: Value) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|_| "Failed to bind local MCP bridge port")?;
+            .map_err(|_| "error.mcpBridgeInit")?;
         let port = listener
             .local_addr()
-            .map_err(|_| "Failed to inspect local MCP bridge port")?
+            .map_err(|_| "error.mcpBridgeInit")?
             .port();
         let token = format!("{}-{}", Uuid::new_v4(), Uuid::new_v4());
         let slot = Arc::new(StdMutex::new(TurnSlot {

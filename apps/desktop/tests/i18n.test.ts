@@ -123,13 +123,35 @@ describe("bilingual i18n dictionary and locale switching", () => {
       "news.warn.finnhubRateLimited",
       { key: "news.warn.yahooMarketUnavailable", params: { detail: "news.warn.feedTooLarge" } },
     ])
+    const toolValidationPayload = JSON.stringify({
+      key: "error.toolArgsInvalid",
+      params: {
+        detail: [
+          { key: "error.toolValidation.required", params: { field: "positions" } },
+          {
+            key: "error.toolValidation.enum",
+            params: { path: "/positions/0/market" },
+          },
+          {
+            key: "error.toolValidation.type",
+            params: { path: "error.toolValidation.root" },
+          },
+        ],
+      },
+    })
     syncAppLocale("en")
     expect(localizeIpcMessage(multiWarn)).toBe(
       "Finnhub rate limit reached; kept already-fetched items; Yahoo macro news feed is temporarily unavailable (feed response exceeds the 2 MB limit)",
     )
+    expect(localizeIpcMessage(toolValidationPayload)).toBe(
+      "Invalid tool arguments: missing required field positions; /positions/0/market is not an allowed value; arguments has an invalid type",
+    )
     syncAppLocale("zh-CN")
     expect(localizeIpcMessage(multiWarn)).toBe(
       "Finnhub 触发限流，已保留已获取部分；Yahoo 宏观资讯源暂不可用（资讯源响应超过 2 MB 限制）",
+    )
+    expect(localizeIpcMessage(toolValidationPayload)).toBe(
+      "工具参数校验失败：缺少必填字段 positions；/positions/0/market 不在允许的枚举值范围内；请求参数 字段类型无效",
     )
   })
 })

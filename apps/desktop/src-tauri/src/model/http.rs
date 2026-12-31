@@ -750,7 +750,7 @@ mod tests {
             async move { Ok(ok(json!({"role":"assistant","tool_calls":[call]}))) }
         })
         .await;
-        assert!(result.unwrap_err().contains("not allowed"));
+        assert_eq!(result.unwrap_err(), "error.toolsNotAllowedInSchema");
     }
 
     #[tokio::test]

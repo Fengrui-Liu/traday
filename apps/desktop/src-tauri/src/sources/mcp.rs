@@ -263,9 +263,9 @@ async fn open_mcp_client(
     let http = build_client(&url, external, timeout).await?;
     let mut custom_headers = HashMap::new();
     if !auth_header.is_empty() && !auth_value.is_empty() {
-        let name = HeaderName::from_bytes(auth_header.as_bytes())
-            .map_err(|_| "Invalid auth header name")?;
-        let val = HeaderValue::from_str(auth_value).map_err(|_| "Invalid auth credential")?;
+        let name =
+            HeaderName::from_bytes(auth_header.as_bytes()).map_err(|_| "error.authHeader")?;
+        let val = HeaderValue::from_str(auth_value).map_err(|_| "error.auth")?;
         custom_headers.insert(name, val);
     }
     let config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
@@ -275,7 +275,13 @@ async fn open_mcp_client(
     let transport = StreamableHttpClientTransport::with_client(http, config);
     serve_client(TradayMcpClient, transport)
         .await
-        .map_err(|err| format!("Failed to connect to MCP server: {err}"))
+        .map_err(|err| {
+            json!({
+                "key": "error.mcpConnectFailed",
+                "params": {"detail": err.to_string()}
+            })
+            .to_string()
+        })
 }
 
 async fn discover_tools(
@@ -286,7 +292,13 @@ async fn discover_tools(
         .peer()
         .list_all_tools_with_max_pages(3)
         .await
-        .map_err(|err| format!("MCP tools/list failed: {err}"))?
+        .map_err(|err| {
+            json!({
+                "key": "error.mcpListFailed",
+                "params": {"detail": err.to_string()}
+            })
+            .to_string()
+        })?
         .items;
     let mut used = BTreeSet::new();
     let mut specs = Vec::new();
@@ -556,9 +568,14 @@ impl McpSource {
         }
         let call_result = client.call_tool(params).await;
         let _ = client.cancel().await;
-        let result = call_result.map_err(|err| format!("MCP tool call failed: {err}"))?;
-        let result_val =
-            serde_json::to_value(&result).map_err(|_| "Failed to serialize MCP tool result")?;
+        let result = call_result.map_err(|err| {
+            json!({
+                "key": "error.mcpCallFailed",
+                "params": {"detail": err.to_string()}
+            })
+            .to_string()
+        })?;
+        let result_val = serde_json::to_value(&result).map_err(|_| "error.mcpResultSerialize")?;
         let as_of = Utc::now().format("%Y-%m-%d").to_string();
         normalize_mcp_result(result_val, &as_of)
     }

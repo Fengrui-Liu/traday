@@ -1,6 +1,23 @@
 import { invoke as call } from "@tauri-apps/api/core"
 import { tr, en, type TranslationKey } from "../i18n"
 
+function localizeParam(value: unknown): unknown {
+  if (typeof value === "string") {
+    return Object.hasOwn(en, value) ? tr(value as TranslationKey) : value
+  }
+  if (Array.isArray(value)) {
+    const parts = value.map((item) => localizeEntry(item) ?? (typeof item === "string" ? item : null))
+    if (parts.length > 0 && parts.every((p): p is string => p !== null)) {
+      return parts.join(tr("news.warnSep"))
+    }
+    return value
+  }
+  if (value && typeof value === "object") {
+    return localizeEntry(value) ?? value
+  }
+  return value
+}
+
 function localizeEntry(entry: unknown): string | null {
   if (typeof entry === "string") {
     return Object.hasOwn(en, entry) ? tr(entry as TranslationKey) : null
@@ -12,7 +29,7 @@ function localizeEntry(entry: unknown): string | null {
       if (params && typeof params === "object" && !Array.isArray(params)) {
         resolvedParams = {}
         for (const [k, v] of Object.entries(params as Record<string, unknown>)) {
-          resolvedParams[k] = typeof v === "string" && Object.hasOwn(en, v) ? tr(v as TranslationKey) : v
+          resolvedParams[k] = localizeParam(v)
         }
       }
       return tr(key as TranslationKey, resolvedParams)

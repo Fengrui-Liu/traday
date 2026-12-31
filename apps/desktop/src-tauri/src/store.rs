@@ -111,15 +111,15 @@ struct WorkspaceDocument {
 
 fn validate(doc: &Value) -> Result<()> {
     if doc.to_string().len() > 2_000_000 {
-        return Err("看板容量超限".into());
+        return Err("error.workspaceTooLarge".into());
     }
     let parsed: WorkspaceDocument =
-        serde_json::from_value(doc.clone()).map_err(|_| "请检查看板格式与字段类型")?;
+        serde_json::from_value(doc.clone()).map_err(|_| "error.workspaceInvalidFormat")?;
     if parsed.version != 5 {
         return Err("看板格式版本无效".into());
     }
     if parsed.boards.is_empty() || parsed.boards.len() > 32 {
-        return Err("看板容量超限".into());
+        return Err("error.workspaceTooLarge".into());
     }
     let mut ids = HashSet::new();
     for b in &parsed.boards {

@@ -42,7 +42,7 @@ fn find<'a>(items: &'a Value, id: &Value) -> Result<&'a Value> {
     items
         .as_array()
         .and_then(|items| items.iter().find(|x| x["id"].is_string() && x["id"] == *id))
-        .ok_or_else(|| "Dashboard not found; list dashboards again".into())
+        .ok_or_else(|| "error.dashboardNotFound".into())
 }
 
 #[derive(Default)]
@@ -54,18 +54,18 @@ impl Builder {
     pub fn call(&mut self, workspace: &Value, name: &str, args: &Value) -> Result<Value> {
         let boards = workspace["boards"]
             .as_array()
-            .ok_or("Workspace unavailable")?;
+            .ok_or("error.workspaceUnavailable")?;
         let def = upstream()
             .tools
             .iter()
             .find(|d| d.name == name)
-            .ok_or("Unknown dashboard action")?;
+            .ok_or("error.dashboardUnknownAction")?;
         crate::tools::validate_schema(&def.parameters, args)?;
         if args.as_object().is_none_or(|o| {
             o.values()
                 .any(|v| v.as_str().is_some_and(|s| s.trim().is_empty()))
         }) {
-            return Err("Invalid dashboard action arguments".into());
+            return Err("error.dashboardInvalidArgs".into());
         }
         let summary = |b: &Value| json!({"dashboard":b["id"],"title":b["title"],"description":b["description"]});
         if name == LIST {
@@ -83,30 +83,24 @@ impl Builder {
                         let mut result = summary(b);
                         let program = b["program"]["openUI"]
                             .as_str()
-                            .ok_or("Invalid dashboard definition")?;
+                            .ok_or("error.dashboardInvalidDef")?;
                         result["program"] = json!(program);
                         if let Some(scripts) = b["program"].get("scripts") {
                             result["scripts"] = scripts.clone();
                         }
                         result["autoArrange"] = json!(b["autoArrange"].as_bool().unwrap_or(true));
                         if result.to_string().len() > super::agent_tools::MAX_RESULT_BYTES {
-                            return Err(
-                                "Dashboard exceeds turn read limit; reduce board size".into()
-                            );
+                            return Err("error.dashboardTooLarge".into());
                         }
                         self.read.insert(id.to_owned());
                         return Ok(result);
                     }
-                    DELETE if boards.len() <= 1 => {
-                        return Err("At least one dashboard must remain".into())
-                    }
+                    DELETE if boards.len() <= 1 => return Err("error.dashboardKeepOne".into()),
                     DELETE => json!({"op":"delete","dashboard":id,"title":b["title"]}),
                     EDIT if self.read.contains(id) => {
                         json!({"op":"edit","dashboard":id})
                     }
-                    _ => {
-                        return Err("Call `read_dashboard` first to verify the target board".into())
-                    }
+                    _ => return Err("error.dashboardReadFirst".into()),
                 }
             }
         };
@@ -115,7 +109,7 @@ impl Builder {
             .as_ref()
             .is_some_and(|existing| existing != &intent)
         {
-            return Err("Only one dashboard preview action is allowed per turn".into());
+            return Err("error.dashboardOneAction".into());
         }
         self.plan = Some(intent.clone());
         Ok(json!({"pending":intent,"saved":false,"next":match name{
