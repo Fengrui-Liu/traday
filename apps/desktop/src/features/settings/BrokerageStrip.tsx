@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { AlertCircle, Copy, ExternalLink, RotateCw } from "lucide-react"
+import { AlertCircle, Copy, ExternalLink, RefreshCw, RotateCw } from "lucide-react"
 import { openExternalUrl, type BrokerageStatus, type CliBrokerageReport } from "../../lib/ipc"
 import { BrokerMark } from "./BrokerMark"
 import { BrokerageSetupModal } from "./BrokerageSetupModal"
@@ -11,6 +11,7 @@ import {
   protocolLabelFor,
   resolveCliBrokerages,
   summarizeCliBrokerages,
+  type BrokerSyncRequest,
   type ResolvedConfiguredBrokerage,
 } from "./brokerages"
 import { RuntimeMark } from "./RuntimeMark"
@@ -63,6 +64,7 @@ export function BrokerageStrip({
   error,
   onRefresh,
   onOpenCliInstall,
+  onSyncBrokerage,
   notify,
 }: {
   cliId: CliRuntimeId
@@ -73,6 +75,7 @@ export function BrokerageStrip({
   error: string | null
   onRefresh: () => Promise<void>
   onOpenCliInstall: () => void
+  onSyncBrokerage?: (req: BrokerSyncRequest) => void
   notify: (message: string) => void
 }) {
   const { t } = useTranslation()
@@ -123,6 +126,32 @@ export function BrokerageStrip({
       return (
         <button type="button" className="broker-cta-btn" onClick={open}>
           <span>{t("broker.action.viewAuth")}</span>
+        </button>
+      )
+    }
+
+    if (
+      cliInstalled &&
+      onSyncBrokerage &&
+      (detected.status === "connected" || detected.status === "configured")
+    ) {
+      return (
+        <button
+          type="button"
+          className={`broker-pill is-sync is-${detected.status}`}
+          title={t("broker.action.syncPortfolioTitle", { broker: item.displayName, cli: cliTitle })}
+          onClick={() =>
+            onSyncBrokerage({
+              cliId,
+              brokerId: item.brokerId,
+              brokerName: item.displayName,
+              serverName: detected.serverName,
+              connectionType: detected.connectionType,
+            })
+          }
+        >
+          <RefreshCw size={11} aria-hidden="true" />
+          <span>{t("broker.action.syncPortfolio")}</span>
         </button>
       )
     }
@@ -235,6 +264,7 @@ export function BrokerageStrip({
           cliInstalled={cliInstalled}
           onClose={() => setModalTarget(null)}
           onRefresh={onRefresh}
+          onSyncBrokerage={onSyncBrokerage}
           notify={notify}
         />
       )}

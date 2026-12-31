@@ -7,7 +7,7 @@ pub(crate) fn list_tools(sources: State<Arc<sources::Sources>>) -> Value {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SchemaModel {
-    provider: String,
+    provider: model::Provider,
     http_id: Option<String>,
 }
 #[tauri::command]
@@ -21,13 +21,7 @@ pub(crate) async fn connect_table(
     model: Option<SchemaModel>,
 ) -> Result<Value> {
     let designer = if let Some(SchemaModel { provider, http_id }) = model {
-        if !matches!(
-            provider.as_str(),
-            "codex" | "claude" | "antigravity" | "http"
-        ) {
-            return Err("请选择可用的模型".into());
-        }
-        let endpoint = if provider == "http" {
+        let endpoint = if provider == model::Provider::Http {
             Some(connections.select(&dir, http_id.as_deref())?)
         } else {
             None
@@ -86,11 +80,11 @@ pub(crate) async fn query_data(
     epoch: u64,
 ) -> Result<Value> {
     if let Some(script) = script {
-        let id = query_id.ok_or("缺少计算请求标识")?;
+        let id = query_id.ok_or("error.missingQueryId")?;
         let cancel = sources.scripts.register(id)?;
         let result = tokio::select! {
             biased;
-            _=cancel=>Err("本地计算已取消".into()),
+            _=cancel=>Err("error.queryCancelled".into()),
             result=scripts::query(&sources, script, request, &date, epoch)=>result,
         };
         sources.scripts.cancel(id);
@@ -116,4 +110,11 @@ pub(crate) fn undo_financials_batch(
     batch_id: String,
 ) -> Result<Value> {
     crate::financials::undo_batch(&sources.warehouse, &batch_id)
+}
+#[tauri::command]
+pub(crate) fn undo_portfolio_batch(
+    sources: State<Arc<sources::Sources>>,
+    batch_id: String,
+) -> Result<Value> {
+    crate::portfolio::undo_batch(&sources.warehouse, &batch_id)
 }

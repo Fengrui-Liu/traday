@@ -5,7 +5,8 @@
 //! - Strictly read-only: never modifies user CLI configs or triggers installs.
 //! - Never reads, logs, or forwards tokens, API keys, env vars, or auth headers to WebView.
 //! - Filters out non-brokerage MCP servers so only investment / portfolio integrations surface.
-use super::{antigravity, claude, cli, codex, executable as codex_executable, Result};
+use super::{antigravity, claude, cli, codex, Result};
+use codex::executable as codex_executable;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -20,7 +21,39 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const CLAUDE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const LOOPBACK_TIMEOUT: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokerageStatus {
+    Connected,
+    NeedsAuth,
+    Configured,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+pub enum BrokerageConnectionType {
+    Mcp,
+    Connector,
+    Plugin,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokerageDetailKind {
+    ReadyTools,
+    ConnectorAuthorized,
+    ClaudeConnected,
+    OauthRequired,
+    ClaudeAuthRequired,
+    ClaudeFailed,
+    LoopbackOnline,
+    LoopbackOffline,
+    ConfigUnverified,
+    UpstreamError,
+}
+
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CliBrokeragesSnapshot {
     pub checked_at: u64,
@@ -29,7 +62,7 @@ pub struct CliBrokeragesSnapshot {
     pub antigravity: CliBrokerageReport,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CliBrokerageReport {
     pub installed: bool,
@@ -37,28 +70,23 @@ pub struct CliBrokerageReport {
     pub items: Vec<DetectedBrokerage>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
 pub struct DetectedBrokerage {
     pub broker_id: String,
     pub server_name: String,
-    /// "mcp" | "connector" | "plugin"
-    pub connection_type: &'static str,
-    /// "connected" | "needs_auth" | "configured" | "error"
-    pub status: &'static str,
+    pub connection_type: BrokerageConnectionType,
+    pub status: BrokerageStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_count: Option<usize>,
-    /// Language-neutral status reason key for frontend i18n formatting:
-    /// "ready_tools" | "connector_authorized" | "claude_connected" |
-    /// "oauth_required" | "claude_auth_required" | "claude_failed" |
-    /// "loopback_online" | "loopback_offline" | "config_unverified" | "upstream_error"
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail_kind: Option<&'static str>,
+    pub detail_kind: Option<BrokerageDetailKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport_hint: Option<String>,
-    /// Raw upstream error text when detail_kind == Some("upstream_error").
+    /// Raw upstream error text when detail_kind == Some(BrokerageDetailKind::UpstreamError).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,8 +99,8 @@ impl DetectedBrokerage {
     fn new(
         broker_id: String,
         server_name: String,
-        connection_type: &'static str,
-        status: &'static str,
+        connection_type: BrokerageConnectionType,
+        status: BrokerageStatus,
     ) -> Self {
         Self {
             broker_id,
@@ -282,107 +310,42 @@ fn sanitize_command_display(cmd: &str, args: &[String]) -> String {
     }
 }
 
-fn strip_toml_quotes(val: &str) -> String {
-    let t = val.trim();
-    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
-    {
-        t[1..t.len() - 1].to_owned()
-    } else {
-        t.to_owned()
-    }
+#[derive(serde::Deserialize, Default)]
+struct CodexTomlConfig {
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, CodexTomlMcpServer>,
 }
 
-fn parse_toml_string_array(val: &str) -> Vec<String> {
-    let trimmed = val.trim();
-    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Vec::new();
-    };
-    inner
-        .split(',')
-        .map(strip_toml_quotes)
-        .filter(|s| !s.is_empty())
-        .collect()
+fn default_true() -> bool {
+    true
 }
 
-struct TomlMcpDraft {
+#[derive(serde::Deserialize)]
+struct CodexTomlMcpServer {
     url: Option<String>,
     command: Option<String>,
+    #[serde(default)]
     args: Vec<String>,
+    #[serde(default = "default_true")]
     enabled: bool,
 }
 
-/// Lightweight zero-dependency TOML scanner for `[mcp_servers.<name>]` sections in
-/// `~/.codex/config.toml`. Deliberately skips `[mcp_servers.<name>.env]` / headers
-/// sub-tables so secret values are never even parsed.
+/// Parses `[mcp_servers.<name>]` tables from `~/.codex/config.toml` via the `toml` crate.
+/// Secret sub-tables (`env`, `http_headers`, `bearer_token_env_var`) are intentionally omitted
+/// from the schema so secret values are discarded during deserialization.
 fn parse_codex_toml_mcp_servers(raw: &str) -> Vec<LocalMcpEntry> {
-    let mut entries: BTreeMap<String, TomlMcpDraft> = BTreeMap::new();
-    let mut current: Option<String> = None;
-
-    for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let h = header.trim();
-            if let Some(rest) = h.strip_prefix("mcp_servers.") {
-                // Only capture direct `[mcp_servers.<name>]` or `[mcp_servers."<name>"]`;
-                // ignore nested `.env`, `.http_headers`, etc.
-                let parsed_name = if let Some(quoted) = rest.strip_prefix('"') {
-                    quoted
-                        .strip_suffix('"')
-                        .filter(|s| !s.contains('"'))
-                        .map(str::to_owned)
-                } else if !rest.contains('.') {
-                    Some(rest.trim().to_owned())
-                } else {
-                    None
-                };
-                if let Some(name) = parsed_name.filter(|s| !s.is_empty()) {
-                    entries.entry(name.clone()).or_insert_with(|| TomlMcpDraft {
-                        url: None,
-                        command: None,
-                        args: Vec::new(),
-                        enabled: true,
-                    });
-                    current = Some(name);
-                } else {
-                    current = None;
-                }
-            } else {
-                current = None;
-            }
-            continue;
-        }
-        let Some(ref name) = current else {
-            continue;
-        };
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        // Strip inline comments outside quotes conservatively for simple values.
-        let val = v.trim();
-        let entry = entries.get_mut(name).unwrap();
-        match key {
-            "url" => entry.url = Some(strip_toml_quotes(val)),
-            "command" => entry.command = Some(strip_toml_quotes(val)),
-            "args" => entry.args = parse_toml_string_array(val),
-            "enabled" if val.starts_with("false") => entry.enabled = false,
-            _ => {}
-        }
-    }
-
-    entries
+    let Ok(cfg) = toml::from_str::<CodexTomlConfig>(raw) else {
+        return Vec::new();
+    };
+    cfg.mcp_servers
         .into_iter()
-        .filter(|(_, draft)| draft.enabled)
-        .map(|(name, draft)| {
+        .filter(|(_, srv)| srv.enabled)
+        .map(|(name, srv)| {
             LocalMcpEntry::from_transport(
                 name,
-                draft.url.as_deref(),
-                draft.command.as_deref(),
-                &draft.args,
+                srv.url.as_deref(),
+                srv.command.as_deref(),
+                &srv.args,
             )
         })
         .collect()
@@ -405,29 +368,31 @@ fn classify_rpc_status(
     upstream_err: Option<&str>,
     tool_count: Option<usize>,
     always_connected_when_no_error: bool,
-) -> (&'static str, Option<&'static str>, Option<String>) {
+) -> (BrokerageStatus, Option<BrokerageDetailKind>, Option<String>) {
+    use BrokerageDetailKind::*;
+    use BrokerageStatus::*;
     let needs_auth = auth_lower.contains("not_logged_in")
         || auth_lower.contains("notloggedin")
         || auth_lower.contains("needs_auth")
         || auth_lower.contains("unauthenticated");
     if needs_auth {
-        return ("needs_auth", Some("oauth_required"), None);
+        return (NeedsAuth, Some(OauthRequired), None);
     }
     if let Some(err) = upstream_err {
         return (
-            "error",
-            Some("upstream_error"),
+            Error,
+            Some(UpstreamError),
             Some(err.chars().take(120).collect()),
         );
     }
     let has_tools = tool_count.is_some_and(|c| c > 0);
     if always_connected_when_no_error {
         return (
-            "connected",
+            Connected,
             Some(if has_tools {
-                "ready_tools"
+                ReadyTools
             } else {
-                "connector_authorized"
+                ConnectorAuthorized
             }),
             None,
         );
@@ -438,9 +403,9 @@ fn classify_rpc_status(
             "oauth" | "bearertoken" | "bearer_token" | "unsupported"
         )
     {
-        return ("connected", has_tools.then_some("ready_tools"), None);
+        return (Connected, has_tools.then_some(ReadyTools), None);
     }
-    ("configured", Some("config_unverified"), None)
+    (Configured, Some(ConfigUnverified), None)
 }
 
 fn parse_codex_rpc_brokerages(
@@ -489,7 +454,12 @@ fn parse_codex_rpc_brokerages(
                     let tool_count = (count > 0).then_some(count);
                     let (status, detail_kind, detail) =
                         classify_rpc_status(&auth_lower, upstream_err, tool_count, true);
-                    let mut item = DetectedBrokerage::new(broker_id, ns, "connector", status);
+                    let mut item = DetectedBrokerage::new(
+                        broker_id,
+                        ns,
+                        BrokerageConnectionType::Connector,
+                        status,
+                    );
                     item.tool_count = tool_count;
                     item.detail_kind = detail_kind;
                     item.detail = detail;
@@ -507,7 +477,12 @@ fn parse_codex_rpc_brokerages(
             let (status, detail_kind, detail) =
                 classify_rpc_status(&auth_lower, upstream_err, tool_count, false);
             seen.insert((broker_id.clone(), name.to_owned()));
-            let mut item = DetectedBrokerage::new(broker_id, name.to_owned(), "mcp", status);
+            let mut item = DetectedBrokerage::new(
+                broker_id,
+                name.to_owned(),
+                BrokerageConnectionType::Mcp,
+                status,
+            );
             item.tool_count = tool_count;
             item.detail_kind = detail_kind;
             item.detail = detail;
@@ -540,9 +515,13 @@ fn parse_codex_rpc_brokerages(
             {
                 continue;
             }
-            let mut item =
-                DetectedBrokerage::new(broker_id, name.to_owned(), "connector", "connected");
-            item.detail_kind = Some("connector_authorized");
+            let mut item = DetectedBrokerage::new(
+                broker_id,
+                name.to_owned(),
+                BrokerageConnectionType::Connector,
+                BrokerageStatus::Connected,
+            );
+            item.detail_kind = Some(BrokerageDetailKind::ConnectorAuthorized);
             item.auth_url = safe_https_url(
                 app["installUrl"]
                     .as_str()
@@ -556,7 +535,7 @@ fn parse_codex_rpc_brokerages(
 
 async fn merge_config_entries(
     items: &mut Vec<DetectedBrokerage>,
-    entries: Vec<(LocalMcpEntry, &'static str)>,
+    entries: Vec<(LocalMcpEntry, BrokerageConnectionType)>,
 ) {
     for (entry, connection_type) in entries {
         let Some(broker_id) = classify_brokerage(&entry.name, &entry.transport_hint) else {
@@ -628,7 +607,10 @@ async fn detect_codex(home: Option<&Path>) -> CliBrokerageReport {
 
     merge_config_entries(
         &mut items,
-        config_entries.into_iter().map(|e| (e, "mcp")).collect(),
+        config_entries
+            .into_iter()
+            .map(|e| (e, BrokerageConnectionType::Mcp))
+            .collect(),
     )
     .await;
 
@@ -721,6 +703,8 @@ fn parse_claude_mcp_list(stdout: &str) -> Vec<DetectedBrokerage> {
         let Some(broker_id) = classify_brokerage(server_name, target_part) else {
             continue;
         };
+        use BrokerageDetailKind::*;
+        use BrokerageStatus::*;
         let lower_status = status_part.to_ascii_lowercase();
         let (status, detail_kind, login_command) = if lower_status.contains("need")
             && lower_status.contains("auth")
@@ -729,18 +713,23 @@ fn parse_claude_mcp_list(stdout: &str) -> Vec<DetectedBrokerage> {
         {
             let cmd =
                 safe_cli_identifier(server_name).then(|| format!("claude mcp login {server_name}"));
-            ("needs_auth", Some("claude_auth_required"), cmd)
+            (NeedsAuth, Some(ClaudeAuthRequired), cmd)
         } else if lower_status.contains("connected") || status_part.contains('✓') {
-            ("connected", Some("claude_connected"), None)
+            (Connected, Some(ClaudeConnected), None)
         } else if lower_status.contains("fail")
             || lower_status.contains("error")
             || status_part.contains('✗')
         {
-            ("error", Some("claude_failed"), None)
+            (Error, Some(ClaudeFailed), None)
         } else {
-            ("configured", Some("config_unverified"), None)
+            (Configured, Some(ConfigUnverified), None)
         };
-        let mut item = DetectedBrokerage::new(broker_id, server_name.to_owned(), "mcp", status);
+        let mut item = DetectedBrokerage::new(
+            broker_id,
+            server_name.to_owned(),
+            BrokerageConnectionType::Mcp,
+            status,
+        );
         item.detail_kind = detail_kind;
         item.login_command = login_command;
         out.push(item);
@@ -775,7 +764,10 @@ async fn detect_claude(home: Option<&Path>) -> CliBrokerageReport {
 
     merge_config_entries(
         &mut items,
-        config_entries.into_iter().map(|e| (e, "mcp")).collect(),
+        config_entries
+            .into_iter()
+            .map(|e| (e, BrokerageConnectionType::Mcp))
+            .collect(),
     )
     .await;
 
@@ -792,7 +784,9 @@ async fn detect_claude(home: Option<&Path>) -> CliBrokerageReport {
     }
 }
 
-fn read_antigravity_config_entries(home: Option<&Path>) -> Vec<(LocalMcpEntry, &'static str)> {
+fn read_antigravity_config_entries(
+    home: Option<&Path>,
+) -> Vec<(LocalMcpEntry, BrokerageConnectionType)> {
     let Some(h) = home else {
         return Vec::new();
     };
@@ -804,7 +798,7 @@ fn read_antigravity_config_entries(home: Option<&Path>) -> Vec<(LocalMcpEntry, &
         }
     }
     for e in direct {
-        out.push((e, "mcp"));
+        out.push((e, BrokerageConnectionType::Mcp));
     }
 
     let plugins_dir = h.join(".gemini/config/plugins");
@@ -823,7 +817,7 @@ fn read_antigravity_config_entries(home: Option<&Path>) -> Vec<(LocalMcpEntry, &
                     let mut plugin_mcps = Vec::new();
                     collect_json_mcp_servers(&v["mcpServers"], &mut plugin_mcps);
                     for e in plugin_mcps {
-                        out.push((e, "plugin"));
+                        out.push((e, BrokerageConnectionType::Plugin));
                     }
                 }
             }
@@ -835,20 +829,24 @@ fn read_antigravity_config_entries(home: Option<&Path>) -> Vec<(LocalMcpEntry, &
 async fn probe_loopback_or_configured(
     entry: &LocalMcpEntry,
 ) -> (
-    &'static str,
-    Option<&'static str>,
+    BrokerageStatus,
+    Option<BrokerageDetailKind>,
     Option<u16>,
     Option<String>,
 ) {
+    use BrokerageDetailKind::*;
+    use BrokerageStatus::*;
     let hint = (!entry.transport_hint.is_empty()).then(|| entry.transport_hint.clone());
     if let Some(port) = entry.loopback_port {
         let addr = format!("127.0.0.1:{port}");
-        match tokio::time::timeout(LOOPBACK_TIMEOUT, tokio::net::TcpStream::connect(&addr)).await {
-            Ok(Ok(_)) => return ("connected", Some("loopback_online"), Some(port), hint),
-            _ => return ("error", Some("loopback_offline"), Some(port), hint),
-        }
+        return match tokio::time::timeout(LOOPBACK_TIMEOUT, tokio::net::TcpStream::connect(&addr))
+            .await
+        {
+            Ok(Ok(_)) => (Connected, Some(LoopbackOnline), Some(port), hint),
+            _ => (Error, Some(LoopbackOffline), Some(port), hint),
+        };
     }
-    ("configured", Some("config_unverified"), None, hint)
+    (Configured, Some(ConfigUnverified), None, hint)
 }
 
 async fn detect_antigravity(home: Option<&Path>) -> CliBrokerageReport {
@@ -914,13 +912,17 @@ model = "gpt-5"
 
 [mcp_servers.ibkr]
 command = "uvx"
-args = ["ibkr-mcp-server"]
+args = [
+  "--from",
+  "ibkr-mcp-server", # inline comment
+  "ibkr-mcp",
+]
 
 [mcp_servers.ibkr.env]
 IBKR_PASSWORD = "super-secret-value"
 
 [mcp_servers."futu-opend"]
-url = "http://127.0.0.1:8787/mcp"
+url = "http://127.0.0.1:8787/mcp" # loopback MCP
 
 [mcp_servers.disabled_broker]
 url = "https://alpaca.markets/mcp"
@@ -971,19 +973,19 @@ url = "https://api.githubcopilot.com/mcp/"
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].broker_id, "ibkr");
         assert_eq!(items[0].server_name, "interactive_brokers_ibkr");
-        assert_eq!(items[0].connection_type, "connector");
-        assert_eq!(items[0].status, "connected");
+        assert_eq!(items[0].connection_type, BrokerageConnectionType::Connector);
+        assert_eq!(items[0].status, BrokerageStatus::Connected);
         assert_eq!(items[0].tool_count, Some(3));
-        assert_eq!(items[0].detail_kind, Some("ready_tools"));
+        assert_eq!(items[0].detail_kind, Some(BrokerageDetailKind::ReadyTools));
 
         assert_eq!(items[1].broker_id, "futu");
-        assert_eq!(items[1].connection_type, "mcp");
-        assert_eq!(items[1].status, "connected");
+        assert_eq!(items[1].connection_type, BrokerageConnectionType::Mcp);
+        assert_eq!(items[1].status, BrokerageStatus::Connected);
         assert_eq!(items[1].tool_count, Some(2));
 
         assert_eq!(items[2].broker_id, "alpaca");
-        assert_eq!(items[2].connection_type, "connector");
-        assert_eq!(items[2].status, "connected");
+        assert_eq!(items[2].connection_type, BrokerageConnectionType::Connector);
+        assert_eq!(items[2].status, BrokerageStatus::Connected);
         assert_eq!(
             items[2].auth_url.as_deref(),
             Some("https://chatgpt.com/apps/alpaca")
@@ -1001,15 +1003,15 @@ github: https://api.githubcopilot.com/mcp/ - ✓ Connected\n";
         let items = parse_claude_mcp_list(sample);
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].broker_id, "ibkr");
-        assert_eq!(items[0].status, "connected");
+        assert_eq!(items[0].status, BrokerageStatus::Connected);
         assert_eq!(items[1].broker_id, "longbridge");
-        assert_eq!(items[1].status, "needs_auth");
+        assert_eq!(items[1].status, BrokerageStatus::NeedsAuth);
         assert_eq!(
             items[1].login_command.as_deref(),
             Some("claude mcp login longbridge")
         );
         assert_eq!(items[2].broker_id, "futu");
-        assert_eq!(items[2].status, "error");
+        assert_eq!(items[2].status, BrokerageStatus::Error);
     }
 
     #[tokio::test]

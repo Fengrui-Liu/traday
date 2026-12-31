@@ -30,6 +30,39 @@ pub(crate) struct Bar {
     pub close: f64,
     pub volume: Option<i64>,
 }
+
+impl Bar {
+    /// Builds a sanitized OHLCV bar: requires a positive finite `close`, filters non-positive
+    /// prices, clears inverted `high < low` pairs, and discards negative volumes.
+    pub(crate) fn sanitized(
+        open: Option<f64>,
+        high: Option<f64>,
+        low: Option<f64>,
+        close: f64,
+        volume: Option<i64>,
+    ) -> Option<Self> {
+        if !close.is_finite() || close <= 0.0 {
+            return None;
+        }
+        let pos = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0);
+        let open = pos(open);
+        let (mut high, mut low) = (pos(high), pos(low));
+        if let (Some(h), Some(l)) = (high, low) {
+            if h < l {
+                high = None;
+                low = None;
+            }
+        }
+        let volume = volume.filter(|v| *v >= 0);
+        Some(Self {
+            open,
+            high,
+            low,
+            close,
+            volume,
+        })
+    }
+}
 type History = BTreeMap<String, Bar>;
 type CacheEntry = (Instant, Arc<OnceCell<Result<History>>>);
 const SYMBOLS: [&str; 4] = ["MU", "NVDA", "AMD", "SPY"];
@@ -185,6 +218,7 @@ impl Config {
             yahoo_finance(if yahoo_enabled { price_tools() } else { vec![] }),
             crate::sec::source(),
             crate::financials::source(),
+            crate::portfolio::source(),
             fred::source(),
             treasury::source(),
             finnhub::source(),
@@ -312,6 +346,11 @@ impl Sources {
         self.news = news;
         self
     }
+    pub(crate) fn finnhub_configured(&self) -> bool {
+        self.news
+            .resolve_finnhub_key(&self.connection_dir)
+            .is_some()
+    }
     pub fn catalog(&self) -> Value {
         let session = self.session.lock().unwrap();
         let mut available = session.available.clone();
@@ -339,6 +378,10 @@ impl Sources {
             return Err("数据授权已变化，请重新查询".into());
         }
         Ok((s.registry.clone(), s.online))
+    }
+    pub fn tool_specs(&self, caller: Caller, epoch: u64) -> Result<Vec<crate::tools::ToolSpec>> {
+        let (registry, online) = self.active(epoch)?;
+        Ok(registry.tool_specs(caller, online))
     }
     pub fn descriptors(&self, caller: Caller, epoch: u64) -> Result<Value> {
         let (registry, online) = self.active(epoch)?;
@@ -555,7 +598,14 @@ impl Sources {
             if !custom
                 && !matches!(
                     id.as_str(),
-                    "yahoo" | "sec" | "fred" | "treasury" | "finnhub" | "stooq" | "financials"
+                    "yahoo"
+                        | "sec"
+                        | "fred"
+                        | "treasury"
+                        | "finnhub"
+                        | "stooq"
+                        | "financials"
+                        | "portfolio"
                 )
             {
                 return Err("找不到数据连接".into());
@@ -658,6 +708,11 @@ impl Sources {
         if !s.config.disabled.contains("financials") {
             tables.insert("company_financials".into(), "公司财报库".into());
             tables.insert("company_financial_metrics".into(), "公司财报库".into());
+        }
+        if !s.config.disabled.contains("portfolio") {
+            tables.insert("portfolio_holdings".into(), "持仓组合".into());
+            tables.insert("portfolio_cash".into(), "持仓组合".into());
+            tables.insert("portfolio_snapshots".into(), "持仓组合".into());
         }
         if !s.config.disabled.contains("fred") {
             tables.insert("macro_series".into(), "FRED".into());
@@ -917,17 +972,11 @@ fn parse_yahoo(symbol: &str, data: &Value, now: chrono::DateTime<Utc>) -> Result
     let highs = quote["high"].as_array();
     let lows = quote["low"].as_array();
     let volumes = quote["volume"].as_array();
-    let pos = |arr: Option<&Vec<Value>>, idx: usize| {
-        arr.and_then(|a| a.get(idx))
-            .and_then(Value::as_f64)
-            .filter(|x| x.is_finite() && *x > 0.0)
-    };
+    let raw_f64 =
+        |arr: Option<&Vec<Value>>, idx: usize| arr.and_then(|a| a.get(idx)).and_then(Value::as_f64);
     let mut prices = History::new();
     for (idx, (stamp, close)) in timestamps.iter().zip(closes).enumerate() {
-        if let (Some(time), Some(close_v)) = (
-            stamp.as_i64(),
-            close.as_f64().filter(|x| x.is_finite() && *x > 0.0),
-        ) {
+        if let (Some(time), Some(close_v)) = (stamp.as_i64(), close.as_f64()) {
             if let Some(day) = chrono::DateTime::from_timestamp(time, 0) {
                 if day > now
                     || (day.date_naive() == now.date_naive()
@@ -937,35 +986,22 @@ fn parse_yahoo(symbol: &str, data: &Value, now: chrono::DateTime<Utc>) -> Result
                 {
                     continue;
                 }
-                let open = pos(opens, idx);
-                let mut high = pos(highs, idx);
-                let mut low = pos(lows, idx);
-                if let (Some(h), Some(l)) = (high, low) {
-                    if h < l {
-                        high = None;
-                        low = None;
-                    }
-                }
-                let volume = volumes
-                    .and_then(|a| a.get(idx))
-                    .and_then(|v| {
-                        v.as_i64().or_else(|| {
-                            v.as_f64()
-                                .filter(|f| f.is_finite() && *f >= 0.0)
-                                .map(|f| f.round() as i64)
-                        })
+                let volume = volumes.and_then(|a| a.get(idx)).and_then(|v| {
+                    v.as_i64().or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .map(|f| f.round() as i64)
                     })
-                    .filter(|v| *v >= 0);
-                prices.insert(
-                    day.date_naive().to_string(),
-                    Bar {
-                        open,
-                        high,
-                        low,
-                        close: close_v,
-                        volume,
-                    },
-                );
+                });
+                if let Some(bar) = Bar::sanitized(
+                    raw_f64(opens, idx),
+                    raw_f64(highs, idx),
+                    raw_f64(lows, idx),
+                    close_v,
+                    volume,
+                ) {
+                    prices.insert(day.date_naive().to_string(), bar);
+                }
             }
         }
     }

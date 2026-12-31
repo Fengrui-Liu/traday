@@ -1,5 +1,14 @@
 import { remoteHistory } from "../../lib/ipc/assistant"
-import { useContext, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react"
 import { useTranslation } from "react-i18next"
 import { createPortal } from "react-dom"
 import { AgentInterface, Button, IconButton, ToolLabelsProvider, useLayoutContext } from "@openuidev/react-ui"
@@ -19,9 +28,10 @@ import {
 } from "lucide-react"
 import brandMark from "../../../../../assets/brand/brand-mark-small.svg"
 import { ChatContext, artifactRenderers, assistantComponents, type ChatProps } from "./ArtifactCards"
+import { ComposerTools, type StagedImage } from "./ComposerTools"
+import { LiveStreamPortal, ThreadUsageBadge, TradayToolCallTimeline } from "./LiveStreamView"
 import { createChatLLM, type Run } from "./llm"
-import { SaveMessages, sessionChatStorage } from "./ChatStorage"
-import { kindTitle } from "../methods/methods"
+import { SaveMessages, createRetryAttachmentStore, sessionChatStorage } from "./ChatStorage"
 import { DataContext } from "../boards/Surface"
 
 const markStyle = { "--assistant-mark": `url("${brandMark}")` } as CSSProperties
@@ -94,6 +104,46 @@ export function Chat(props: ChatProps) {
   const httpId = provider === "http" ? props.config.providers.http?.id : undefined
   const scope = [provider, httpId, data.catalog.epoch, data.date, prefs.useMethods].join("-")
   const resolved = useMemo(() => new Map<string, string>(), [scope])
+  const retryAttachments = useMemo(() => createRetryAttachmentStore(), [scope])
+  const [attachments, setAttachments] = useState<StagedImage[]>([])
+  const attachmentsRef = useRef<StagedImage[]>(attachments)
+  attachmentsRef.current = attachments
+  useEffect(() => {
+    setAttachments([])
+  }, [scope])
+  const handleAddAttachments = useCallback((items: StagedImage[]) => {
+    setAttachments((prev) => [...prev, ...items])
+  }, [])
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setAttachments((prev) => prev.filter((item) => item.id !== id))
+  }, [])
+  const consumeAttachments = useCallback(
+    (threadKey: string, prompt: string) =>
+      retryAttachments.consumeForSend(threadKey, prompt, () => {
+        const currentImages = attachmentsRef.current
+        if (currentImages.length === 0) return []
+        attachmentsRef.current = []
+        setAttachments([])
+        return currentImages.map(({ mimeType, data: payload, name }) => ({
+          mimeType,
+          data: payload,
+          name,
+        }))
+      }),
+    [retryAttachments],
+  )
+  const onTurnFinished = useCallback(
+    (threadKey: string) => {
+      retryAttachments.clearThread(threadKey)
+    },
+    [retryAttachments],
+  )
+  const prepareRetryAttachments = useCallback(
+    (threadKey: string, prompt: string) => {
+      retryAttachments.armRetry(threadKey, prompt)
+    },
+    [retryAttachments],
+  )
   const store = useMemo(
     () =>
       sessionChatStorage(
@@ -249,6 +299,10 @@ export function Chat(props: ChatProps) {
       "company_financials",
       "save_company_financials",
       "render_financials_receipt",
+      "portfolio_holdings",
+      "portfolio_snapshots",
+      "sync_portfolio",
+      "render_portfolio_receipt",
       "macro_series",
       "macro_snapshot",
       "treasury_data",
@@ -267,6 +321,9 @@ export function Chat(props: ChatProps) {
       "delete_dashboard",
       "render_component",
       "client_approval",
+      "shell_command",
+      "file_change",
+      "external_mcp",
     ] as const
     const titles: Record<string, string> = {}
     for (const key of toolKeys) titles[key] = t(`chat.tool.${key}`)
@@ -294,6 +351,8 @@ export function Chat(props: ChatProps) {
     viewingBoard: props.viewingBoard,
     journalFocus: props.journalFocus,
     quotedNews: props.quotedNews,
+    consumeAttachments,
+    onTurnFinished,
     workspace: props.workspace,
     savedWorkspace: props.savedWorkspace,
     draft: props.draft,
@@ -305,6 +364,10 @@ export function Chat(props: ChatProps) {
   const current = useMemo(() => ({ current: run }), [scope])
   current.current = run
   const adapter = useMemo(() => createChatLLM(() => current.current), [current])
+  const chatComponents = useMemo(
+    () => ({ ...assistantComponents, ToolCallTimeline: TradayToolCallTimeline }),
+    [],
+  )
   return (
     <ChatContext.Provider value={{ ...props, resolved, selections: store.selections }}>
       {(props.reference || props.target || Boolean(props.quotedNews?.length)) && (
@@ -346,7 +409,7 @@ export function Chat(props: ChatProps) {
               key={scope}
               storage={store.storage}
               llm={adapter}
-              components={assistantComponents}
+              components={chatComponents}
               disableThemeProvider
               artifactRenderers={artifactRenderers}
               artifactAutoOpen={false}
@@ -364,7 +427,12 @@ export function Chat(props: ChatProps) {
             >
               <AgentInterface.ThreadHeader
                 showChatTitle={false}
-                start={model && <ModelLabel name={model.name} />}
+                start={
+                  <span className="assistant-header-start">
+                    {model && <ModelLabel name={model.name} />}
+                    <ThreadUsageBadge />
+                  </span>
+                }
                 end={<NewChatAction onClick={props.newChat} />}
               />
               <AgentInterface.Welcome
@@ -374,11 +442,22 @@ export function Chat(props: ChatProps) {
                 starterVariant="card"
                 glowAnimation
               />
+              <LiveStreamPortal />
+              <ComposerTools
+                provider={provider}
+                attachments={attachments}
+                onAddAttachments={handleAddAttachments}
+                onRemoveAttachment={handleRemoveAttachment}
+              />
               <SaveMessages
                 save={store.save}
                 refresh={store.refresh}
                 clear={props.clear}
                 startThread={props.startThread}
+                queuedPrompt={props.queuedPrompt}
+                consumeQueuedPrompt={props.consumeQueuedPrompt}
+                prepareRetryAttachments={prepareRetryAttachments}
+                clearRetryAttachments={onTurnFinished}
               />
               <AgentInterface.Composer
                 placeholder={
@@ -386,7 +465,7 @@ export function Chat(props: ChatProps) {
                     ? t("chat.composerJournal")
                     : props.methodKind && prefs.suggest
                       ? t("chat.composerMethod", {
-                          kind: t(`methods.kind.${props.methodKind}`) || kindTitle[props.methodKind],
+                          kind: t(`methods.kind.${props.methodKind}`),
                         })
                       : t("chat.composerDefault")
                 }

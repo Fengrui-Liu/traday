@@ -1,6 +1,4 @@
 -- Local workspace database for traday (boards, methods, journal, news, and scoped CLI chat links).
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = FULL;
 CREATE TABLE IF NOT EXISTS dashboard_revisions (
   revision INTEGER PRIMARY KEY,
   operation TEXT NOT NULL UNIQUE,

@@ -13,6 +13,14 @@ import type { CliRuntimeId } from "./runtime"
 
 export type BrokerProtocolKind = "mcp" | "official_mcp" | "connector" | "opend_mcp"
 
+export type BrokerSyncRequest = {
+  cliId: CliRuntimeId
+  brokerId: string
+  brokerName: string
+  serverName: string
+  connectionType: BrokerageConnectionType
+}
+
 export type BrokerCliSetup = {
   commandLabelKey: TranslationKey
   snippet: string

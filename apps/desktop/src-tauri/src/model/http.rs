@@ -2,16 +2,19 @@ use super::{
     agent_tools::{self, AgentTools},
     Result,
 };
+use eventsource_stream::{EventStreamError, Eventsource};
+use futures_util::{stream, Stream, StreamExt};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::{future::Future, path::Path, time::Duration};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HttpConnectionInput {
     pub base_url: String,
     pub model: String,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub local_only: bool,
 }
 
@@ -21,12 +24,12 @@ pub struct HttpConnectionInput {
 pub struct Connections(std::sync::Mutex<Option<(String, Endpoint)>>);
 impl Connections {
     pub fn detect(&self, dir: &Path) -> Result<Value> {
-        let mut active = self.0.lock().map_err(|_| "无法检测模型配置")?;
+        let mut active = self.0.lock().map_err(|_| "error.modelConfigDetect")?;
         let http = Endpoint::read(dir).ok();
         if active.as_ref().map(|(_, endpoint)| endpoint) != http.as_ref() {
             *active = http.map(|endpoint| (uuid::Uuid::new_v4().to_string(), endpoint));
         }
-        let codex_path = super::executable();
+        let codex_path = super::codex::executable();
         let claude_path = super::claude::executable();
         let antigravity_path = super::antigravity::executable();
         Ok(json!({
@@ -51,7 +54,7 @@ impl Connections {
         self.checked(Endpoint::read(dir)?, id)
     }
     fn checked(&self, current: Endpoint, id: Option<&str>) -> Result<Endpoint> {
-        let active = self.0.lock().map_err(|_| "无法检测模型配置")?;
+        let active = self.0.lock().map_err(|_| "error.modelConfigDetect")?;
         if active
             .as_ref()
             .is_some_and(|(token, e)| Some(token.as_str()) == id && e == &current)
@@ -63,9 +66,21 @@ impl Connections {
     }
 }
 
-fn validate_env_value(value: &str, label: &str) -> Result<()> {
+fn http_status_error(status: StatusCode) -> String {
+    json!({
+        "key": "error.httpStatus",
+        "params": { "status": status.to_string() }
+    })
+    .to_string()
+}
+
+fn validate_env_value(value: &str, field_key: &str) -> Result<()> {
     if value.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
-        return Err(format!("{label} 不能包含换行或控制字符"));
+        return Err(json!({
+            "key": "error.envControlChars",
+            "params": { "field": field_key }
+        })
+        .to_string());
     }
     Ok(())
 }
@@ -140,8 +155,8 @@ impl Endpoint {
     }
 
     pub fn from_input(dir: &Path, input: &HttpConnectionInput) -> Result<Self> {
-        validate_env_value(&input.base_url, "API 端点")?;
-        validate_env_value(&input.model, "模型 ID")?;
+        validate_env_value(&input.base_url, "ai.setup.endpointLabel")?;
+        validate_env_value(&input.model, "ai.setup.modelIdLabel")?;
         Self::resolve(dir, Some(input))
     }
 
@@ -229,7 +244,7 @@ impl Endpoint {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
-            .map_err(|_| "兼容接口初始化失败")?;
+            .map_err(|_| "error.httpCompatInit")?;
         let mut req = client.post(self.url.clone());
         if !self.key.is_empty() {
             req = req.bearer_auth(&self.key);
@@ -254,7 +269,7 @@ impl Endpoint {
                 404 => "error.missing".to_owned(),
                 429 => "error.quota".to_owned(),
                 300..=399 => "error.redirect".to_owned(),
-                code => format!("HTTP {code}"),
+                _ => http_status_error(status),
             };
             return Err(msg);
         }
@@ -266,20 +281,28 @@ impl Endpoint {
             Err("error.empty".into())
         }
     }
+    fn build_client() -> Result<reqwest::Client> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|_| "error.httpCompatInit".into())
+    }
+
     pub(super) async fn complete(
         &self,
         system: &str,
         prompt: &str,
         tools: &mut AgentTools<'_>,
     ) -> Result<String> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(150))
-            .build()
-            .map_err(|_| "兼容接口初始化失败")?;
+        let client = Self::build_client()?;
         let emit = tools.emit;
+        let run_id = tools.request.run_id.clone();
+        let mut round: u64 = 0;
         chat(&self.model, system, prompt, tools, |body| {
-            self.post(&client, body, emit)
+            round += 1;
+            let item = format!("http-{run_id}-{round}");
+            self.post(&client, body, emit, item, super::cli::TURN_IDLE)
         })
         .await
     }
@@ -296,11 +319,7 @@ impl Endpoint {
         invalid_msg: &str,
         check: impl Fn() -> Result<()>,
     ) -> Result<T> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .build()
-            .map_err(|_| "兼容接口初始化失败")?;
+        let client = Self::build_client()?;
         let noop = |_: Value| {};
         structured_with_tool(
             &self.model,
@@ -311,7 +330,7 @@ impl Endpoint {
             schema,
             invalid_msg,
             check,
-            |body| self.post(&client, body, &noop),
+            |body| self.post(&client, body, &noop, String::new(), timeout),
         )
         .await
     }
@@ -321,62 +340,117 @@ impl Endpoint {
         client: &reqwest::Client,
         body: Value,
         emit: &(dyn Fn(Value) + Sync),
+        item_id: String,
+        idle_timeout: Duration,
     ) -> Result<(StatusCode, Vec<u8>)> {
         let mut r = client.post(self.url.clone());
         if !self.key.is_empty() {
             r = r.bearer_auth(&self.key)
         }
-        let mut response = r.json(&body).send().await.map_err(|e| {
-            if e.is_timeout() {
-                "模型响应超时"
-            } else {
-                "无法连接兼容接口，请检查地址和服务状态"
-            }
-        })?;
+        let mut response = tokio::time::timeout(idle_timeout, r.json(&body).send())
+            .await
+            .map_err(|_| "error.timeout")?
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "error.timeout"
+                } else {
+                    "error.unreachable"
+                }
+            })?;
         let status = response.status();
-        let stream = status.is_success()
+        let is_sse = status.is_success()
             && response
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("text/event-stream"));
+        if is_sse {
+            let chunk_stream = stream::unfold(
+                (response, 0usize, false),
+                move |(mut response, mut total, done)| async move {
+                    if done {
+                        return None;
+                    }
+                    match tokio::time::timeout(idle_timeout, response.chunk()).await {
+                        Err(_) => Some((Err("error.timeout".to_owned()), (response, total, true))),
+                        Ok(Err(_)) => Some((
+                            Err("error.httpStreamInterrupted".to_owned()),
+                            (response, total, true),
+                        )),
+                        Ok(Ok(Some(chunk))) => {
+                            total += chunk.len();
+                            if total > 512_000 {
+                                Some((
+                                    Err("error.httpResponseTooLarge".to_owned()),
+                                    (response, total, true),
+                                ))
+                            } else {
+                                Some((Ok(chunk), (response, total, false)))
+                            }
+                        }
+                        Ok(Ok(None)) => Some((
+                            Ok(bytes::Bytes::from_static(b"\n\n")),
+                            (response, total, true),
+                        )),
+                    }
+                },
+            );
+            let bytes = collect_sse_stream(chunk_stream, item_id, emit).await?;
+            return Ok((status, bytes));
+        }
         let mut bytes = vec![];
-        let mut cursor = 0;
-        let mut message = StreamMessage::default();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "兼容接口响应中断")? {
+        while let Some(chunk) = tokio::time::timeout(idle_timeout, response.chunk())
+            .await
+            .map_err(|_| "error.timeout")?
+            .map_err(|_| "error.httpStreamInterrupted")?
+        {
             if bytes.len() + chunk.len() > 512_000 {
-                return Err("接口响应过大".into());
+                return Err("error.httpResponseTooLarge".into());
             }
             bytes.extend_from_slice(&chunk);
-            if stream {
-                while let Some(end) = bytes[cursor..].iter().position(|b| *b == b'\n') {
-                    message.line(&bytes[cursor..cursor + end], emit)?;
-                    cursor += end + 1;
-                }
-            }
-        }
-        if stream {
-            message.line(&bytes[cursor..], emit)?;
-            bytes = message.finish()?;
         }
         Ok((status, bytes))
     }
 }
 
+async fn collect_sse_stream<S, B>(
+    chunks: S,
+    item_id: String,
+    emit: &(dyn Fn(Value) + Sync),
+) -> Result<Vec<u8>>
+where
+    S: Stream<Item = Result<B>>,
+    B: AsRef<[u8]>,
+{
+    let mut events = Box::pin(chunks.eventsource());
+    let mut message = StreamMessage::new(item_id);
+    while let Some(item) = events.next().await {
+        match item {
+            Ok(ev) => message.event_data(&ev.data, emit)?,
+            Err(EventStreamError::Transport(err)) => return Err(err),
+            Err(EventStreamError::Utf8(_)) => return Err("error.httpStreamUtf8".into()),
+            Err(EventStreamError::Parser(_)) => return Err("error.httpStreamParse".into()),
+        }
+    }
+    message.finish()
+}
+
 #[derive(Default)]
 struct StreamMessage {
+    item_id: String,
     content: String,
     calls: std::collections::BTreeMap<u64, Value>,
     finished: bool,
 }
 impl StreamMessage {
-    fn line(&mut self, line: &[u8], emit: &(dyn Fn(Value) + Sync)) -> Result<()> {
-        let Some(raw) = line.strip_prefix(b"data:") else {
-            return Ok(());
-        };
-        let raw = std::str::from_utf8(raw)
-            .map_err(|_| "流式消息编码无效")?
-            .trim();
+    fn new(item_id: String) -> Self {
+        Self {
+            item_id,
+            ..Self::default()
+        }
+    }
+    fn event_data(&mut self, data: &str, emit: &(dyn Fn(Value) + Sync)) -> Result<()> {
+        let raw = data.trim();
         if raw == "[DONE]" {
             self.finished = true;
             return Ok(());
@@ -384,18 +458,30 @@ impl StreamMessage {
         if raw.is_empty() {
             return Ok(());
         }
-        let event: Value = serde_json::from_str(raw).map_err(|_| "无法解析流式消息")?;
+        let event: Value = serde_json::from_str(raw).map_err(|_| "error.httpStreamParse")?;
         if !event["error"].is_null() {
-            return Err("兼容接口在生成中返回错误".into());
+            return Err("error.httpStreamMidError".into());
         }
         let choice = &event["choices"][0];
         if !choice["finish_reason"].is_null() {
             self.finished = true
         }
         let delta = &choice["delta"];
-        if let Some(text) = delta["content"].as_str() {
+        if let Some(thought) = delta["reasoning_content"]
+            .as_str()
+            .or_else(|| delta["reasoning"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            emit(json!({"type":"reasoning_delta","delta":thought}));
+        }
+        if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
             self.content.push_str(text);
-            emit(json!({"type":"model_delta","delta":text,"item":event["id"]}));
+            let item = if self.item_id.is_empty() {
+                event["id"].clone()
+            } else {
+                json!(self.item_id)
+            };
+            emit(json!({"type":"model_delta","delta":text,"item":item}));
         }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             let index = call["index"].as_u64().unwrap_or(0);
@@ -418,7 +504,7 @@ impl StreamMessage {
     }
     fn finish(self) -> Result<Vec<u8>> {
         if !self.finished {
-            return Err("流式消息提前中断".into());
+            return Err("error.httpStreamIncomplete".into());
         }
         Ok(json!({"choices":[{"message":{"content":self.content,"tool_calls":self.calls.into_values().collect::<Vec<_>>()}}]}).to_string().into_bytes())
     }
@@ -434,9 +520,21 @@ async fn chat<F>(
 where
     F: Future<Output = Result<(StatusCode, Vec<u8>)>>,
 {
+    let user_content = if tools.request.images.is_empty() {
+        json!(prompt)
+    } else {
+        let mut parts = vec![json!({"type": "text", "text": prompt})];
+        for img in &tools.request.images {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": {"url": format!("data:{};base64,{}", img.mime_type, img.data)}
+            }));
+        }
+        Value::Array(parts)
+    };
     let mut messages = vec![
         json!({"role":"system","content":system}),
-        json!({"role":"user","content":prompt}),
+        json!({"role":"user","content":user_content}),
     ];
     let functions = tools.chat_completions();
     loop {
@@ -448,34 +546,33 @@ where
         let (status, bytes) = post(body).await?;
         tools.check()?;
         if !status.is_success() {
-            return Err(format!("兼容接口返回 HTTP {status}"));
+            return Err(http_status_error(status));
         }
-        let response: Value = serde_json::from_slice(&bytes).map_err(|_| "接口响应格式不正确")?;
+        let response: Value = serde_json::from_slice(&bytes).map_err(|_| "error.invalidJson")?;
         let message = &response["choices"][0]["message"];
         let content = message["content"].as_str().unwrap_or_default();
         let calls = &message["tool_calls"];
         if calls.is_null() || calls.as_array().is_some_and(Vec::is_empty) {
             if content.trim().is_empty() {
-                return Err("模型没有返回内容".into());
+                return Err("error.httpEmptyReply".into());
             }
             return Ok(content.to_owned());
         }
         let batch = calls
             .as_array()
             .filter(|a| a.len() <= agent_tools::MAX_HTTP_CALLS)
-            .ok_or("模型返回了无效的工具调用列表")?;
+            .ok_or("error.httpInvalidToolCalls")?;
         messages.push(json!({"role":"assistant","content":message["content"],"tool_calls":calls}));
         for call in batch {
             if call["type"] != "function" {
-                return Err("接口仅支持函数调用".into());
+                return Err("error.httpUnsupportedToolCall".into());
             }
-            let id = call["id"].as_str().ok_or("工具调用缺少 ID")?;
+            let id = call["id"].as_str().ok_or("error.httpToolCallMissingId")?;
             let function = &call["function"];
-            let name = function["name"].as_str().ok_or("缺少工具名")?;
-            let args = match &function["arguments"] {
-                Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
-                value => value.clone(),
-            };
+            let name = function["name"]
+                .as_str()
+                .ok_or("error.httpToolCallMissingName")?;
+            let args = super::normalize_tool_args(function["arguments"].clone());
             let outcome = tools.call(id, name, args).await?;
             messages
                 .push(json!({"role":"tool","tool_call_id":id,"content":outcome.data.to_string()}));
@@ -500,7 +597,7 @@ where
     F: Future<Output = Result<(StatusCode, Vec<u8>)>>,
 {
     let instructions =
-        format!("{system}\n请调用 `{tool_name}` 工具提交结构化结果，不要调用其他工具。");
+        format!("{system}\nCall the `{tool_name}` tool to submit the structured result; do not call other tools.");
     let mut messages = vec![
         json!({"role":"system","content":instructions}),
         json!({"role":"user","content":prompt}),
@@ -524,35 +621,36 @@ where
         let (status, bytes) = post(body).await?;
         check()?;
         if !status.is_success() {
-            return Err(format!("兼容接口返回 HTTP {status}"));
+            return Err(http_status_error(status));
         }
-        let response: Value = serde_json::from_slice(&bytes).map_err(|_| "接口响应格式不正确")?;
+        let response: Value = serde_json::from_slice(&bytes).map_err(|_| "error.invalidJson")?;
         let message = &response["choices"][0]["message"];
         let calls = &message["tool_calls"];
         if let Some(batch) = calls.as_array().filter(|a| !a.is_empty()) {
             messages
                 .push(json!({"role":"assistant","content":message["content"],"tool_calls":calls}));
             for call in batch {
-                let id = call["id"].as_str().ok_or("工具调用缺少 ID")?;
+                let id = call["id"].as_str().ok_or("error.httpToolCallMissingId")?;
                 let function = &call["function"];
                 let name = function["name"].as_str().unwrap_or_default();
+                let mut submitted: Option<T> = None;
+                let outcome = super::accept_structured_call(
+                    name,
+                    tool_name,
+                    function["arguments"].clone(),
+                    &mut submitted,
+                );
+                if let Some(val) = submitted {
+                    return Ok(val);
+                }
                 if name != tool_name {
-                    return Err("不允许调用其他工具".into());
+                    return Err("error.httpToolNotAllowed".into());
                 }
-                let args = match &function["arguments"] {
-                    Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-                    value => value.clone(),
-                };
-                match serde_json::from_value::<T>(args) {
-                    Ok(val) => return Ok(val),
-                    Err(err) => {
-                        messages.push(json!({
-                            "role": "tool",
-                            "tool_call_id": id,
-                            "content": json!({"error": format!("参数校验失败，请修正后重新调用 {tool_name}：{err}")}).to_string()
-                        }));
-                    }
-                }
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": outcome.data.to_string()
+                }));
             }
             continue;
         }
@@ -617,8 +715,9 @@ mod tests {
             draft_board: None,
             current: "test".into(),
             run_id: "test".into(),
-            provider: "http".into(),
+            provider: super::super::Provider::Http,
             question: "test".into(),
+            images: Vec::new(),
             history: String::new(),
             guide: String::new(),
             target: None,
@@ -651,7 +750,7 @@ mod tests {
             async move { Ok(ok(json!({"role":"assistant","tool_calls":[call]}))) }
         })
         .await;
-        assert!(result.unwrap_err().contains("不允许使用工具"));
+        assert_eq!(result.unwrap_err(), "error.toolsNotAllowedInSchema");
     }
 
     #[tokio::test]
@@ -782,7 +881,12 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert!(status.contains("400"));
+        let status_json: Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(status_json["key"], "error.httpStatus");
+        assert!(status_json["params"]["status"]
+            .as_str()
+            .unwrap()
+            .contains("400"));
         assert_eq!(requests, 1);
     }
     #[tokio::test]
@@ -806,21 +910,33 @@ mod tests {
             .await
             .is_err());
     }
-    #[test]
-    fn sse_joins_text_and_parallel_tool_fragments_and_checks_completion() {
-        let mut stream = StreamMessage::default();
+    #[tokio::test]
+    async fn sse_joins_text_and_parallel_tool_fragments_and_checks_completion() {
         assert!(StreamMessage::default().finish().is_err());
         let events = std::sync::Mutex::new(Vec::new());
         let send = |v| events.lock().unwrap().push(v);
-        for delta in [
-            json!({"content":"查询","tool_calls":[{"index":1,"id":"b","function":{"name":"reports","arguments":"{"}},{"index":0,"id":"a","function":{"name":"price_","arguments":"{"}}]}),
-            json!({"content":"结果","tool_calls":[{"index":0,"function":{"name":"history","arguments":"}"}},{"index":1,"function":{"arguments":"}"}}]}),
-        ] {
-            let line = format!("data: {}\r", json!({"choices":[{"delta":delta}]}));
-            stream.line(line.as_bytes(), &send).unwrap();
-        }
-        stream.line(b"data: [DONE]", &send).unwrap();
-        let result: Value = serde_json::from_slice(&stream.finish().unwrap()).unwrap();
+        let payload = [
+            format!(
+                "data: {}\r\n\r\n",
+                json!({"choices":[{"delta":{"content":"查询","tool_calls":[{"index":1,"id":"b","function":{"name":"reports","arguments":"{"}},{"index":0,"id":"a","function":{"name":"price_","arguments":"{"}}]}}]})
+            ),
+            format!(
+                "data: {}\r\n\r\n",
+                json!({"choices":[{"delta":{"content":"结果","tool_calls":[{"index":0,"function":{"name":"history","arguments":"}"}},{"index":1,"function":{"arguments":"}"}}]}}]})
+            ),
+            "data: [DONE]\r\n\r\n".to_owned(),
+        ]
+        .concat();
+        // Split across arbitrary byte boundaries (including multi-byte UTF-8) to exercise eventsource-stream.
+        let chunks: Vec<Result<Vec<u8>>> = payload
+            .as_bytes()
+            .chunks(7)
+            .map(|c| Ok(c.to_vec()))
+            .collect();
+        let bytes = collect_sse_stream(stream::iter(chunks), String::new(), &send)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
         let m = &result["choices"][0]["message"];
         assert_eq!(m["content"], "查询结果");
         assert_eq!(m["tool_calls"][0]["function"]["name"], "price_history");
@@ -847,7 +963,7 @@ mod tests {
             .unwrap();
         assert!(r.success);
         assert_eq!(r.data["connected"], false);
-        assert_eq!(s.catalog()["connections"].as_array().unwrap().len(), 7);
+        assert_eq!(s.catalog()["connections"].as_array().unwrap().len(), 8);
         assert_eq!(tools.builder.plan.unwrap()["op"], "connect");
     }
     #[tokio::test]
@@ -890,7 +1006,10 @@ mod tests {
                 2 => {
                     let err: Value =
                         serde_json::from_str(msgs[3]["content"].as_str().unwrap()).unwrap();
-                    assert!(err["error"].as_str().unwrap().contains("OpenUI 校验未通过"));
+                    assert!(err["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("OpenUI validation failed"));
                     ok(json!({"role":"assistant","tool_calls":[
                         function("p2", "traday_present", json!({
                             "action": "preview",
@@ -1122,5 +1241,126 @@ mod tests {
         }))
         .is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn streaming_idle_timeout_allows_long_active_streams_and_aborts_stalls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_sse_server(
+            chunks: Vec<(u64, &'static str)>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(header.as_bytes()).await;
+                for (delay_ms, payload) in chunks {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let frame = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                    if sock.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            });
+            (format!("http://{addr}/v1/chat/completions"), handle)
+        }
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let noop = |_: Value| {};
+
+        // Active stream: 6 chunks spaced <=45ms apart > 140ms idle timeout -> MUST succeed!
+        let (url_ok, srv_ok) = spawn_sse_server(vec![
+            (
+                20,
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考中\"}}]}\n\n",
+            ),
+            (
+                30,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n",
+            ),
+            (
+                45,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\n",
+            ),
+            (
+                45,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"世\"}}]}\n\n",
+            ),
+            (
+                45,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"界\"}}]}\n\n",
+            ),
+            (45, "data: [DONE]\n\n"),
+        ])
+        .await;
+        let ep_ok = Endpoint {
+            url: reqwest::Url::parse(&url_ok).unwrap(),
+            model: "test-model".into(),
+            key: String::new(),
+        };
+        let emitted = std::sync::Mutex::new(Vec::<Value>::new());
+        let emit_rec = |ev: Value| emitted.lock().unwrap().push(ev);
+        let (status, bytes) = ep_ok
+            .post(
+                &client,
+                json!({"model":"test-model","stream":true}),
+                &emit_rec,
+                "http-run-1".into(),
+                Duration::from_millis(140),
+            )
+            .await
+            .expect("active stream longer than idle timeout must keep renewing");
+        assert_eq!(status, StatusCode::OK);
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], "你好世界");
+        {
+            let events = emitted.lock().unwrap();
+            assert_eq!(events[0]["type"], "reasoning_delta");
+            assert_eq!(events[0]["delta"], "思考中");
+            assert!(events
+                .iter()
+                .filter(|e| e["type"] == "model_delta")
+                .all(|e| e["item"] == "http-run-1"));
+        }
+        srv_ok.await.unwrap();
+
+        // Stalled stream: pauses 260ms (> 100ms idle timeout) -> MUST time out cleanly!
+        let (url_stall, srv_stall) = spawn_sse_server(vec![
+            (
+                10,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"半\"}}]}\n\n",
+            ),
+            (260, "data: [DONE]\n\n"),
+        ])
+        .await;
+        let ep_stall = Endpoint {
+            url: reqwest::Url::parse(&url_stall).unwrap(),
+            model: "test-model".into(),
+            key: String::new(),
+        };
+        let err = ep_stall
+            .post(
+                &client,
+                json!({"model":"test-model","stream":true}),
+                &noop,
+                "http-stall".into(),
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "error.timeout");
+        srv_stall.abort();
     }
 }

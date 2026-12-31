@@ -1,49 +1,14 @@
 import { tr, type AppLocale } from "../../lib/i18n"
+import type { NewsStory, NewsTranslationEntry } from "../../lib/ipc/generated"
 
-export type CustomFeed = {
-  id: string
-  name: string
-  url: string
-  enabled: boolean
-}
-
-export type NewsStory = {
-  id: string
-  title: string
-  summary: string
-  publisher: string
-  link: string
-  publishedAt: string
-  symbols: string[]
-  provider: string
-  saved: boolean
-}
-
-export type NewsStatus = {
-  finnhubConfigured: boolean
-  feeds: CustomFeed[]
-  saved: NewsStory[]
-}
-
-export type NewsBatch = {
-  stories: NewsStory[]
-  fetchedAt: string
-  sourcesUsed: string[]
-  warning?: string | null
-}
-
-export type NewsTranslationEntry = {
-  id: string
-  title: string
-  summary: string
-}
-
-export type NewsTranslateOutput = {
-  locale: string
-  engine: string
-  translations: NewsTranslationEntry[]
-  warning?: string | null
-}
+export type {
+  CustomFeed,
+  NewsBatch,
+  NewsStatus,
+  NewsStory,
+  NewsTranslateOutput,
+  NewsTranslationEntry,
+} from "../../lib/ipc/generated"
 
 export function storyNeedsTranslation(
   story: Pick<NewsStory, "title" | "summary">,
@@ -122,13 +87,20 @@ export type NewsFeedFilter = {
   watchlistSymbols: string[]
 }
 
+export const NEWS_MACRO_TAG = "宏观"
+export const NEWS_CUSTOM_TAG = "自定义源"
+
+export function isPseudoNewsSymbol(symbol: string): boolean {
+  return symbol === NEWS_MACRO_TAG || symbol === NEWS_CUSTOM_TAG
+}
+
 export function storyMatchesFeedFilter(story: NewsStory, filter: NewsFeedFilter): boolean {
-  if (filter.includeMarket && story.symbols.includes("宏观")) return true
+  if (filter.includeMarket && story.symbols.includes(NEWS_MACRO_TAG)) return true
   const matchesTickerSet = (symbols: string[]) => {
     if (symbols.length === 0) return false
     const set = new Set(symbols.map((s) => s.toUpperCase()))
     if (story.symbols.some((sym) => set.has(sym.toUpperCase()))) return true
-    if (story.symbols.includes("自定义源")) {
+    if (story.symbols.includes(NEWS_CUSTOM_TAG)) {
       const text = `${story.title} ${story.summary}`.toUpperCase()
       for (const sym of set) {
         const escaped = sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")

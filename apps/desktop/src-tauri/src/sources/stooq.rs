@@ -1,7 +1,7 @@
 //! Stooq keyless global daily OHLCV CSV provider (writes into unified stock_daily with source='stooq').
 //! Exposed as a toggleable provider in Settings without duplicating AI-facing price tools.
 use super::*;
-use chrono::{Datelike, Days, Months, NaiveDate, Weekday};
+use chrono::{Days, Months, NaiveDate};
 use rusqlite::params;
 
 const HOST: &str = "stooq.com";
@@ -53,58 +53,28 @@ pub(crate) fn parse_stooq_csv(symbol: &str, csv: &str) -> Result<History> {
         if NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
             continue;
         }
-        let Some(close) = cols[4]
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-        else {
+        let Some(close) = cols[4].parse::<f64>().ok() else {
             continue;
         };
-        let open = cols[1]
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let mut high = cols[2]
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let mut low = cols[3]
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0);
-        if let (Some(h), Some(l)) = (high, low) {
-            if h < l {
-                high = None;
-                low = None;
-            }
-        }
         let volume = cols
             .get(5)
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map(|v| v.round() as i64);
-        history.insert(
-            date.to_owned(),
-            Bar {
-                open,
-                high,
-                low,
-                close,
-                volume,
-            },
-        );
+        if let Some(bar) = Bar::sanitized(
+            cols[1].parse::<f64>().ok(),
+            cols[2].parse::<f64>().ok(),
+            cols[3].parse::<f64>().ok(),
+            close,
+            volume,
+        ) {
+            history.insert(date.to_owned(), bar);
+        }
     }
     if history.is_empty() {
         return Err(format!("Stooq 未找到 {symbol} 的有效日线"));
     }
     Ok(history)
-}
-
-fn next_weekday(mut d: NaiveDate) -> NaiveDate {
-    while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
-        d = d + Days::new(1);
-    }
-    d
 }
 
 /// Computes the missing date window `[d1, d2]` to request from Stooq:
@@ -118,7 +88,7 @@ pub(crate) fn stooq_missing_window(
     match last_local {
         None => Some((today - Months::new(24), today)),
         Some(last) => {
-            if next_weekday(last + Days::new(1)) > today {
+            if super::prices::next_weekday(last + Days::new(1)) > today {
                 None
             } else {
                 Some((last - Days::new(7), today))

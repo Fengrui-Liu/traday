@@ -1,6 +1,12 @@
 import { expect, test, vi } from "vitest"
 import type { Message } from "@openuidev/react-headless"
-import { mergeHistory, sessionChatStorage } from "../src/features/assistant/ChatStorage"
+import {
+  createRetryAttachmentStore,
+  createTranscriptSyncGuard,
+  extractRetryableTurn,
+  mergeHistory,
+  sessionChatStorage,
+} from "../src/features/assistant/ChatStorage"
 
 const first = { id: "1", role: "user" as const, content: "第一问" }
 const reply = { id: "a", role: "assistant" as const, content: "第一答" }
@@ -75,4 +81,114 @@ test("迟到的列表刷新不会抹掉刚创建的对话", async () => {
   const thread = await store.storage.thread!.createThread!(first)
   finish()
   expect((await pending).threads).toEqual([thread])
+})
+test("仅含工具回执卡片的轮次在窗口聚焦刷新后仍被保留", () => {
+  const receiptCall: Message = { id: "a-empty", role: "assistant", content: "" }
+  const receipt: Message = {
+    id: "pr",
+    role: "tool",
+    toolCallId: "1-portfolio",
+    content: '{"saved":true,"batchId":"b1"}',
+  }
+  const local: Message[] = [first, receiptCall, receipt]
+  const transcript = [
+    { ...first, id: "u", clientId: "traday-1", turnId: "1" },
+    { id: "a1", turnId: "1", role: "assistant" as const, content: "" },
+  ]
+  expect(mergeHistory(transcript, local)).toEqual(local)
+})
+test("extractRetryableTurn 提取最后一条用户提问并裁掉失败尾段", () => {
+  const failedUser: Message = { id: "u2", role: "user", content: "分析我的 IBKR 持仓" }
+  const partial: Message = { id: "a2", role: "assistant", content: "正在查询…" }
+  const turn = extractRetryableTurn([first, reply, failedUser, partial])
+  expect(turn).toEqual({
+    prompt: "分析我的 IBKR 持仓",
+    priorMessages: [first, reply],
+  })
+  expect(extractRetryableTurn([first])).toEqual({ prompt: "第一问", priorMessages: [] })
+  expect(extractRetryableTurn([])).toBeNull()
+  expect(extractRetryableTurn([{ id: "u0", role: "user", content: "   " }])).toBeNull()
+})
+test("createTranscriptSyncGuard 在重试、新建空对话、切线程、换模型或卸载时作废未完成的同步请求", () => {
+  const refreshA = vi.fn(async () => [])
+  const refreshB = vi.fn(async () => [])
+
+  // 1. Retrying a failed turn (isRunning -> true) invalidates an in-flight manual sync.
+  const g1 = createTranscriptSyncGuard({
+    refresh: refreshA,
+    threadId: "t1",
+    loading: false,
+    isRunning: false,
+  })
+  const token1 = g1.begin()
+  expect(token1?.()).toBe(true)
+  g1.update({ refresh: refreshA, threadId: "t1", loading: false, isRunning: true })
+  expect(token1?.()).toBe(false)
+  g1.update({ refresh: refreshA, threadId: "t1", loading: false, isRunning: false })
+  expect(token1?.()).toBe(false)
+
+  // 2. Switching to a new empty chat (threadId -> null) invalidates an in-flight manual sync.
+  const token2 = g1.begin()
+  expect(token2?.()).toBe(true)
+  g1.update({ refresh: refreshA, threadId: null, loading: false, isRunning: false })
+  expect(token2?.()).toBe(false)
+  expect(g1.begin()).toBeNull()
+
+  // 3. Loading another thread or switching providers invalidates an in-flight sync.
+  g1.update({ refresh: refreshA, threadId: "t2", loading: false, isRunning: false })
+  const token3 = g1.begin()
+  expect(token3?.()).toBe(true)
+  g1.update({ refresh: refreshA, threadId: "t2", loading: true, isRunning: false })
+  expect(token3?.()).toBe(false)
+
+  g1.update({ refresh: refreshA, threadId: "t2", loading: false, isRunning: false })
+  const token4 = g1.begin()
+  expect(token4?.()).toBe(true)
+  g1.update({ refresh: refreshB, threadId: "t2", loading: false, isRunning: false })
+  expect(token4?.()).toBe(false)
+
+  // 4. Newer sync supersedes earlier one, and dispose invalidates permanently.
+  const token5 = g1.begin()
+  const token6 = g1.begin()
+  expect(token5?.()).toBe(false)
+  expect(token6?.()).toBe(true)
+  g1.dispose()
+  expect(token6?.()).toBe(false)
+  expect(g1.begin()).toBeNull()
+})
+test("createRetryAttachmentStore 在失败轮次重试时保留图片附件，并在成功或新消息发送后清理", () => {
+  const store = createRetryAttachmentStore()
+  const imgA = { mimeType: "image/png", data: "AAAA", name: "holdings.png" }
+  const imgB = { mimeType: "image/jpeg", data: "BBBB", name: "chart.jpg" }
+
+  // 1. Initial image-only send consumes staged images and retains them for retry.
+  let staged = [imgA]
+  const takeStaged = () => {
+    const out = staged
+    staged = []
+    return out
+  }
+  expect(store.consumeForSend("t1", "请分析这张图片", takeStaged)).toEqual([imgA])
+  expect(staged).toEqual([])
+
+  // 2. First attempt fails; user stages an unrelated draft image in composer and clicks Retry.
+  staged = [imgB]
+  expect(store.armRetry("t1", "请分析这张图片")).toBe(true)
+  expect(store.consumeForSend("t1", "请分析这张图片", takeStaged)).toEqual([imgA])
+  // Newly staged draft image stays untouched in composer during retry.
+  expect(staged).toEqual([imgB])
+
+  // 3. Second attempt also fails; switching to another thread and sending text doesn't wipe t1.
+  expect(store.consumeForSend("t2", "看看大盘", () => [])).toEqual([])
+  expect(store.armRetry("t1", "请分析这张图片")).toBe(true)
+  expect(store.consumeForSend("t1", "请分析这张图片", takeStaged)).toEqual([imgA])
+
+  // 4. Once the retried turn succeeds, stored payloads are released.
+  store.clearThread("t1")
+  expect(store.armRetry("t1", "请分析这张图片")).toBe(false)
+
+  // 5. Sending a new text-only message without arming retry clears stale failed images.
+  expect(store.consumeForSend("t1", "分析截图", () => [imgA])).toEqual([imgA])
+  expect(store.consumeForSend("t1", "换成纯文字问法", () => [])).toEqual([])
+  expect(store.armRetry("t1", "分析截图")).toBe(false)
 })

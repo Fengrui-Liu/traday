@@ -17,38 +17,123 @@ pub(crate) async fn join_all<'a, T>(futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
     futures_util::future::join_all(futures).await
 }
 
-fn sec_host(host: &str) -> bool {
-    matches!(host, "www.sec.gov" | "data.sec.gov")
+const SEC_HOSTS: [&str; 2] = ["www.sec.gov", "data.sec.gov"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecError {
+    Forbidden,
+    Undeclared,
+    RateLimited,
+    Cooldown,
+    Unavailable,
+    Disabled,
 }
 
-fn host_concurrency(host: &str) -> usize {
-    match host {
-        "data.sec.gov" | "www.sec.gov" | "finnhub.io" => 2,
-        _ => 3,
+impl SecError {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Forbidden => "sec.forbidden",
+            Self::Undeclared => "sec.undeclared",
+            Self::RateLimited => "sec.rateLimited",
+            Self::Cooldown => "sec.cooldown",
+            Self::Unavailable => "sec.unavailable",
+            Self::Disabled => "sec.disabled",
+        }
+    }
+
+    pub(crate) fn from_code(raw: &str) -> Option<Self> {
+        match raw {
+            "sec.forbidden" => Some(Self::Forbidden),
+            "sec.undeclared" => Some(Self::Undeclared),
+            "sec.rateLimited" => Some(Self::RateLimited),
+            "sec.cooldown" => Some(Self::Cooldown),
+            "sec.unavailable" => Some(Self::Unavailable),
+            "sec.disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+
+    /// Transport or fair-access failures that may safely fall back to cached local facts.
+    pub(crate) const fn allows_cache_fallback(self) -> bool {
+        matches!(
+            self,
+            Self::Forbidden
+                | Self::Undeclared
+                | Self::RateLimited
+                | Self::Cooldown
+                | Self::Unavailable
+        )
+    }
+
+    /// Hard access/rate blocks where further SEC requests in a batch should stop immediately.
+    pub(crate) const fn is_hard_block(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited | Self::Cooldown | Self::Undeclared | Self::Forbidden
+        )
     }
 }
 
-fn host_interval_ms(host: &str) -> i64 {
+impl From<SecError> for String {
+    fn from(err: SecError) -> Self {
+        err.code().to_owned()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HostPolicy {
+    concurrency: usize,
+    interval_ms: i64,
+}
+
+fn sec_host(host: &str) -> bool {
+    SEC_HOSTS.contains(&host)
+}
+
+fn host_policy(host: &str) -> HostPolicy {
     match host {
-        "data.sec.gov" => 200,
-        "www.sec.gov" => 250,
-        "query1.finance.yahoo.com" | "api.fiscaldata.treasury.gov" => 250,
-        "fred.stlouisfed.org" => 350,
-        "stooq.com" => 400,
-        "finnhub.io" => 1050,
-        _ => 500,
+        "data.sec.gov" => HostPolicy {
+            concurrency: 2,
+            interval_ms: 200,
+        },
+        "www.sec.gov" => HostPolicy {
+            concurrency: 2,
+            interval_ms: 250,
+        },
+        "finnhub.io" => HostPolicy {
+            concurrency: 2,
+            interval_ms: 1050,
+        },
+        "query1.finance.yahoo.com" | "feeds.finance.yahoo.com" | "api.fiscaldata.treasury.gov" => {
+            HostPolicy {
+                concurrency: 3,
+                interval_ms: 250,
+            }
+        }
+        "fred.stlouisfed.org" => HostPolicy {
+            concurrency: 3,
+            interval_ms: 350,
+        },
+        "stooq.com" => HostPolicy {
+            concurrency: 3,
+            interval_ms: 400,
+        },
+        _ => HostPolicy {
+            concurrency: 3,
+            interval_ms: 500,
+        },
     }
 }
 
 // Inspect only the beginning of an error page. Never surface or persist raw HTML.
-fn sec_denial(page: &[u8]) -> &'static str {
+fn sec_denial(page: &[u8]) -> SecError {
     let text = String::from_utf8_lossy(page).to_ascii_lowercase();
     if text.contains("request rate threshold exceeded") {
-        "sec.rateLimited"
+        SecError::RateLimited
     } else if text.contains("undeclared automated tool") {
-        "sec.undeclared"
+        SecError::Undeclared
     } else {
-        "sec.forbidden"
+        SecError::Forbidden
     }
 }
 
@@ -77,11 +162,14 @@ impl Warehouse {
                 .optional()?
                 .unwrap_or_default();
             // Both EDGAR hosts share one fair-access policy, even across app restarts.
-            if sec_host(host) && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM _limits WHERE host IN ('www.sec.gov','data.sec.gov') AND retry_ms > ?1)",
-                [now], |row| row.get::<_,bool>(0)
-            )? {
-                return Ok(Err("sec.cooldown".into()));
+            if sec_host(host)
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _limits WHERE host IN (?1,?2) AND retry_ms > ?3)",
+                    params![SEC_HOSTS[0], SEC_HOSTS[1], now],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(Err(SecError::Cooldown.into()));
             }
             if retry > now {
                 return Ok(Err(format!(
@@ -131,25 +219,51 @@ impl Warehouse {
             Ok(delay)
         })
     }
+
+    pub(crate) fn sec_cooldown_remaining_secs(&self) -> Option<i64> {
+        let now = Utc::now().timestamp_millis();
+        self.with(|db| {
+            let retry: Option<i64> = db
+                .query_row(
+                    "SELECT MAX(retry_ms) FROM _limits WHERE host IN (?1,?2)",
+                    params![SEC_HOSTS[0], SEC_HOSTS[1]],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(retry
+                .filter(|&ms| ms > now)
+                .map(|ms| (ms - now + 999) / 1000))
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn clear_sec_cooldown(&self) -> Result<()> {
+        self.with(|db| {
+            db.execute(
+                "UPDATE _limits SET retry_ms=0, failures=0 WHERE host IN (?1,?2)",
+                params![SEC_HOSTS[0], SEC_HOSTS[1]],
+            )?;
+            Ok(())
+        })
+    }
 }
+
+pub(crate) enum PacedOutcome {
+    Ok(Vec<u8>),
+    HttpStatus(u16),
+    RateLimited,
+    Timeout,
+    TooLarge,
+    ReadFailed,
+    Network(String),
+}
+
 impl Sources {
-    pub(crate) async fn download_bytes(
-        &self,
-        epoch: u64,
-        host: &str,
-        mut req: RequestBuilder,
-        old: &Stamp,
-        ttl: i64,
-        max: usize,
-    ) -> Result<(Option<Vec<u8>>, Stamp)> {
+    async fn pace_host(&self, epoch: u64, host: &str) -> Result<()> {
         let w = &self.warehouse;
-        let host_sem = w.host_semaphore(host, host_concurrency(host));
-        let _host_slot = host_sem
-            .acquire_owned()
-            .await
-            .map_err(|_| "主机下载队列已关闭")?;
-        let _slot = w.downloads.acquire().await.map_err(|_| "下载队列已关闭")?;
-        let interval = host_interval_ms(host);
+        let policy = host_policy(host);
         // A deployment may configure a lower per-host daily allowance.
         let key = format!(
             "TRADAY_DAILY_LIMIT_{}",
@@ -160,19 +274,106 @@ impl Sources {
             .and_then(|n| n.parse::<i64>().ok())
             .filter(|n| *n >= 0);
         // Pace request starts per host without serializing full HTTP downloads.
-        {
-            let _pace = w.lock(&format!("http:{host}")).await;
-            loop {
-                if !self.access(epoch)? {
-                    return Err("公开数据访问已关闭".into());
-                }
-                let delay = w.reserve(host, Utc::now().timestamp_millis(), interval, quota)?;
-                if delay == 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(delay.min(1500))).await;
+        let _pace = w.lock(&format!("http:{host}")).await;
+        loop {
+            if !self.access(epoch)? {
+                return Err("error.publicAccessOff".into());
             }
+            let delay = w.reserve(
+                host,
+                Utc::now().timestamp_millis(),
+                policy.interval_ms,
+                quota,
+            )?;
+            if delay == 0 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(delay.min(1500))).await;
         }
+    }
+
+    /// Sends a host-paced HTTP request that shares per-host concurrency, pacing,
+    /// backoff state in `_limits`, and capped streaming body reads without using
+    /// warehouse table sync stamps. Used by news fetchers (Finnhub & Yahoo RSS).
+    pub(crate) async fn paced_fetch(
+        &self,
+        epoch: u64,
+        host: &str,
+        req: RequestBuilder,
+        max: usize,
+    ) -> PacedOutcome {
+        let w = &self.warehouse;
+        let policy = host_policy(host);
+        let host_sem = w.host_semaphore(host, policy.concurrency);
+        let Ok(_host_slot) = host_sem.acquire_owned().await else {
+            return PacedOutcome::Network("主机下载队列已关闭".into());
+        };
+        let Ok(_slot) = w.downloads.acquire().await else {
+            return PacedOutcome::Network("下载队列已关闭".into());
+        };
+        if let Err(err) = self.pace_host(epoch, host).await {
+            return if w.in_backoff(host) {
+                PacedOutcome::RateLimited
+            } else {
+                PacedOutcome::Network(err)
+            };
+        }
+        let mut res = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = w.backoff(host, None, 5);
+                return if e.is_timeout() {
+                    PacedOutcome::Timeout
+                } else {
+                    PacedOutcome::Network(e.to_string())
+                };
+            }
+        };
+        let status = res.status();
+        let retry_after = res
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|s| s.to_str().ok())
+            .and_then(|v| retry_seconds(Some(v), Utc::now().timestamp()));
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let _ = w.backoff(host, retry_after, 60);
+            return PacedOutcome::RateLimited;
+        }
+        if status.is_server_error() {
+            let _ = w.backoff(host, retry_after, 5);
+            return PacedOutcome::HttpStatus(status.as_u16());
+        }
+        if !status.is_success() {
+            return PacedOutcome::HttpStatus(status.as_u16());
+        }
+        match crate::net::read_capped(&mut res, max).await {
+            Ok(buf) => {
+                let _ = w.success(host);
+                PacedOutcome::Ok(buf)
+            }
+            Err(crate::net::ReadCappedError::TooLarge) => PacedOutcome::TooLarge,
+            Err(crate::net::ReadCappedError::Interrupted) => PacedOutcome::ReadFailed,
+        }
+    }
+
+    pub(crate) async fn download_bytes(
+        &self,
+        epoch: u64,
+        host: &str,
+        mut req: RequestBuilder,
+        old: &Stamp,
+        ttl: i64,
+        max: usize,
+    ) -> Result<(Option<Vec<u8>>, Stamp)> {
+        let w = &self.warehouse;
+        let policy = host_policy(host);
+        let host_sem = w.host_semaphore(host, policy.concurrency);
+        let _host_slot = host_sem
+            .acquire_owned()
+            .await
+            .map_err(|_| "主机下载队列已关闭")?;
+        let _slot = w.downloads.acquire().await.map_err(|_| "下载队列已关闭")?;
+        self.pace_host(epoch, host).await?;
         if let Some(etag) = &old.etag {
             req = req.header(header::IF_NONE_MATCH, etag)
         }
@@ -187,11 +388,11 @@ impl Sources {
             Err(e) => {
                 w.backoff(host, None, 5)?;
                 return Err(if sec_host(host) {
-                    "sec.unavailable"
+                    SecError::Unavailable.code()
                 } else if e.is_timeout() {
-                    "数据源请求超时"
+                    "error.sourceTimeout"
                 } else {
-                    "无法连接数据源，请检查网络和 HTTPS 证书"
+                    "error.sourceUnreachable"
                 }
                 .into());
             }
@@ -212,7 +413,7 @@ impl Sources {
         {
             let retry = retry_seconds(header(header::RETRY_AFTER).as_deref(), now.timestamp());
             let reason = if status == StatusCode::TOO_MANY_REQUESTS {
-                "sec.rateLimited"
+                SecError::RateLimited
             } else {
                 let mut page = Vec::new();
                 while page.len() < 8192 {
@@ -223,7 +424,7 @@ impl Sources {
                 }
                 sec_denial(&page)
             };
-            if reason == "sec.rateLimited" {
+            if reason == SecError::RateLimited {
                 w.backoff(host, Some(retry.unwrap_or(0).max(600)), 600)?;
             } else if retry.is_some() {
                 w.backoff(host, retry, 60)?;
@@ -237,7 +438,7 @@ impl Sources {
                 if status.as_u16() == 429 { 60 } else { 5 },
             )?;
             if sec_host(host) {
-                return Err("sec.unavailable".into());
+                return Err(SecError::Unavailable.into());
             }
             return Err(format!("数据源返回 HTTP {status}，{wait} 秒后再试"));
         }
@@ -264,19 +465,18 @@ impl Sources {
             etag: header(header::ETAG),
             modified: header(header::LAST_MODIFIED),
         };
-        let mut buf = vec![];
-        while let Some(bytes) = res.chunk().await.map_err(|_| {
-            if sec_host(host) {
-                "sec.unavailable"
-            } else {
-                "数据传输中断"
-            }
-        })? {
-            if buf.len() + bytes.len() > max {
-                return Err(format!("来源响应超过 {} KB", max / 1024));
-            }
-            buf.extend_from_slice(&bytes)
-        }
+        let buf = crate::net::read_capped(&mut res, max)
+            .await
+            .map_err(|err| match err {
+                crate::net::ReadCappedError::TooLarge => format!("来源响应超过 {} KB", max / 1024),
+                crate::net::ReadCappedError::Interrupted => {
+                    if sec_host(host) {
+                        SecError::Unavailable.into()
+                    } else {
+                        "数据传输中断".into()
+                    }
+                }
+            })?;
         self.access(epoch)?;
         w.success(host)?;
         Ok((Some(buf), stamp))
@@ -387,13 +587,13 @@ mod tests {
     fn sec_denials_report_the_observed_cause() {
         assert_eq!(
             sec_denial(b"<title>SEC.gov | Request Rate Threshold Exceeded</title>"),
-            "sec.rateLimited"
+            SecError::RateLimited
         );
         assert_eq!(
             sec_denial(b"<h1>Your Request Originates from an Undeclared Automated Tool</h1>"),
-            "sec.undeclared"
+            SecError::Undeclared
         );
-        assert_eq!(sec_denial(b"Access denied"), "sec.forbidden");
+        assert_eq!(sec_denial(b"Access denied"), SecError::Forbidden);
     }
 
     #[tokio::test]
@@ -487,8 +687,20 @@ mod tests {
                 .unwrap_err(),
             "sec.cooldown"
         );
+        assert!(w
+            .sec_cooldown_remaining_secs()
+            .is_some_and(|secs| (590..=605).contains(&secs)));
         assert_eq!(
             w.reserve("data.sec.gov", now + 610_000, 200, None).unwrap(),
+            0
+        );
+        // Re-arm cooldown and verify clear_sec_cooldown lifts it immediately.
+        w.backoff("www.sec.gov", Some(600), 600).unwrap();
+        assert!(w.sec_cooldown_remaining_secs().is_some());
+        w.clear_sec_cooldown().unwrap();
+        assert_eq!(w.sec_cooldown_remaining_secs(), None);
+        assert_eq!(
+            w.reserve("data.sec.gov", now + 610_500, 200, None).unwrap(),
             0
         );
         assert!(w

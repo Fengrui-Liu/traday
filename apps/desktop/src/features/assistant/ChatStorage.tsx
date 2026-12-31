@@ -15,6 +15,7 @@ import type { remoteHistory, Transcript } from "../../lib/ipc/assistant"
 import type { Filters } from "../boards/board"
 import type { Preview } from "../boards/dashboardPlan"
 import { tr } from "../../lib/i18n"
+import type { ImageAttachmentPayload } from "./llm"
 
 const MAX_THREADS = 50
 
@@ -25,7 +26,128 @@ const titleOf = (message: Message) => {
   return text.replace(/\s+/g, " ").trim().slice(0, 60) || tr("nav.newChat")
 }
 
+export type SyncContext = {
+  refresh?: (id: string) => Promise<Message[]>
+  threadId: string | null
+  loading: boolean
+  isRunning: boolean
+}
+
+// Tracks an active transcript sync context so any in-flight background or manual
+// refresh is immediately invalidated whenever the thread, provider, loading, or
+// running state changes (or the component unmounts).
+export function createTranscriptSyncGuard(initial: SyncContext) {
+  let seq = 0
+  let ctx = initial
+  let disposed = false
+
+  return {
+    update(next: SyncContext) {
+      if (
+        next.refresh !== ctx.refresh ||
+        next.threadId !== ctx.threadId ||
+        next.loading !== ctx.loading ||
+        next.isRunning !== ctx.isRunning
+      ) {
+        seq += 1
+      }
+      ctx = next
+    },
+    invalidate() {
+      seq += 1
+    },
+    dispose() {
+      disposed = true
+      seq += 1
+    },
+    begin(): (() => boolean) | null {
+      if (disposed || !ctx.refresh || !ctx.threadId || ctx.loading || ctx.isRunning) return null
+      const token = ++seq
+      const { refresh, threadId } = ctx
+      return () =>
+        !disposed &&
+        token === seq &&
+        ctx.refresh === refresh &&
+        ctx.threadId === threadId &&
+        !ctx.loading &&
+        !ctx.isRunning
+    },
+  }
+}
+
 // Retain only locally validated previews for matching turns. Never replay a tool from a transcript.
+export function extractRetryableTurn(
+  messages: Message[],
+): { prompt: string; priorMessages: Message[] } | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role !== "user") continue
+    const text = typeof m.content === "string" ? m.content.trim() : ""
+    if (!text) return null
+    return { prompt: m.content as string, priorMessages: messages.slice(0, i) }
+  }
+  return null
+}
+
+const MAX_RETRY_ATTACHMENT_THREADS = 5
+
+// Preserves image payloads from a failed turn in memory so "Retry turn" can
+// re-send them (including repeated retries or image-only turns) without
+// mutating newly staged composer attachments or persisting base64 in storage.
+export function createRetryAttachmentStore() {
+  const saved = new Map<string, { prompt: string; images: ImageAttachmentPayload[] }>()
+  let armed: { threadKey: string; prompt: string; images: ImageAttachmentPayload[] } | null = null
+
+  return {
+    consumeForSend(
+      threadKey: string,
+      prompt: string,
+      takeStaged: () => ImageAttachmentPayload[],
+    ): ImageAttachmentPayload[] {
+      if (
+        armed &&
+        armed.prompt === prompt &&
+        (armed.threadKey === threadKey || armed.threadKey === "__pending__")
+      ) {
+        const images = armed.images
+        armed = null
+        saved.set(threadKey, { prompt, images })
+        return images
+      }
+      armed = null
+      const staged = takeStaged()
+      if (staged.length > 0) {
+        saved.delete(threadKey)
+        saved.set(threadKey, { prompt, images: staged })
+        if (saved.size > MAX_RETRY_ATTACHMENT_THREADS) {
+          const oldest = saved.keys().next().value
+          if (oldest !== undefined && oldest !== threadKey) saved.delete(oldest)
+        }
+      } else {
+        saved.delete(threadKey)
+      }
+      return staged
+    },
+    armRetry(threadKey: string, prompt: string): boolean {
+      const entry = saved.get(threadKey)
+      if (!entry || entry.prompt !== prompt || entry.images.length === 0) {
+        armed = null
+        return false
+      }
+      armed = { threadKey, prompt, images: entry.images }
+      return true
+    },
+    clearThread(threadKey: string) {
+      saved.delete(threadKey)
+      if (armed?.threadKey === threadKey) armed = null
+    },
+    clearAll() {
+      saved.clear()
+      armed = null
+    },
+  }
+}
+
 export function mergeHistory(history: Transcript, local: Message[]): Message[] {
   const live = new Map<string, Message[]>()
   const groups: Message[][] = []
@@ -39,6 +161,8 @@ export function mergeHistory(history: Transcript, local: Message[]): Message[] {
     group?.push(message)
   }
   const used = new Set<Message[]>()
+  const hasReply = (g: Message[]) =>
+    g.some((x) => x.role === "tool" || (x.role === "assistant" && Boolean(x.content)))
   const result: Message[] = []
   let retained: string | undefined
   for (const m of history) {
@@ -46,17 +170,9 @@ export function mergeHistory(history: Transcript, local: Message[]): Message[] {
       retained = undefined
       let messages = m.clientId ? live.get(m.clientId) : undefined
       if (!messages && !m.clientId) {
-        messages = groups.find(
-          (g) =>
-            !used.has(g) && g[0]?.content === m.content && g.some((x) => x.role === "assistant" && x.content),
-        )
+        messages = groups.find((g) => !used.has(g) && g[0]?.content === m.content && hasReply(g))
       }
-      if (
-        messages &&
-        !used.has(messages) &&
-        messages[0].content === m.content &&
-        messages.some((x) => x.role === "assistant" && x.content)
-      ) {
+      if (messages && !used.has(messages) && messages[0].content === m.content && hasReply(messages)) {
         used.add(messages)
         result.push(...messages)
         retained = m.turnId
@@ -138,7 +254,10 @@ export function sessionChatStorage(remote?: ReturnType<typeof remoteHistory>) {
     thread: {
       async listThreads() {
         if (remote) {
-          const incoming = await remote.list()
+          const incoming = (await remote.list()).map((t) => ({
+            ...t,
+            title: t.title?.trim() || tr("nav.newChat"),
+          }))
           const ids = new Set(incoming.map((t) => t.id))
           for (const id of ids) pending.delete(id)
           const created = read<Thread[]>(THREADS, []).filter((t) => pending.has(t.id))
@@ -208,15 +327,24 @@ export function SaveMessages({
   refresh,
   clear,
   startThread,
+  queuedPrompt,
+  consumeQueuedPrompt,
+  prepareRetryAttachments,
+  clearRetryAttachments,
 }: {
   save: ReturnType<typeof sessionChatStorage>["save"]
   refresh?: ReturnType<typeof sessionChatStorage>["refresh"]
   clear: () => void
   startThread: Ref<() => void>
+  queuedPrompt?: { id: string; text: string } | null
+  consumeQueuedPrompt?: (id: string) => void
+  prepareRetryAttachments?: (threadKey: string, prompt: string) => void
+  clearRetryAttachments?: (threadKey: string) => void
 }) {
   const { t } = useTranslation()
   const messages = useThread((s) => s.messages)
   const isRunning = useThread((s) => s.isRunning)
+  const processMessage = useThread((s) => s.processMessage)
   const newThread = useThreadList((s) => s.switchToNewThread)
   useImperativeHandle(startThread, () => newThread, [newThread])
   const threadId = useThreadList((s) => s.selectedThreadId)
@@ -228,8 +356,29 @@ export function SaveMessages({
   const threadError = useThread((s) => s.threadError)
   const listError = useThreadList((s) => s.threadListError)
   const [syncError, setSyncError] = useState("")
+  const [syncing, setSyncing] = useState(false)
+  const [syncNotice, setSyncNotice] = useState("")
   const [retry, setRetry] = useState(0)
+  const syncGuard = useRef<ReturnType<typeof createTranscriptSyncGuard> | null>(null)
+  if (!syncGuard.current) {
+    syncGuard.current = createTranscriptSyncGuard({ refresh, threadId, loading, isRunning })
+  }
+  syncGuard.current.update({ refresh, threadId, loading, isRunning })
   useEffect(() => () => cancel(), [cancel])
+  useEffect(() => {
+    const guard = syncGuard.current
+    return () => {
+      guard?.dispose()
+    }
+  }, [])
+  useEffect(() => {
+    if (!queuedPrompt || isRunning || loading) return
+    syncGuard.current?.invalidate()
+    setSyncing(false)
+    consumeQueuedPrompt?.(queuedPrompt.id)
+    newThread()
+    void processMessage({ role: "user", content: queuedPrompt.text })
+  }, [queuedPrompt, isRunning, loading, consumeQueuedPrompt, newThread, processMessage])
   useEffect(() => {
     if (previous.current && previous.current !== threadId) clear()
     previous.current = threadId
@@ -240,24 +389,34 @@ export function SaveMessages({
     if (threadId && !isRunning && !loading && messages.length > 0) save(threadId, messages)
   }, [threadId, isRunning, loading, messages, save])
   useEffect(() => {
+    const guard = syncGuard.current
+    guard?.invalidate()
+    setSyncing(false)
     setSyncError("")
-    if (!refresh || loading || isRunning) return
+    setSyncNotice("")
+    if (!refresh || loading || isRunning) {
+      return () => {
+        guard?.invalidate()
+      }
+    }
     // OpenUI's async getMessages has no check for a later selection. Fetch here
-    // so a late Codex reply can never replace a different chat or a new turn.
+    // so a late CLI reply can never replace a different chat or a new turn.
     let current = true
-    let sequence = 0
     function sync() {
-      if (!threadId || !refresh) return
-      const request = ++sequence
-      refresh(threadId)
+      if (!threadId || !refresh || !guard) return
+      const targetThread = threadId
+      const targetRefresh = refresh
+      const isCurrent = guard.begin()
+      if (!isCurrent) return
+      targetRefresh(targetThread)
         .then((next) => {
-          if (current && request === sequence) {
+          if (current && isCurrent()) {
             setSyncError("")
             if (next.length) setMessages(next)
           }
         })
         .catch((e) => {
-          if (current && request === sequence && !threadError) setSyncError(String(e))
+          if (current && isCurrent() && !threadError) setSyncError(String(e))
         })
     }
     function focus() {
@@ -268,21 +427,84 @@ export function SaveMessages({
     window.addEventListener("focus", focus)
     return () => {
       current = false
+      guard?.invalidate()
       window.removeEventListener("focus", focus)
     }
   }, [refresh, threadId, loading, isRunning, setMessages, loadThreads, threadError, retry])
-  if (!refresh || (!syncError && !listError)) return null
+
+  const retryTurn = !isRunning && !loading && threadError ? extractRetryableTurn(messages) : null
+
+  async function syncFromRemote() {
+    const guard = syncGuard.current
+    if (!guard || !refresh || !threadId || syncing || loading || isRunning) return
+    const targetRefresh = refresh
+    const targetThread = threadId
+    const isCurrent = guard.begin()
+    if (!isCurrent) return
+    setSyncing(true)
+    setSyncNotice("")
+    setSyncError("")
+    loadThreads()
+    try {
+      const next = await targetRefresh(targetThread)
+      if (!isCurrent()) return
+      if (next.length) {
+        clearRetryAttachments?.(targetThread)
+        setMessages(next)
+      } else setSyncNotice(t("chat.syncSessionEmpty"))
+    } catch (e) {
+      if (isCurrent()) setSyncNotice(String(e))
+    } finally {
+      if (isCurrent()) setSyncing(false)
+    }
+  }
+
+  function retryLastTurn() {
+    if (!retryTurn || isRunning || loading) return
+    syncGuard.current?.invalidate()
+    setSyncing(false)
+    setSyncNotice("")
+    prepareRetryAttachments?.(threadId || "__pending__", retryTurn.prompt)
+    setMessages(retryTurn.priorMessages)
+    void processMessage({ role: "user", content: retryTurn.prompt })
+  }
+
+  const showSyncError = Boolean(refresh && (syncError || listError))
+  const showRecovery = Boolean(!isRunning && !loading && threadError && (retryTurn || (refresh && threadId)))
+  if (!showSyncError && !showRecovery) return null
   return (
-    <div className="codex-sync-error" role="status">
-      {syncError || t("chat.loadChatsFailed", { error: String(listError) })}{" "}
-      <button
-        onClick={() => {
-          loadThreads()
-          setRetry((x) => x + 1)
-        }}
-      >
-        {t("common.retry")}
-      </button>
-    </div>
+    <>
+      {showSyncError && (
+        <div className="codex-sync-error" role="status">
+          <span>{syncError || t("chat.loadChatsFailed", { error: String(listError) })}</span>
+          <button
+            type="button"
+            onClick={() => {
+              loadThreads()
+              setRetry((x) => x + 1)
+            }}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+      {showRecovery && (
+        <div className="chat-recovery-bar" role="status">
+          <span>{syncNotice || t("chat.recoveryHint")}</span>
+          <div className="chat-recovery-actions">
+            {retryTurn && (
+              <button type="button" onClick={retryLastTurn}>
+                {t("chat.retryTurn")}
+              </button>
+            )}
+            {refresh && threadId && (
+              <button type="button" disabled={syncing} onClick={() => void syncFromRemote()}>
+                {syncing ? t("chat.syncingSession") : t("chat.syncSession")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </>
   )
 }

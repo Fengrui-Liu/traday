@@ -7,11 +7,15 @@ use crate::warehouse::{dataset::Plan, Stamp};
 use reqwest::Url;
 use serde::Serialize;
 
-#[derive(Deserialize, Serialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
+#[ts(rename = "TableInput")]
 pub struct Endpoint {
+    #[schemars(length(min = 1, max = 48))]
     pub name: String,
+    #[schemars(length(min = 1, max = 2048))]
     pub url: String,
+    #[schemars(length(max = 160))]
     pub path: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,7 +52,7 @@ impl Endpoint {
         validate_url(&self.url)
     }
     pub fn proposal(args: Value, question: &str) -> Result<Value> {
-        let input: Self = serde_json::from_value(args).map_err(|_| "请核对连接参数")?;
+        let input: Self = crate::tools::parse_validated(args)?;
         input.validate()?;
         if !question.match_indices(input.url.as_str()).any(|(i, _)| {
             let rest = &question[i + input.url.len()..];

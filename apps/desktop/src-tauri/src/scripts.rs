@@ -4,7 +4,7 @@
 use crate::{
     model::Result,
     sources::Sources,
-    tools::{Caller, InterpreterRequest},
+    tools::{parse_validated, Caller, InterpreterRequest, ToolSpec},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -29,11 +29,14 @@ const MAX_CODE: usize = 32 * 1024;
 const TIMEOUT: &str = "本地计算超时，请缩小数据范围或优化脚本";
 const MAX_SCRIPTS: usize = 16;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Script {
+    #[schemars(regex(pattern = "^calc_[a-zA-Z0-9_]{1,56}$"))]
     pub name: String,
+    #[schemars(length(min = 1, max = 32768))]
     pub code: String,
+    #[schemars(length(min = 1, max = 8))]
     pub tools: BTreeSet<String>,
 }
 
@@ -42,13 +45,16 @@ pub struct Script {
 struct Create {
     #[schemars(regex(pattern = "^calc_[a-zA-Z0-9_]{1,56}$"))]
     name: String,
+    #[schemars(length(min = 1, max = 32768))]
     code: String,
     args: BTreeMap<String, Value>,
 }
 
-pub fn definition() -> Value {
-    json!({"name": CREATE,"callers":["agent"],"parameters":crate::tools::parameters::<Create>(),
-    "description":"创建或更新一个命名的本地计算脚本并用真实数据试跑。name 用 calc_ 开头。code 为同步 JavaScript 函数体（不包函数），用 args 读取筛选参数，以 tool('工具名', {connection:连接id, ...}) 读取已授权的共享数据工具。至少一次，最多8次。禁止网络、文件、异步和模拟数据。return {rows:[对象,...], 其他字段...}。args 为本次试跑的真实参数。成功后在 OpenUI 使用 Query('脚本名', {同名参数:筛选值}, {rows:[]})，字符串使用双引号。脚本随用户确认的组件保存，错误可修改后重试。"})
+pub fn definition() -> ToolSpec {
+    ToolSpec::agent::<Create>(
+        CREATE,
+        "创建或更新一个命名的本地计算脚本并用真实数据试跑。name 用 calc_ 开头。code 为同步 JavaScript 函数体（不包函数），用 args 读取筛选参数，以 tool('工具名', {connection:连接id, ...}) 读取已授权的共享数据工具。至少一次，最多8次。禁止网络、文件、异步和模拟数据。return {rows:[对象,...], 其他字段...}。args 为本次试跑的真实参数。成功后在 OpenUI 使用 Query('脚本名', {同名参数:筛选值}, {rows:[]})，字符串使用双引号。脚本随用户确认的组件保存，错误可修改后重试。",
+    )
 }
 
 impl Script {
@@ -69,11 +75,9 @@ impl Script {
     }
 }
 
-pub fn validate(value: &Value) -> Result<()> {
-    let scripts: Vec<Script> =
-        serde_json::from_value(value.clone()).map_err(|_| "计算脚本格式无效")?;
+pub fn validate_list(scripts: &[Script]) -> Result<()> {
     let mut names = BTreeSet::new();
-    for s in &scripts {
+    for s in scripts {
         s.check()?;
         if s.tools.is_empty() || !names.insert(&s.name) || names.len() > MAX_SCRIPTS {
             return Err("计算脚本重复、过多或未绑定数据".into());
@@ -137,8 +141,7 @@ pub async fn create(
     date: &str,
     epoch: u64,
 ) -> Result<(Script, Value)> {
-    let Create { name, code, args } =
-        serde_json::from_value(input).map_err(|_| "请提供 name、code 和 args 对象")?;
+    let Create { name, code, args } = parse_validated(input)?;
     let mut script = Script {
         name,
         code,

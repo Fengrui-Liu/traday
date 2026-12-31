@@ -4,6 +4,7 @@ import { Button, Input, SwitchItem } from "@openuidev/react-ui"
 import { Cpu, Database, LockKeyhole, Monitor, Plus, SlidersHorizontal, Trash2 } from "lucide-react"
 import { Checkbox, PageHeader, Select } from "../../components/Controls"
 import { AIRuntimePicker } from "./AIRuntimePicker"
+import type { BrokerSyncRequest } from "./brokerages"
 import { ConnectionsPanel } from "./Connections"
 import { activeRuntimeId, runtimeCopy } from "./runtime"
 import { getNewsStatus, saveNewsFeeds } from "../../lib/ipc/news"
@@ -212,6 +213,7 @@ export function SettingsPage({
   setDate,
   configure,
   onKeysChanged,
+  onSyncBrokerage,
   notify,
 }: {
   settings: PreferencesState
@@ -220,6 +222,7 @@ export function SettingsPage({
   setDate: (date: string) => void
   configure: (next: Catalog) => void
   onKeysChanged?: () => void
+  onSyncBrokerage?: (req: BrokerSyncRequest) => void
   notify: (message: string) => void
 }) {
   const { t } = useTranslation()
@@ -280,7 +283,12 @@ export function SettingsPage({
                 )
               }
             >
-              <AIRuntimePicker settings={settings} notify={notify} visible={openSections.ai} />
+              <AIRuntimePicker
+                settings={settings}
+                onSyncBrokerage={onSyncBrokerage}
+                notify={notify}
+                visible={openSections.ai}
+              />
             </SettingsSection>
 
             <SettingsSection

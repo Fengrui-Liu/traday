@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  RefreshCw,
   RotateCw,
   ShieldCheck,
   Terminal,
@@ -21,6 +22,7 @@ import {
   formatBrokerageDetail,
   protocolLabelFor,
   type BrokerSpec,
+  type BrokerSyncRequest,
 } from "./brokerages"
 import { runtimeCopy, type CliRuntimeId } from "./runtime"
 
@@ -31,6 +33,7 @@ export function BrokerageSetupModal({
   cliInstalled,
   onClose,
   onRefresh,
+  onSyncBrokerage,
   notify,
 }: {
   cliId: CliRuntimeId
@@ -39,6 +42,7 @@ export function BrokerageSetupModal({
   cliInstalled: boolean
   onClose: () => void
   onRefresh: () => Promise<void>
+  onSyncBrokerage?: (req: BrokerSyncRequest) => void
   notify: (message: string) => void
 }) {
   const { t } = useTranslation()
@@ -196,6 +200,27 @@ export function BrokerageSetupModal({
             >
               {scanning ? t("ai.setup.scanning") : t("ai.setup.recheck")}
             </Button>
+            {cliInstalled &&
+              onSyncBrokerage &&
+              detected &&
+              (detected.status === "connected" || detected.status === "configured") && (
+                <Button
+                  size="small"
+                  iconLeft={<RefreshCw size={12} />}
+                  onClick={() => {
+                    onClose()
+                    onSyncBrokerage({
+                      cliId,
+                      brokerId,
+                      brokerName,
+                      serverName: detected.serverName,
+                      connectionType: detected.connectionType,
+                    })
+                  }}
+                >
+                  {t("broker.action.syncNow")}
+                </Button>
+              )}
           </div>
         </div>
       </div>

@@ -317,11 +317,6 @@
   }
 }
 
-@keyframes nf-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 .nf-spin {
-  animation: nf-spin 0.9s linear infinite;
+  animation: traday-spin 0.9s linear infinite;
 }

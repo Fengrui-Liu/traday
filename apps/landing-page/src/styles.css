@@ -246,45 +246,6 @@
   --card-shadow: var(--card-shadow-light);
 }
 
-/* Native light-dark() color resolution (Baseline Widely Available) */
-@supports (color: light-dark(white, black)) {
-  :root,
-  :root[data-theme='dark'],
-  :root[data-theme='light'] {
-    --bg: light-dark(var(--bg-light), var(--bg-dark));
-    --ink: light-dark(var(--ink-light), var(--ink-dark));
-    --dim: light-dark(var(--dim-light), var(--dim-dark));
-    --faint: light-dark(var(--faint-light), var(--faint-dark));
-    --warm: light-dark(var(--warm-light), var(--warm-dark));
-    --warm-hover: light-dark(var(--warm-hover-light), var(--warm-hover-dark));
-    --accent-serif: light-dark(var(--accent-serif-light), var(--accent-serif-dark));
-    --dot: light-dark(var(--dot-light), var(--dot-dark));
-    --line: light-dark(var(--line-light), var(--line-dark));
-    --surface: light-dark(var(--surface-light), var(--surface-dark));
-    --surface-hover: light-dark(var(--surface-hover-light), var(--surface-hover-dark));
-    --surface-warm: light-dark(var(--surface-warm-light), var(--surface-warm-dark));
-    --surface-row: light-dark(var(--surface-row-light), var(--surface-row-dark));
-    --surface-btn: light-dark(var(--surface-btn-light), var(--surface-btn-dark));
-    --surface-pill: light-dark(var(--surface-pill-light), var(--surface-pill-dark));
-    --stock-ink: light-dark(var(--stock-ink-light), var(--stock-ink-dark));
-    --spark: light-dark(var(--spark-light), var(--spark-dark));
-    --guide: light-dark(var(--guide-light), var(--guide-dark));
-    --trend: light-dark(var(--trend-light), var(--trend-dark));
-    --halo: light-dark(var(--halo-light), var(--halo-dark));
-    --point-active: light-dark(var(--point-active-light), var(--point-active-dark));
-    --bar: light-dark(var(--bar-light), var(--bar-dark));
-    --bar-active: light-dark(var(--bar-active-light), var(--bar-active-dark));
-    --track-bg: light-dark(var(--track-bg-light), var(--track-bg-dark));
-    --rail-idle: light-dark(var(--rail-idle-light), var(--rail-idle-dark));
-    --rail-disabled: light-dark(var(--rail-disabled-light), var(--rail-disabled-dark));
-    --rail-dot: light-dark(var(--rail-dot-light), var(--rail-dot-dark));
-    --radio-border: light-dark(var(--radio-border-light), var(--radio-border-dark));
-    --selection-bg: light-dark(var(--selection-bg-light), var(--selection-bg-dark));
-    --card-bg: light-dark(var(--card-bg-light), var(--card-bg-dark));
-    --stage-bg: light-dark(var(--stage-bg-light), var(--stage-bg-dark));
-  }
-}
-
 ::selection {
   background: var(--selection-bg);
   color: var(--ink);

@@ -62,17 +62,124 @@ describe("bilingual i18n dictionary and locale switching", () => {
       "NVDA FY2027 Q2 (GAAP) 已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次",
     )
 
+    const httpStatusPayload = JSON.stringify({
+      key: "error.httpStatus",
+      params: { status: "502 Bad Gateway" },
+    })
+    const controlCharsPayload = JSON.stringify({
+      key: "error.envControlChars",
+      params: { field: "ai.setup.modelIdLabel" },
+    })
+    const stalePortfolioPayload = JSON.stringify({
+      key: "error.portfolioStaleSnapshot",
+      params: { account: "ibkr:U***5555", asOf: "2026-03-29", latest: "2026-03-30" },
+    })
+    const invalidDatePayload = JSON.stringify({
+      key: "error.portfolioInvalidDate",
+      params: { field: "asOf", value: "2026-02-30" },
+    })
+    const cliLoginPayload = JSON.stringify({
+      key: "error.cliLoginHint",
+      params: { cmd: "agy login" },
+    })
+    const cliRpcDetailPayload = JSON.stringify({
+      key: "error.cliRpcTimeoutDetail",
+      params: { cli: "Codex", method: "thread/start", detail: "sqlite lock timeout" },
+    })
+    syncAppLocale("en")
+    expect(localizeIpcMessage(httpStatusPayload)).toBe("Compatible endpoint returned HTTP 502 Bad Gateway.")
+    expect(localizeIpcMessage(controlCharsPayload)).toBe(
+      "Model ID cannot contain newlines or control characters.",
+    )
+    expect(localizeIpcMessage(stalePortfolioPayload)).toBe(
+      "Account ibkr:U***5555 already has a newer portfolio snapshot (2026-03-30); older snapshot 2026-03-29 cannot overwrite current holdings. Undo the newer sync batch first to roll back.",
+    )
+    expect(localizeIpcMessage(invalidDatePayload)).toBe(
+      "asOf must use YYYY-MM-DD format (received: 2026-02-30).",
+    )
+    expect(localizeIpcMessage(cliLoginPayload)).toBe(
+      "Run `agy login` in a terminal to sign in, then retry in Traday.",
+    )
+    expect(localizeIpcMessage(cliRpcDetailPayload)).toBe(
+      "Codex RPC timed out (thread/start: sqlite lock timeout).",
+    )
+    expect(localizeIpcError("error.chatBusy")).toBe("This conversation is already generating a reply.")
+    syncAppLocale("zh-CN")
+    expect(localizeIpcMessage(httpStatusPayload)).toBe("兼容接口返回 HTTP 502 Bad Gateway")
+    expect(localizeIpcMessage(controlCharsPayload)).toBe("模型 ID 不能包含换行或控制字符")
+    expect(localizeIpcMessage(stalePortfolioPayload)).toBe(
+      "账户 ibkr:U***5555 已有更新的持仓快照（2026-03-30），不能用更早的 2026-03-29 覆盖当前持仓；如需回退请先撤销更新的同步批次",
+    )
+    expect(localizeIpcMessage(invalidDatePayload)).toBe("asOf 日期格式应为 YYYY-MM-DD（收到：2026-02-30）")
+    expect(localizeIpcMessage(cliLoginPayload)).toBe(
+      "请先在终端运行 `agy login` 完成登录，再回到 Traday 重试",
+    )
+    expect(localizeIpcMessage(cliRpcDetailPayload)).toBe(
+      "Codex 请求超时（thread/start：sqlite lock timeout）",
+    )
+    expect(localizeIpcError("error.chatBusy")).toBe("这条对话正在生成回复")
+
     const multiWarn = JSON.stringify([
       "news.warn.finnhubRateLimited",
       { key: "news.warn.yahooMarketUnavailable", params: { detail: "news.warn.feedTooLarge" } },
     ])
+    const toolValidationPayload = JSON.stringify({
+      key: "error.toolArgsInvalid",
+      params: {
+        detail: [
+          { key: "error.toolValidation.required", params: { field: "positions" } },
+          {
+            key: "error.toolValidation.enum",
+            params: { path: "/positions/0/market" },
+          },
+          {
+            key: "error.toolValidation.type",
+            params: { path: "error.toolValidation.root" },
+          },
+        ],
+      },
+    })
+    const presentValidationPayload = JSON.stringify({
+      key: "error.presentValidationFailed",
+      params: { detail: "Unknown component HtmlView" },
+    })
+    const fileActionApprovalPayload = JSON.stringify({
+      key: "artifact.approval.fallback.fileAction",
+      params: { action: "Edit" },
+    })
     syncAppLocale("en")
     expect(localizeIpcMessage(multiWarn)).toBe(
       "Finnhub rate limit reached; kept already-fetched items; Yahoo macro news feed is temporarily unavailable (feed response exceeds the 2 MB limit)",
     )
+    expect(localizeIpcMessage(toolValidationPayload)).toBe(
+      "Invalid tool arguments: missing required field positions; /positions/0/market is not an allowed value; arguments has an invalid type",
+    )
+    expect(localizeIpcMessage("error.toolResultTooLarge")).toBe("Result too large; narrow the query scope.")
+    expect(localizeIpcMessage("error.toolPendingAction")).toBe(
+      "Another pending action is already awaiting confirmation in this turn.",
+    )
+    expect(localizeIpcMessage(presentValidationPayload)).toBe(
+      "OpenUI validation failed: Unknown component HtmlView",
+    )
+    expect(localizeIpcMessage("artifact.approval.fallback.permissions")).toBe(
+      "Request additional permissions",
+    )
+    expect(localizeIpcMessage("artifact.approval.fallback.mcp")).toBe("MCP service confirmation")
+    expect(localizeIpcMessage(fileActionApprovalPayload)).toBe("File action · Edit")
+    expect(localizeIpcMessage("Allow reading ~/.config/traday")).toBe("Allow reading ~/.config/traday")
     syncAppLocale("zh-CN")
     expect(localizeIpcMessage(multiWarn)).toBe(
       "Finnhub 触发限流，已保留已获取部分；Yahoo 宏观资讯源暂不可用（资讯源响应超过 2 MB 限制）",
     )
+    expect(localizeIpcMessage(toolValidationPayload)).toBe(
+      "工具参数校验失败：缺少必填字段 positions；/positions/0/market 不在允许的枚举值范围内；请求参数 字段类型无效",
+    )
+    expect(localizeIpcMessage("error.toolResultTooLarge")).toBe("返回结果过大，请缩小查询范围")
+    expect(localizeIpcMessage("error.toolPendingAction")).toBe("本轮已有待确认的操作，请先完成确认后再继续")
+    expect(localizeIpcMessage(presentValidationPayload)).toBe("OpenUI 校验失败：Unknown component HtmlView")
+    expect(localizeIpcMessage("artifact.approval.fallback.permissions")).toBe("请求额外权限")
+    expect(localizeIpcMessage("artifact.approval.fallback.mcp")).toBe("MCP 服务确认")
+    expect(localizeIpcMessage(fileActionApprovalPayload)).toBe("文件操作 · Edit")
+    expect(localizeIpcMessage("Allow reading ~/.config/traday")).toBe("Allow reading ~/.config/traday")
   })
 })

@@ -142,7 +142,7 @@ globalThis.__tradayValidateOpenUI = function (payloadJson) {
         if (n.k === "Comp") {
           if (n.name === "Query") {
             if (n !== expr || n.args[0]?.k !== "Str" || n.args.length !== 3) {
-              throw Error("仅允许独立的只读 Query(\\"工具名\\", {参数}, {空默认})")
+              throw Error("仅允许 3 个参数的独立只读 Query(\\"工具名\\", {参数}, {空默认})，不要传入刷新间隔等第 4 个参数")
             }
             if (!emptyDefault(n.args[2])) {
               throw Error("Query 默认值只能为空（如 {rows: []}），不能内置模拟数据")

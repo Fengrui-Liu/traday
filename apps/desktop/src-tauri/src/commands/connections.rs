@@ -5,7 +5,7 @@ pub(crate) fn edit_connection(app: tauri::AppHandle, dir: State<PathBuf>) -> Res
     let path = dir.join("connection.env");
     if path.exists() {
         if !path.is_file() || path.is_symlink() {
-            return Err("无法打开连接配置".into());
+            return Err("error.connectionFileOpen".into());
         }
     } else {
         use std::io::Write;
@@ -18,11 +18,11 @@ pub(crate) fn edit_connection(app: tauri::AppHandle, dir: State<PathBuf>) -> Res
         }
         opts.open(&path)
             .and_then(|mut f| f.write_all(b"TRADAY_BASE_URL=\nTRADAY_MODEL=\nTRADAY_API_KEY=\n\n# TRADAY_SEC_USER_AGENT=\n\n# TRADAY_MCP_QUOTES_URL=\n# TRADAY_MCP_QUOTES_TOKEN=\n"))
-            .map_err(|_| "无法初始化连接配置")?;
+            .map_err(|_| "error.connectionFileInit")?;
     }
     app.opener()
         .open_path(path.to_string_lossy(), None::<&str>)
-        .map_err(|_| "请用本机文本编辑器打开 connection.env".into())
+        .map_err(|_| "error.connectionFileEdit".into())
 }
 #[tauri::command]
 pub(crate) fn connections(
@@ -47,12 +47,14 @@ pub(crate) fn save_http_connection(
 #[tauri::command]
 pub(crate) async fn test_connection(
     dir: State<'_, PathBuf>,
-    provider: String,
+    provider: model::Provider,
     input: Option<model::HttpConnectionInput>,
 ) -> Result<Value> {
-    match provider.as_str() {
-        "codex" | "claude" | "antigravity" => model::test_cli(&provider).await,
-        "http" => {
+    match provider {
+        model::Provider::Codex | model::Provider::Claude | model::Provider::Antigravity => {
+            model::test_cli(provider).await
+        }
+        model::Provider::Http => {
             let endpoint = match input {
                 Some(draft) => model::Endpoint::from_input(&dir, &draft)?,
                 None => model::Endpoint::read(&dir)?,
@@ -60,7 +62,6 @@ pub(crate) async fn test_connection(
             let message = endpoint.test_probe().await?;
             Ok(json!({ "ok": true, "message": message }))
         }
-        _ => Err("不支持的 AI 连接类型".into()),
     }
 }
 
@@ -76,6 +77,7 @@ pub(crate) fn data_source_keys(
 pub(crate) fn save_data_source_key(
     dir: State<PathBuf>,
     news_rt: State<news::NewsRuntime>,
+    sources: State<Arc<sources::Sources>>,
     source: String,
     value: Option<String>,
 ) -> Result<Value> {
@@ -86,8 +88,9 @@ pub(crate) fn save_data_source_key(
         }
         "sec" => {
             crate::connection_env::upsert_key(&dir, "TRADAY_SEC_USER_AGENT", value.as_deref())?;
+            sources.warehouse.clear_sec_cooldown()?;
         }
-        _ => return Err("不支持的数据源配置项".into()),
+        _ => return Err("error.unsupportedDataSource".into()),
     }
     crate::connection_env::data_source_keys_status(&dir, &news_rt)
 }
@@ -96,6 +99,7 @@ pub(crate) fn save_data_source_key(
 pub(crate) async fn test_data_source_key(
     dir: State<'_, PathBuf>,
     news_rt: State<'_, news::NewsRuntime>,
+    sources: State<'_, Arc<sources::Sources>>,
     source: String,
     draft: Option<String>,
 ) -> Result<Value> {
@@ -108,9 +112,9 @@ pub(crate) async fn test_data_source_key(
                     .map(|(k, _, _)| k)
                     .ok_or("finnhub.missingKey")?,
             };
-            news::verify_finnhub_key(&key).await?;
+            news::verify_finnhub_key(&sources.http_app, &key).await?;
             Ok(json!({ "ok": true, "message": "finnhub.testOk" }))
         }
-        _ => Err("该数据源不需要单独测试密钥".into()),
+        _ => Err("error.dataSourceNoKeyTest".into()),
     }
 }

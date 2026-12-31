@@ -176,7 +176,26 @@ fn num(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| n.is_finite())
 }
 
-pub(crate) fn parse_metrics(symbol: &str, data: &Value, observed: &str) -> Result<Value> {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FinnhubMetrics {
+    pub market_cap_m: Option<f64>,
+    pub pe_ttm: Option<f64>,
+    pub ps_ttm: Option<f64>,
+    pub pb_quarterly: Option<f64>,
+    pub beta: Option<f64>,
+    pub week52_high: Option<f64>,
+    pub week52_low: Option<f64>,
+    pub dividend_yield_pct: Option<f64>,
+    pub revenue_growth_ttm_yoy: Option<f64>,
+    pub eps_growth_ttm_yoy: Option<f64>,
+    pub gross_margin_ttm: Option<f64>,
+    pub operating_margin_ttm: Option<f64>,
+    pub net_margin_ttm: Option<f64>,
+    pub roe_ttm: Option<f64>,
+    pub roa_ttm: Option<f64>,
+}
+
+pub(crate) fn parse_metrics(symbol: &str, data: &Value) -> Result<FinnhubMetrics> {
     let m = data
         .get("metric")
         .and_then(Value::as_object)
@@ -185,25 +204,23 @@ pub(crate) fn parse_metrics(symbol: &str, data: &Value, observed: &str) -> Resul
         return Err(format!("Finnhub 暂无 {symbol} 的财务指标"));
     }
     let get = |k: &str| m.get(k).and_then(num);
-    Ok(json!({
-        "symbol": symbol,
-        "observed_at": observed,
-        "market_cap_m": get("marketCapitalization"),
-        "pe_ttm": get("peTTM"),
-        "ps_ttm": get("psTTM"),
-        "pb_quarterly": get("pbQuarterly"),
-        "beta": get("beta"),
-        "week52_high": get("52WeekHigh"),
-        "week52_low": get("52WeekLow"),
-        "dividend_yield_pct": get("dividendYieldIndicatedAnnual"),
-        "revenue_growth_ttm_yoy": get("revenueGrowthTTMYoy"),
-        "eps_growth_ttm_yoy": get("epsGrowthTTMYoy"),
-        "gross_margin_ttm": get("grossMarginTTM"),
-        "operating_margin_ttm": get("operatingMarginTTM"),
-        "net_margin_ttm": get("netProfitMarginTTM"),
-        "roe_ttm": get("roeTTM"),
-        "roa_ttm": get("roaTTM"),
-    }))
+    Ok(FinnhubMetrics {
+        market_cap_m: get("marketCapitalization"),
+        pe_ttm: get("peTTM"),
+        ps_ttm: get("psTTM"),
+        pb_quarterly: get("pbQuarterly"),
+        beta: get("beta"),
+        week52_high: get("52WeekHigh"),
+        week52_low: get("52WeekLow"),
+        dividend_yield_pct: get("dividendYieldIndicatedAnnual"),
+        revenue_growth_ttm_yoy: get("revenueGrowthTTMYoy"),
+        eps_growth_ttm_yoy: get("epsGrowthTTMYoy"),
+        gross_margin_ttm: get("grossMarginTTM"),
+        operating_margin_ttm: get("operatingMarginTTM"),
+        net_margin_ttm: get("netProfitMarginTTM"),
+        roe_ttm: get("roeTTM"),
+        roa_ttm: get("roaTTM"),
+    })
 }
 
 async fn sync_metrics(sources: &Sources, token: &str, symbol: &str, epoch: u64) -> Result<Value> {
@@ -220,7 +237,7 @@ async fn sync_metrics(sources: &Sources, token: &str, symbol: &str, epoch: u64) 
             .map_err(|e| format!("Finnhub · {symbol} · {e}"))?;
         let parsed = match body {
             Some(data) => {
-                let row = parse_metrics(symbol, &data, &updated.observed)?;
+                let row = parse_metrics(symbol, &data)?;
                 sources.access(epoch)?;
                 Some(row)
             }
@@ -255,21 +272,21 @@ async fn sync_metrics(sources: &Sources, token: &str, symbol: &str, epoch: u64) 
                    observed_at=excluded.observed_at",
                 named_params! {
                     ":symbol": &sym_owned,
-                    ":market_cap_m": row["market_cap_m"].as_f64(),
-                    ":pe_ttm": row["pe_ttm"].as_f64(),
-                    ":ps_ttm": row["ps_ttm"].as_f64(),
-                    ":pb_quarterly": row["pb_quarterly"].as_f64(),
-                    ":beta": row["beta"].as_f64(),
-                    ":week52_high": row["week52_high"].as_f64(),
-                    ":week52_low": row["week52_low"].as_f64(),
-                    ":dividend_yield_pct": row["dividend_yield_pct"].as_f64(),
-                    ":revenue_growth_ttm_yoy": row["revenue_growth_ttm_yoy"].as_f64(),
-                    ":eps_growth_ttm_yoy": row["eps_growth_ttm_yoy"].as_f64(),
-                    ":gross_margin_ttm": row["gross_margin_ttm"].as_f64(),
-                    ":operating_margin_ttm": row["operating_margin_ttm"].as_f64(),
-                    ":net_margin_ttm": row["net_margin_ttm"].as_f64(),
-                    ":roe_ttm": row["roe_ttm"].as_f64(),
-                    ":roa_ttm": row["roa_ttm"].as_f64(),
+                    ":market_cap_m": row.market_cap_m,
+                    ":pe_ttm": row.pe_ttm,
+                    ":ps_ttm": row.ps_ttm,
+                    ":pb_quarterly": row.pb_quarterly,
+                    ":beta": row.beta,
+                    ":week52_high": row.week52_high,
+                    ":week52_low": row.week52_low,
+                    ":dividend_yield_pct": row.dividend_yield_pct,
+                    ":revenue_growth_ttm_yoy": row.revenue_growth_ttm_yoy,
+                    ":eps_growth_ttm_yoy": row.eps_growth_ttm_yoy,
+                    ":gross_margin_ttm": row.gross_margin_ttm,
+                    ":operating_margin_ttm": row.operating_margin_ttm,
+                    ":net_margin_ttm": row.net_margin_ttm,
+                    ":roe_ttm": row.roe_ttm,
+                    ":roa_ttm": row.roa_ttm,
                     ":observed_at": observed,
                 },
             )?;
@@ -693,11 +710,11 @@ mod tests {
                 "beta": 1.65
             }
         });
-        let row = parse_metrics("NVDA", &payload, "2026-10-10T00:00:00Z").unwrap();
-        assert_eq!(row["market_cap_m"], 3_200_000.0);
-        assert_eq!(row["pe_ttm"], 42.5);
-        assert!(row["ps_ttm"].is_null());
-        assert!(parse_metrics("NVDA", &json!({"metric": {}}), "2026-10-10T00:00:00Z").is_err());
+        let row = parse_metrics("NVDA", &payload).unwrap();
+        assert_eq!(row.market_cap_m, Some(3_200_000.0));
+        assert_eq!(row.pe_ttm, Some(42.5));
+        assert_eq!(row.ps_ttm, None);
+        assert!(parse_metrics("NVDA", &json!({"metric": {}})).is_err());
     }
 
     #[tokio::test]

@@ -149,7 +149,7 @@ pub(crate) fn symbol_currency(symbol: &str) -> &'static str {
     }
 }
 
-fn next_weekday(mut d: NaiveDate) -> NaiveDate {
+pub(super) fn next_weekday(mut d: NaiveDate) -> NaiveDate {
     while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
         d = d + Days::new(1)
     }

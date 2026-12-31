@@ -9,7 +9,6 @@
 }
 .app.dark {
   --sidebar-fill: #19191c;
-  --control-ink: var(--accent);
   --control-tint: color-mix(in srgb, var(--accent) 14%, transparent);
   --window-shadow: 5px 4px 22px #0004;
 }

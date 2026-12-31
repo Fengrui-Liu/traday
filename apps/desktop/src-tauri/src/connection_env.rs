@@ -24,13 +24,13 @@ fn format_env_value(value: &str) -> String {
 /// while preserving all comments and unrelated keys with `0o600` private permissions.
 pub fn upsert_key(dir: &Path, key_name: &str, value: Option<&str>) -> Result<()> {
     if !matches!(key_name, "FINNHUB_API_KEY" | "TRADAY_SEC_USER_AGENT") {
-        return Err("不支持的配置项".into());
+        return Err("error.unsupportedDataSource".into());
     }
     let clean = match value.map(str::trim).filter(|v| !v.is_empty()) {
         Some(v) => {
             if key_name == "FINNHUB_API_KEY" {
                 if !crate::news::valid_api_key(v) {
-                    return Err("Finnhub API Key 格式无效".into());
+                    return Err("finnhub.invalidKey".into());
                 }
             } else if v.len() > 256 || v.bytes().any(|b| !b.is_ascii_graphic() && b != b' ') {
                 return Err("error.secClient".into());

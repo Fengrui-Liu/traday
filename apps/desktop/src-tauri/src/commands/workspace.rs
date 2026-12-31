@@ -88,8 +88,7 @@ pub(crate) async fn fetch_news(
     sources: State<'_, Arc<sources::Sources>>,
     input: news::NewsFetchInput,
 ) -> Result<news::NewsBatch> {
-    let online = sources.access(input.epoch)?;
-    news::fetch_batch(&db, &news_rt, &dir, online, input).await
+    news::fetch_batch(&db, &news_rt, &dir, &sources, input).await
 }
 #[tauri::command]
 pub(crate) async fn translate_news(
@@ -99,19 +98,19 @@ pub(crate) async fn translate_news(
     input: news::NewsTranslateInput,
 ) -> Result<news::NewsTranslateOutput> {
     let translator = if !input.cached_only && input.engine == "ai" {
-        match input.provider.as_deref() {
-            Some("http") => {
+        match input.provider {
+            Some(model::Provider::Http) => {
                 let endpoint = connections.select(&dir, input.http_id.as_deref())?;
                 Some(model::Translator {
-                    provider: "http".into(),
+                    provider: model::Provider::Http,
                     endpoint: Some(endpoint),
                 })
             }
-            Some(p @ ("codex" | "claude" | "antigravity")) => Some(model::Translator {
-                provider: p.into(),
+            Some(provider) => Some(model::Translator {
+                provider,
                 endpoint: None,
             }),
-            _ => None,
+            None => None,
         }
     } else {
         None

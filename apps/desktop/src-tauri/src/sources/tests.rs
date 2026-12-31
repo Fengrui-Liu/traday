@@ -583,7 +583,7 @@ async fn worker_is_bounded_and_no_arbitrary_tools() {
         ("return tool('calc_recursive',{})", "已授权"),
         (
             "return tool('price_history',{symbol:'ABC',connection:'sec'})",
-            "连接",
+            "error.toolConnectionMismatch",
         ),
         ("throw Error('trial failure')", "trial failure"),
         ("while(true){}", "超时"),

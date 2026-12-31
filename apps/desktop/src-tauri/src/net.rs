@@ -9,6 +9,35 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, String>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadCappedError {
+    Interrupted,
+    TooLarge,
+}
+
+/// Reads an HTTP response body incrementally up to `max` bytes so remote hosts
+/// cannot exhaust memory before size checks run.
+pub async fn read_capped(
+    res: &mut reqwest::Response,
+    max: usize,
+) -> std::result::Result<Vec<u8>, ReadCappedError> {
+    if res.content_length().is_some_and(|len| len > max as u64) {
+        return Err(ReadCappedError::TooLarge);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|_| ReadCappedError::Interrupted)?
+    {
+        if buf.len().saturating_add(chunk.len()) > max {
+            return Err(ReadCappedError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 #[derive(Clone, Copy)]
 pub struct UrlPolicy {
     pub allow_loopback: bool,
@@ -83,44 +112,44 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 pub fn validate_url(raw: &str, policy: UrlPolicy) -> Result<(Url, bool)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.bytes().any(|b| b <= 32 || b == 127) {
-        return Err("请输入有效的链接地址".into());
+        return Err("error.urlRequired".into());
     }
-    let url = Url::parse(trimmed).map_err(|_| "链接格式无效")?;
+    let url = Url::parse(trimmed).map_err(|_| "error.urlFormat")?;
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-        return Err("链接不允许包含用户名、密码或锚点".into());
+        return Err("error.urlCredentials".into());
     }
     if !policy.allow_query && url.query().is_some() {
-        return Err("只接受无查询参数的公开 HTTPS 链接".into());
+        return Err("error.urlNoQuery".into());
     }
-    let host = url.host_str().ok_or("链接缺少有效主机名")?;
+    let host = url.host_str().ok_or("error.urlHostMissing")?;
 
     if is_loopback_host(host) {
         if !policy.allow_loopback {
-            return Err("不允许访问本机或内网地址".into());
+            return Err("error.urlPrivateHost".into());
         }
         if !matches!(url.scheme(), "http" | "https") {
-            return Err("本机地址仅支持 http 或 https".into());
+            return Err("error.urlLoopbackScheme".into());
         }
         return Ok((url, false));
     }
 
     if url.scheme() != "https" {
-        return Err("仅支持安全的 HTTPS 链接".into());
+        return Err("error.urlHttpsOnly".into());
     }
     if !policy.allow_custom_port && url.port().is_some() {
-        return Err("仅接受标准端口的公开 HTTPS 域名地址".into());
+        return Err("error.urlStandardPort".into());
     }
 
     // Reject raw private/non-public IP literals immediately.
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare_host.parse::<IpAddr>() {
         if !is_public_ip(ip) {
-            return Err("不允许访问本机或内网地址".into());
+            return Err("error.urlPrivateHost".into());
         }
     } else {
         let lower = host.to_ascii_lowercase();
         if !lower.contains('.') || lower.ends_with(".local") || lower.ends_with(".internal") {
-            return Err("远程地址必须使用公开 HTTPS 域名".into());
+            return Err("error.urlPublicDomain".into());
         }
     }
 
@@ -148,7 +177,7 @@ pub async fn pinned_client(
     if external {
         let host = url
             .host_str()
-            .ok_or("缺少远程域名")?
+            .ok_or("error.urlHostMissing")?
             .trim_start_matches('[')
             .trim_end_matches(']');
         let port = url.port_or_known_default().unwrap_or(443);
@@ -157,18 +186,16 @@ pub async fn pinned_client(
             tokio::net::lookup_host((host, port)),
         )
         .await
-        .map_err(|_| "解析远程域名超时")?
-        .map_err(|_| "无法解析远程域名")?
+        .map_err(|_| "error.dnsTimeout")?
+        .map_err(|_| "error.dnsFailed")?
         .filter(|a| is_public_ip(a.ip()))
         .collect();
         if addrs.is_empty() {
-            return Err("目标域名未解析到公网地址，已拒绝访问内网".into());
+            return Err("error.dnsPrivateIp".into());
         }
         builder = builder.resolve_to_addrs(host, &addrs);
     }
-    builder
-        .build()
-        .map_err(|_| "无法创建安全 HTTP 客户端".into())
+    builder.build().map_err(|_| "error.httpClientInit".into())
 }
 
 #[cfg(test)]
@@ -195,5 +222,23 @@ mod tests {
             UrlPolicy::MCP_STREAMABLE_HTTP
         )
         .is_ok_and(|(_, ext)| ext));
+    }
+
+    #[tokio::test]
+    async fn read_capped_stops_when_body_exceeds_limit() {
+        let mut small =
+            reqwest::Response::from(http::Response::builder().status(200).body("ok").unwrap());
+        assert_eq!(read_capped(&mut small, 8).await, Ok(b"ok".to_vec()));
+
+        let mut large = reqwest::Response::from(
+            http::Response::builder()
+                .status(200)
+                .body("0123456789abcdef")
+                .unwrap(),
+        );
+        assert_eq!(
+            read_capped(&mut large, 8).await,
+            Err(ReadCappedError::TooLarge)
+        );
     }
 }

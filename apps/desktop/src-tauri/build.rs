@@ -46,6 +46,7 @@ fn main() {
             "assistant",
             &[
                 "provider_chats",
+                "assistant_capabilities",
                 "cancel_turn",
                 "start_turn",
                 "resolve_approval",
@@ -76,6 +77,7 @@ fn main() {
                 "query_data",
                 "cancel_query",
                 "undo_financials_batch",
+                "undo_portfolio_batch",
             ],
         ),
     ];

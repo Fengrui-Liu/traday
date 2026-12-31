@@ -22,6 +22,8 @@ import {
   SegmentedSwitch,
 } from "../../components/Controls"
 import {
+  NEWS_CUSTOM_TAG,
+  NEWS_MACRO_TAG,
   buildPageList,
   formatNewsClock,
   formatNewsSource,
@@ -29,6 +31,7 @@ import {
   storyNeedsTranslation,
   type NewsStory,
 } from "./types"
+import { getResolvedLocale } from "../../lib/i18n"
 import { openExternalUrl } from "../../lib/ipc"
 import { localizeIpcMessage } from "../../lib/ipc/invoke"
 import type { NewsTranslateMode } from "../settings/preferences"
@@ -52,7 +55,7 @@ export function NewsPage({
   notify: (msg: string) => void
 }) {
   const { t, i18n } = useTranslation()
-  const resolvedLocale = i18n.language === "en" ? "en" : "zh-CN"
+  const resolvedLocale = i18n.language ? getResolvedLocale() : "zh-CN"
   const autoFetched = useRef(false)
   const scrollRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -88,7 +91,7 @@ export function NewsPage({
     const counts = new Map<string, number>()
     for (const s of stories) {
       for (const sym of s.symbols) {
-        if (sym === "宏观") {
+        if (sym === NEWS_MACRO_TAG) {
           if (!news.includeMarket) continue
         } else if (!allowedHoldings.has(sym) && !allowedWatchlist.has(sym)) {
           continue
@@ -97,8 +100,8 @@ export function NewsPage({
       }
     }
     return Array.from(counts.entries()).sort((a, b) => {
-      if (a[0] === "宏观") return -1
-      if (b[0] === "宏观") return 1
+      if (a[0] === NEWS_MACRO_TAG) return -1
+      if (b[0] === NEWS_MACRO_TAG) return 1
       return b[1] - a[1]
     })
   }, [
@@ -124,7 +127,7 @@ export function NewsPage({
   }
 
   function displayTag(tag: string) {
-    return tag === "宏观" ? t("news.macroTag") : tag
+    return tag === NEWS_MACRO_TAG ? t("news.macroTag") : tag
   }
 
   return (
@@ -340,7 +343,7 @@ export function NewsPage({
               const src = formatNewsSource(story.publisher, story.provider)
               const relTime = formatNewsTime(story.publishedAt)
               const clock = formatNewsClock(story.publishedAt)
-              const tags = story.symbols.filter((sym) => sym !== "自定义源")
+              const tags = story.symbols.filter((sym) => sym !== NEWS_CUSTOM_TAG)
 
               return (
                 <article key={story.id} className={"nf-row" + (isQuoted ? " is-quoted" : "")}>
@@ -356,7 +359,7 @@ export function NewsPage({
                           <button
                             key={sym}
                             type="button"
-                            className={"jm-pill " + (sym === "宏观" ? "is-bronze" : "is-pine")}
+                            className={"jm-pill " + (sym === NEWS_MACRO_TAG ? "is-bronze" : "is-pine")}
                             onClick={() => news.setScope(sym)}
                           >
                             {displayTag(sym)}

@@ -17,6 +17,7 @@ import {
   saveDataSourceKey,
   testDataSourceKey,
   type DataSourceKeysStatus,
+  type Provider,
   type TableInput,
 } from "../../lib/ipc"
 import type { Catalog } from "../../lib/workspace"
@@ -28,6 +29,7 @@ const SOURCE_DESCRIPTION_KEYS: Record<string, TranslationKey> = {
   sec: "conn.sec",
   yahoo: "conn.yahoo",
   financials: "conn.financials",
+  portfolio: "conn.portfolio",
   fred: "conn.fred",
   treasury: "conn.treasury",
   finnhub: "conn.finnhub",
@@ -36,6 +38,7 @@ const SOURCE_DESCRIPTION_KEYS: Record<string, TranslationKey> = {
 
 function DataSourceKeyPanel({
   provider,
+  keysLoaded,
   configured,
   source,
   statusLabel,
@@ -44,6 +47,8 @@ function DataSourceKeyPanel({
   clearAfterSave = false,
   secret = false,
   testable = false,
+  expandWhenMissing = false,
+  summaryLabel,
   label,
   labelIcon,
   placeholder,
@@ -54,6 +59,7 @@ function DataSourceKeyPanel({
   onKeysUpdated,
 }: {
   provider: "finnhub" | "sec"
+  keysLoaded: boolean
   configured: boolean
   source: string
   statusLabel: string
@@ -62,6 +68,8 @@ function DataSourceKeyPanel({
   clearAfterSave?: boolean
   secret?: boolean
   testable?: boolean
+  expandWhenMissing?: boolean
+  summaryLabel: string
   label: string
   labelIcon?: ReactNode
   placeholder: string
@@ -72,9 +80,17 @@ function DataSourceKeyPanel({
   onKeysUpdated: (next: DataSourceKeysStatus) => void
 }) {
   const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  const [initialized, setInitialized] = useState(false)
   const [draft, setDraft] = useState(initialValue)
   const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null)
   const [feedback, setFeedback] = useState<KeyFeedback>(null)
+
+  useEffect(() => {
+    if (!keysLoaded || initialized) return
+    setInitialized(true)
+    if (expandWhenMissing && !configured) setOpen(true)
+  }, [keysLoaded, initialized, expandWhenMissing, configured])
 
   useEffect(() => {
     if (!clearAfterSave) setDraft(initialValue)
@@ -121,73 +137,79 @@ function DataSourceKeyPanel({
   }
 
   const unchanged = !clearAfterSave && draft.trim() === initialValue
-  const pillClass = `settings-status-pill${statusTone === "neutral" ? "" : ` is-${statusTone}`}`
+  const pillClass = `settings-status-pill is-compact${statusTone === "neutral" ? "" : ` is-${statusTone}`}`
 
   return (
-    <div className="conn-key-panel">
-      <div className="conn-key-head">
-        <span className="conn-key-label">
-          {labelIcon}
-          {labelIcon ? <span>{label}</span> : label}
-        </span>
-        <span className={pillClass}>{statusLabel}</span>
-      </div>
-      {source === "env" ? (
-        testable ? (
-          <div className="conn-key-row">
+    <details className="conn-advanced" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary className="conn-advanced-summary">
+        {labelIcon}
+        <span>{summaryLabel}</span>
+        {statusLabel && <span className={pillClass}>{statusLabel}</span>}
+      </summary>
+      <div className="conn-key-panel">
+        {source === "env" ? (
+          testable ? (
+            <div className="conn-key-row">
+              <small className="conn-key-env-note">{envNote}</small>
+              <Button size="small" variant="secondary" disabled={busy !== null} onClick={handleTest}>
+                {busy === "test" ? t("ai.setup.testing") : t("conn.test")}
+              </Button>
+            </div>
+          ) : (
             <small className="conn-key-env-note">{envNote}</small>
-            <Button size="small" variant="secondary" disabled={busy !== null} onClick={handleTest}>
-              {busy === "test" ? t("ai.setup.testing") : t("conn.test")}
-            </Button>
-          </div>
+          )
         ) : (
-          <small className="conn-key-env-note">{envNote}</small>
-        )
-      ) : (
-        <div className="conn-key-row">
-          <Input
-            type={secret ? "password" : "text"}
-            size="small"
-            aria-label={label}
-            placeholder={placeholder}
-            value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value)
-              setFeedback(null)
-            }}
-          />
-          <Button
-            size="small"
-            variant="secondary"
-            disabled={busy !== null || !draft.trim() || unchanged}
-            onClick={handleSave}
-          >
-            {busy === "save" ? t("ai.setup.saving") : t("common.save")}
-          </Button>
-          {testable && (
+          <div className="conn-key-row">
+            <Input
+              type={secret ? "password" : "text"}
+              size="small"
+              aria-label={label}
+              placeholder={placeholder}
+              value={draft}
+              onChange={(e) => {
+                setDraft(e.target.value)
+                setFeedback(null)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && busy === null && draft.trim() && !unchanged) {
+                  e.preventDefault()
+                  handleSave()
+                }
+              }}
+            />
             <Button
               size="small"
               variant="secondary"
-              disabled={busy !== null || (!draft.trim() && !configured)}
-              onClick={handleTest}
+              disabled={busy !== null || !draft.trim() || unchanged}
+              onClick={handleSave}
             >
-              {busy === "test" ? t("ai.setup.testing") : t("conn.test")}
+              {busy === "save" ? t("ai.setup.saving") : t("common.save")}
             </Button>
-          )}
-          {configured && (
-            <Button size="small" variant="tertiary" disabled={busy !== null} onClick={handleClear}>
-              {t("common.remove")}
-            </Button>
-          )}
-        </div>
-      )}
-      {feedback && (
-        <div className={`conn-key-feedback is-${feedback.kind}`} role="status">
-          {feedback.kind === "ok" ? <CheckCircle2 size={13} /> : <AlertCircle size={13} />}
-          <span>{feedback.message}</span>
-        </div>
-      )}
-    </div>
+            {testable && (
+              <Button
+                size="small"
+                variant="secondary"
+                disabled={busy !== null || (!draft.trim() && !configured)}
+                onClick={handleTest}
+              >
+                {busy === "test" ? t("ai.setup.testing") : t("conn.test")}
+              </Button>
+            )}
+            {configured && (
+              <Button size="small" variant="tertiary" disabled={busy !== null} onClick={handleClear}>
+                {t("common.remove")}
+              </Button>
+            )}
+          </div>
+        )}
+        {feedback && (
+          <div className={`conn-key-feedback is-${feedback.kind}`} role="status">
+            {feedback.kind === "ok" ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
+            <span>{feedback.message}</span>
+          </div>
+        )}
+      </div>
+    </details>
   )
 }
 
@@ -282,7 +304,7 @@ export function ConnectionsPanel({
               connectTable(
                 epoch,
                 { name: get("name"), url: get("url"), path: get("path") },
-                design ? provider : undefined,
+                design && provider ? (provider as Provider) : undefined,
                 httpId,
               ),
             )
@@ -406,7 +428,12 @@ export function ConnectionsPanel({
       {catalog.available.map((c) => {
         const removable = c.type === "https_json" || c.type === "mcp"
         const active = c.enabled && (c.id !== "finnhub" || finnhubConfigured)
-        const displayName = c.id === "financials" ? t("conn.name.financials") : c.name
+        const displayName =
+          c.id === "financials"
+            ? t("conn.name.financials")
+            : c.id === "portfolio"
+              ? t("conn.name.portfolio")
+              : c.name
         return (
           <section key={c.id}>
             <div className="connection-row">
@@ -459,6 +486,7 @@ export function ConnectionsPanel({
             {c.id === "finnhub" && (
               <DataSourceKeyPanel
                 provider="finnhub"
+                keysLoaded={keys !== null}
                 configured={finnhubConfigured}
                 source={finnhubSource}
                 statusLabel={finnhubConfigured ? (keys?.finnhub.hint ?? "") : t("settings.aiNotConfigured")}
@@ -466,6 +494,8 @@ export function ConnectionsPanel({
                 clearAfterSave
                 secret
                 testable
+                expandWhenMissing
+                summaryLabel={t("finnhub.keyLabel")}
                 label={t("finnhub.keyLabel")}
                 labelIcon={<KeyRound size={12} aria-hidden="true" />}
                 placeholder={finnhubConfigured ? t("finnhub.replacePlaceholder") : t("finnhub.placeholder")}
@@ -481,27 +511,23 @@ export function ConnectionsPanel({
             )}
 
             {c.id === "sec" && (
-              <details className="conn-advanced">
-                <summary className="conn-advanced-summary">
-                  <span>{t("sec.advancedContact")}</span>
-                  {secConfigured && <span className="settings-status-pill is-ready">{keys?.sec.value}</span>}
-                </summary>
-                <DataSourceKeyPanel
-                  provider="sec"
-                  configured={secConfigured}
-                  source={secSource}
-                  statusLabel={secConfigured ? (keys?.sec.value ?? "") : t("sec.contactDefault")}
-                  statusTone={secConfigured ? "ready" : "neutral"}
-                  initialValue={keys?.sec.value ?? ""}
-                  label={t("sec.contactLabel")}
-                  placeholder={t("sec.contactPlaceholder")}
-                  envNote={t("sec.envManaged")}
-                  savedMessage={t("sec.contactSaved")}
-                  clearedMessage={t("sec.contactCleared")}
-                  localizeError={localizeError}
-                  onKeysUpdated={setKeys}
-                />
-              </details>
+              <DataSourceKeyPanel
+                provider="sec"
+                keysLoaded={keys !== null}
+                configured={secConfigured}
+                source={secSource}
+                statusLabel={secConfigured ? (keys?.sec.value ?? "") : t("sec.contactDefault")}
+                statusTone={secConfigured ? "ready" : "neutral"}
+                initialValue={keys?.sec.value ?? ""}
+                summaryLabel={t("sec.advancedContact")}
+                label={t("sec.contactLabel")}
+                placeholder={t("sec.contactPlaceholder")}
+                envNote={t("sec.envManaged")}
+                savedMessage={t("sec.contactSaved")}
+                clearedMessage={t("sec.contactCleared")}
+                localizeError={localizeError}
+                onKeysUpdated={setKeys}
+              />
             )}
 
             {c.mcp && (

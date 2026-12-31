@@ -1,4 +1,7 @@
-use crate::{store::Store, tools::parameters};
+use crate::{
+    store::Store,
+    tools::{parse_validated, ToolSpec},
+};
 use chrono::{NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
@@ -8,7 +11,7 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum Stance {
     Holding,
@@ -17,7 +20,9 @@ pub enum Stance {
     Abandoned,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Conviction {
     High,
@@ -26,7 +31,7 @@ pub enum Conviction {
     Low,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum ReviewVerdict {
     Keep,
@@ -35,7 +40,9 @@ pub enum ReviewVerdict {
     Defer,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum CatalystKind {
     #[default]
@@ -43,7 +50,7 @@ pub enum CatalystKind {
     Past,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct JournalCatalyst {
     pub title: String,
@@ -55,8 +62,9 @@ pub struct JournalCatalyst {
     pub note: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
 pub struct JournalEntry {
     pub id: String,
     pub revision: i64,
@@ -100,7 +108,7 @@ pub struct JournalEntry {
     pub updated_at: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum EvidenceStatus {
     Support,
@@ -108,7 +116,7 @@ pub enum EvidenceStatus {
     Against,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SharedEvent {
     pub category: String,
@@ -119,7 +127,7 @@ pub struct SharedEvent {
     pub impact: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MacroJudgment {
     pub title: String,
@@ -127,7 +135,7 @@ pub struct MacroJudgment {
     pub evidence: EvidenceStatus,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct JournalDay {
     pub session_date: String,
@@ -143,8 +151,9 @@ pub struct JournalDay {
     pub updated_at: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
 pub struct JournalTicker {
     pub symbol: String,
     #[serde(default)]
@@ -161,7 +170,7 @@ pub struct JournalTicker {
     pub updated_at: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalBundle {
     pub entries: Vec<JournalEntry>,
@@ -289,7 +298,7 @@ fn infer_previous_stance(
 
 impl Store {
     pub fn journal_bundle(&self) -> Result<JournalBundle> {
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let mut entry_stmt = conn
             .prepare(
                 "SELECT document FROM journal_entry_versions AS v
@@ -330,7 +339,7 @@ impl Store {
 
     pub fn journal_entry_history(&self, id: &str) -> Result<Vec<JournalEntry>> {
         Uuid::parse_str(id).map_err(|_| "无效的日记标识")?;
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT document FROM journal_entry_versions WHERE id=?1 ORDER BY revision DESC",
@@ -348,7 +357,7 @@ impl Store {
         remove: bool,
     ) -> Result<Option<JournalEntry>> {
         Uuid::parse_str(&item.id).map_err(|_| "无效的日记标识")?;
-        let mut conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(db)?;
         let old = current_entry(&tx, &item.id)?;
         if old.as_ref().map_or(0, |e| e.revision) != item.revision {
@@ -513,7 +522,7 @@ impl Store {
             check_text(&item.rationale, 800, true, "判断依据")?;
         }
         day.updated_at = Utc::now().to_rfc3339();
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         let doc = serde_json::to_string(&day).map_err(|_| "无法序列化交易日记录")?;
         conn.execute(
             "INSERT INTO journal_days(session_date,document) VALUES(?1,?2)
@@ -530,7 +539,7 @@ impl Store {
         remove: bool,
     ) -> Result<Option<JournalTicker>> {
         ticker.symbol = normalize_symbol(&ticker.symbol)?;
-        let conn = self.0.lock().map_err(|_| "数据库繁忙")?;
+        let conn = self.conn()?;
         if remove {
             conn.execute(
                 "DELETE FROM journal_tickers WHERE symbol=?1",
@@ -575,37 +584,57 @@ pub struct JournalFocus {
     pub entry_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
 pub struct JournalProposal {
+    #[schemars(length(min = 1, max = 15))]
     pub symbol: String,
     #[serde(default)]
+    #[schemars(length(max = 80))]
+    #[ts(optional = nullable)]
     pub company_name: String,
     #[serde(default)]
     pub session_date: String,
     pub stance: Stance,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub conviction: Conviction,
     #[serde(default)]
+    #[schemars(extend("exclusiveMinimum" = 0.0))]
     pub anchor_price: Option<f64>,
     #[serde(default)]
+    #[schemars(range(min = -100.0, max = 1000.0))]
     pub anchor_change_pct: Option<f64>,
     #[serde(default)]
+    #[schemars(extend("exclusiveMinimum" = 0.0))]
     pub target_bear: Option<f64>,
     #[serde(default)]
+    #[schemars(extend("exclusiveMinimum" = 0.0))]
     pub target_base: Option<f64>,
     #[serde(default)]
+    #[schemars(extend("exclusiveMinimum" = 0.0))]
     pub target_bull: Option<f64>,
+    #[schemars(length(min = 1, max = 280))]
     pub summary: String,
     #[serde(default)]
+    #[schemars(length(max = 6000))]
+    #[ts(optional = nullable)]
     pub analysis: String,
     #[serde(default)]
+    #[schemars(length(max = 600))]
+    #[ts(optional = nullable)]
     pub invalidation: String,
     #[serde(default)]
+    #[ts(optional = nullable)]
     pub review_date: String,
     #[serde(default)]
+    #[schemars(length(max = 80))]
+    #[ts(optional = nullable)]
     pub review_note: String,
     #[serde(default)]
+    #[schemars(length(max = 800))]
+    #[ts(optional = nullable)]
     pub quote: String,
 }
 
@@ -652,6 +681,7 @@ struct ReadJournalArgs {
     #[serde(default)]
     session_date: Option<String>,
     #[serde(default)]
+    #[schemars(range(min = 1, max = 60))]
     limit: Option<usize>,
 }
 
@@ -700,26 +730,21 @@ impl JournalContext {
         })
     }
 
-    pub fn tools(&self) -> Vec<Value> {
+    pub fn tools(&self) -> Vec<ToolSpec> {
         vec![
-            json!({
-                "name": "read_journal",
-                "description": "读取用户在 Traday 投资日记中的标的判断记录、三档目标价（保守/基准/乐观）、失效条件、复核日期、标的 PE/Fwd PE 与交易日分层分析。可按 symbol 或 sessionDate 筛选，支持复盘、对比历史判断或红队反驳。",
-                "parameters": parameters::<ReadJournalArgs>(),
-                "callers": ["agent"]
-            }),
-            json!({
-                "name": "propose_journal_entry",
-                "description": "当用户要求记录、更新某只标的的投资日记判断、立场（holding/focused/watching/abandoned）、三档目标价（targetBear/targetBase/targetBull）、失效条件或复核日期时调用。严禁编造非标准指标；仅供用户确认，不会直接写入数据库。",
-                "parameters": parameters::<JournalProposal>(),
-                "callers": ["agent"]
-            }),
+            ToolSpec::agent::<ReadJournalArgs>(
+                "read_journal",
+                "读取用户在 Traday 投资日记中的标的判断记录、三档目标价（保守/基准/乐观）、失效条件、复核日期、标的 PE/Fwd PE 与交易日分层分析。可按 symbol 或 sessionDate 筛选，支持复盘、对比历史判断或红队反驳。",
+            ),
+            ToolSpec::agent::<JournalProposal>(
+                "propose_journal_entry",
+                "当用户要求记录、更新某只标的的投资日记判断、立场（holding/focused/watching/abandoned）、三档目标价（targetBear/targetBase/targetBull）、失效条件或复核日期时调用。严禁编造非标准指标；仅供用户确认，不会直接写入数据库。",
+            ),
         ]
     }
 
     pub fn read(&self, args: Value) -> Result<Value> {
-        let query: ReadJournalArgs =
-            serde_json::from_value(args).map_err(|_| "请检查 read_journal 查询参数")?;
+        let query: ReadJournalArgs = parse_validated(args)?;
         let sym_filter = query
             .symbol
             .as_deref()
@@ -785,8 +810,7 @@ impl JournalContext {
     }
 
     pub fn proposal(&self, args: Value, default_date: &str) -> Result<JournalProposal> {
-        let mut draft: JournalProposal =
-            serde_json::from_value(args).map_err(|_| "请检查投资日记草稿字段")?;
+        let mut draft: JournalProposal = parse_validated(args)?;
         draft.validate(default_date)?;
         Ok(draft)
     }

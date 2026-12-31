@@ -1,19 +1,35 @@
 //! In-process loopback Streamable HTTP MCP bridge shared by local CLI providers
-//! (Antigravity ACP and Claude Code CLI). Powered by `hyper` HTTP/1.1 server.
+//! (Antigravity ACP and Claude Code CLI). Powered by the official `rmcp` SDK
+//! (`ServerHandler` + `StreamableHttpService`) behind a Bearer-token auth guard.
 use super::{agent_tools::Outcome, Result};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{
-    body::Incoming, header, server::conn::http1, service::service_fn, Method, Request, Response,
-    StatusCode,
-};
+use http::{header, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
+use rmcp::{
+    handler::server::ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::{RequestContext, RoleServer},
+    transport::streamable_http_server::{
+        session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    },
+    ErrorData as McpError,
+};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::{
+    convert::Infallible,
+    future::Future,
+    sync::{Arc, Mutex as StdMutex},
+};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(super) const MCP_SERVER_NAME: &str = "traday";
@@ -26,8 +42,16 @@ pub(super) struct McpCall {
 }
 
 struct TurnSlot {
-    tools: Value,
+    tools: Vec<Tool>,
     tx: Option<mpsc::Sender<McpCall>>,
+}
+
+fn parse_mcp_tools(raw: &Value) -> Vec<Tool> {
+    raw.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| serde_json::from_value::<Tool>(v.clone()).ok())
+        .collect()
 }
 
 pub(super) struct TurnGuard(Arc<StdMutex<TurnSlot>>);
@@ -39,44 +63,140 @@ impl Drop for TurnGuard {
     }
 }
 
+#[derive(Clone)]
+struct TradayMcpHandler {
+    slot: Arc<StdMutex<TurnSlot>>,
+}
+
+impl ServerHandler for TradayMcpHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(MCP_SERVER_NAME, "0.1.0"))
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = std::result::Result<ListToolsResult, McpError>> + Send + '_ {
+        let tools = self
+            .slot
+            .lock()
+            .ok()
+            .map(|g| g.tools.clone())
+            .unwrap_or_default();
+        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
+    }
+
+    fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = std::result::Result<CallToolResponse, McpError>> + Send + '_ {
+        let slot = self.slot.clone();
+        async move {
+            let err_result = |msg: &str| {
+                CallToolResponse::from(CallToolResult::error(vec![ContentBlock::text(
+                    json!({"error": msg}).to_string(),
+                )]))
+            };
+            let tx = slot.lock().ok().and_then(|g| g.tx.clone());
+            let Some(tx) = tx else {
+                return Ok(err_result("Turn has already ended"));
+            };
+            let args = request
+                .arguments
+                .map(Value::Object)
+                .unwrap_or_else(|| json!({}));
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(McpCall {
+                    name: request.name.into_owned(),
+                    args,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                return Ok(err_result("Turn has already ended"));
+            }
+            match reply_rx.await {
+                Ok(outcome) => {
+                    let content = vec![ContentBlock::text(outcome.data.to_string())];
+                    let mut res = if outcome.success {
+                        CallToolResult::success(content)
+                    } else {
+                        CallToolResult::error(content)
+                    };
+                    if outcome.success && outcome.data.is_object() {
+                        res.structured_content = Some(outcome.data);
+                    }
+                    Ok(CallToolResponse::from(res))
+                }
+                Err(_) => Ok(err_result("Tool call was cancelled")),
+            }
+        }
+    }
+}
+
 pub(super) struct McpBridge {
     url: String,
     token: String,
     slot: Arc<StdMutex<TurnSlot>>,
-    shutdown: watch::Sender<bool>,
+    shutdown: CancellationToken,
 }
 
 impl McpBridge {
     pub(super) async fn start(tools: Value) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|_| "无法启动本机 MCP 桥接端口")?;
+            .map_err(|_| "error.mcpBridgeInit")?;
         let port = listener
             .local_addr()
-            .map_err(|_| "无法获取本机 MCP 端口")?
+            .map_err(|_| "error.mcpBridgeInit")?
             .port();
         let token = format!("{}-{}", Uuid::new_v4(), Uuid::new_v4());
-        let slot = Arc::new(StdMutex::new(TurnSlot { tools, tx: None }));
-        let (shutdown, mut stop_rx) = watch::channel(false);
+        let slot = Arc::new(StdMutex::new(TurnSlot {
+            tools: parse_mcp_tools(&tools),
+            tx: None,
+        }));
+        let shutdown = CancellationToken::new();
         let auth = Arc::new(format!("Bearer {token}"));
-        let server_slot = slot.clone();
+
+        let handler_slot = slot.clone();
+        let config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_max_request_body_bytes(MAX_BODY_BYTES)
+            .with_cancellation_token(shutdown.clone());
+        let mcp_service = Arc::new(StreamableHttpService::new(
+            move || {
+                Ok(TradayMcpHandler {
+                    slot: handler_slot.clone(),
+                })
+            },
+            Arc::new(NeverSessionManager::default()),
+            config,
+        ));
+
+        let loop_ct = shutdown.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
-                    _ = stop_rx.changed() => break,
+                    _ = loop_ct.cancelled() => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break };
                         let auth = auth.clone();
-                        let slot = server_slot.clone();
+                        let mcp_service = mcp_service.clone();
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| {
                                 let auth = auth.clone();
-                                let slot = slot.clone();
+                                let mcp_service = mcp_service.clone();
                                 async move {
-                                    Ok::<_, std::convert::Infallible>(
-                                        handle_request(req, &auth, &slot).await,
+                                    Ok::<_, Infallible>(
+                                        handle_authorized(req, &auth, &mcp_service).await,
                                     )
                                 }
                             });
@@ -100,18 +220,16 @@ impl McpBridge {
     pub(super) fn activate(&self, tools: Value) -> (mpsc::Receiver<McpCall>, TurnGuard) {
         let (tx, rx) = mpsc::channel::<McpCall>(16);
         let mut guard = self.slot.lock().unwrap();
-        guard.tools = tools;
+        guard.tools = parse_mcp_tools(&tools);
         guard.tx = Some(tx);
         (rx, TurnGuard(self.slot.clone()))
     }
 
-    pub(super) fn acp_config(&self) -> Value {
-        json!({
-            "type": "http",
-            "name": MCP_SERVER_NAME,
-            "url": self.url,
-            "headers": [{"name": "Authorization", "value": format!("Bearer {}", self.token)}]
-        })
+    pub(super) fn acp_server(&self) -> agent_client_protocol::v1::schema::McpServer {
+        use agent_client_protocol::v1::schema::{HttpHeader, McpServer, McpServerHttp};
+        McpServer::Http(McpServerHttp::new(MCP_SERVER_NAME, &self.url).headers(vec![
+            HttpHeader::new("Authorization", format!("Bearer {}", self.token)),
+        ]))
     }
 
     pub(super) fn claude_config(&self) -> Value {
@@ -131,137 +249,42 @@ impl McpBridge {
 
 impl Drop for McpBridge {
     fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
+        self.shutdown.cancel();
     }
 }
 
-fn empty_response(status: StatusCode) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .body(Full::new(Bytes::new()))
-        .unwrap()
-}
-
-fn json_response(status: StatusCode, value: &Value) -> Response<Full<Bytes>> {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(bytes)))
-        .unwrap()
-}
-
-async fn handle_request(
-    req: Request<Incoming>,
+async fn handle_authorized(
+    mut req: Request<Incoming>,
     expected_auth: &str,
-    slot: &Arc<StdMutex<TurnSlot>>,
-) -> Response<Full<Bytes>> {
+    mcp_service: &StreamableHttpService<TradayMcpHandler, NeverSessionManager>,
+) -> Response<BoxBody<Bytes, Infallible>> {
     let auth_ok = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v == expected_auth);
     if !auth_ok {
-        return empty_response(StatusCode::UNAUTHORIZED);
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap();
     }
-    match *req.method() {
-        Method::GET => return empty_response(StatusCode::METHOD_NOT_ALLOWED),
-        Method::DELETE => return empty_response(StatusCode::OK),
-        Method::POST => {}
-        _ => return empty_response(StatusCode::METHOD_NOT_ALLOWED),
-    }
-
-    let Ok(collected) = Limited::new(req.into_body(), MAX_BODY_BYTES)
-        .collect()
-        .await
-    else {
-        return empty_response(StatusCode::PAYLOAD_TOO_LARGE);
-    };
-    let Ok(msg) = serde_json::from_slice::<Value>(&collected.to_bytes()) else {
-        return empty_response(StatusCode::BAD_REQUEST);
-    };
-    let Some(id) = msg.get("id").filter(|v| !v.is_null()).cloned() else {
-        return empty_response(StatusCode::ACCEPTED);
-    };
-
-    let rpc_method = msg["method"].as_str().unwrap_or_default();
-    let params = &msg["params"];
-    let resp = match rpc_method {
-        "initialize" => {
-            let proto = params["protocolVersion"].as_str().unwrap_or("2025-11-25");
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": proto,
-                    "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": MCP_SERVER_NAME, "version": "0.1.0"}
-                }
-            })
+    // Some lightweight local callers omit the dual Accept header required by MCP Streamable HTTP;
+    // normalize on authorized loopback POSTs while leaving standard MCP clients untouched.
+    if *req.method() == Method::POST {
+        let accepts_both = req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("application/json") && v.contains("text/event-stream"));
+        if !accepts_both {
+            req.headers_mut().insert(
+                header::ACCEPT,
+                HeaderValue::from_static("application/json, text/event-stream"),
+            );
         }
-        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
-        "tools/list" => {
-            let tools = slot
-                .lock()
-                .map(|g| g.tools.clone())
-                .unwrap_or_else(|_| json!([]));
-            json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}})
-        }
-        "tools/call" => dispatch_tool_call(id, params, slot).await,
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32601, "message": format!("Method not found: {rpc_method}")}
-        }),
-    };
-    json_response(StatusCode::OK, &resp)
-}
-
-async fn dispatch_tool_call(id: Value, params: &Value, slot: &Arc<StdMutex<TurnSlot>>) -> Value {
-    let err_result = |msg: &str| {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "content": [{"type": "text", "text": json!({"error": msg}).to_string()}],
-                "isError": true
-            }
-        })
-    };
-    let tx = slot.lock().ok().and_then(|g| g.tx.clone());
-    let Some(tx) = tx else {
-        return err_result("本轮对话已结束");
-    };
-    let name = params["name"].as_str().unwrap_or_default().to_owned();
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if tx
-        .send(McpCall {
-            name,
-            args,
-            reply: reply_tx,
-        })
-        .await
-        .is_err()
-    {
-        return err_result("本轮对话已结束");
     }
-    match reply_rx.await {
-        Ok(outcome) => {
-            let mut res = json!({
-                "content": [{"type": "text", "text": outcome.data.to_string()}],
-                "isError": !outcome.success
-            });
-            if outcome.success && outcome.data.is_object() {
-                res["structuredContent"] = outcome.data;
-            }
-            json!({"jsonrpc": "2.0", "id": id, "result": res})
-        }
-        Err(_) => err_result("工具调用已取消"),
-    }
+    mcp_service.handle(req).await
 }
 
 #[cfg(test)]
@@ -321,9 +344,9 @@ mod tests {
         assert_eq!(body["result"]["isError"], false);
         assert_eq!(body["result"]["structuredContent"]["v"], 42);
 
-        // After TurnGuard drops -> returns error cleanly without hanging
+        // Dropping TurnGuard rejects subsequent tool calls cleanly
         drop(guard);
-        let late: Value = client
+        let after: Value = client
             .post(&bridge.url)
             .bearer_auth(&bridge.token)
             .json(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ping_tool","arguments":{}}}))
@@ -333,6 +356,6 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(late["result"]["isError"], true);
+        assert_eq!(after["result"]["isError"], true);
     }
 }

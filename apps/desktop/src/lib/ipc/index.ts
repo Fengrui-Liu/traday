@@ -5,39 +5,48 @@ import type { InterpreterRequest } from "@openuidev/server"
 import type { QueryResult } from "../../openui/opendashboards"
 import type { Script } from "../../openui/scripts"
 import type { Catalog } from "../workspace"
+import type { CliBrokeragesSnapshot, HttpConnectionInput, McpInput, Provider, TableInput } from "./generated"
+export type {
+  BrokerageConnectionType,
+  BrokerageDetailKind,
+  BrokerageStatus,
+  CliBrokerageReport,
+  CliBrokeragesSnapshot,
+  DetectedBrokerage,
+  HttpConnectionInput,
+  McpInput,
+  PortfolioCashSummary,
+  PortfolioDiff,
+  PortfolioDiffAdded,
+  PortfolioDiffChanged,
+  PortfolioDiffRemoved,
+  PortfolioHoldingSummary,
+  PortfolioReceipt,
+  PortfolioSummary,
+  Provider,
+  TableInput,
+} from "./generated"
 
 const dataQueryCache = createQueryCache<RowSet>()
 export const clearQueryCache = () => dataQueryCache.clear()
+const mutate = <T>(cmd: string, args?: Record<string, unknown>) =>
+  invoke<T>(cmd, args).finally(clearQueryCache)
 
 export const appUpdated = () => invoke<boolean>("app_updated")
 export const restartApp = () => invoke<void>("restart_app")
 export const listTools = () => invoke<Catalog>("list_tools")
-export const setSource = (epoch: number, id: string, enabled: boolean | null) => {
-  clearQueryCache()
-  return invoke<Catalog>("set_source", { epoch, id, enabled })
-}
-export type TableInput = { name: string; url: string; path: string }
-export const connectTable = (epoch: number, input: TableInput, provider?: string, httpId?: string) => {
-  clearQueryCache()
-  return invoke<Catalog>("connect_table", {
+export const setSource = (epoch: number, id: string, enabled: boolean | null) =>
+  mutate<Catalog>("set_source", { epoch, id, enabled })
+export const connectTable = (epoch: number, input: TableInput, provider?: Provider, httpId?: string) =>
+  mutate<Catalog>("connect_table", {
     epoch,
     input,
     model: provider ? { provider, httpId: provider === "http" ? httpId : null } : null,
   })
-}
-export type McpInput = { name: string; url: string; authHeader: string }
-export const connectMcp = (epoch: number, input: McpInput) => {
-  clearQueryCache()
-  return invoke<Catalog>("connect_mcp", { epoch, input })
-}
-export const authorizeMcp = (epoch: number, id: string, names: string[]) => {
-  clearQueryCache()
-  return invoke<Catalog>("authorize_mcp", { epoch, id, names })
-}
-export const refreshMcp = (epoch: number, id: string) => {
-  clearQueryCache()
-  return invoke<Catalog>("refresh_mcp", { epoch, id })
-}
+export const connectMcp = (epoch: number, input: McpInput) => mutate<Catalog>("connect_mcp", { epoch, input })
+export const authorizeMcp = (epoch: number, id: string, names: string[]) =>
+  mutate<Catalog>("authorize_mcp", { epoch, id, names })
+export const refreshMcp = (epoch: number, id: string) => mutate<Catalog>("refresh_mcp", { epoch, id })
 export type HttpEndpointInfo = {
   id: string
   model: string
@@ -55,62 +64,17 @@ export type ProvidersSnapshot = {
   antigravityPath?: string | null
   http: HttpEndpointInfo | null
 }
-export type HttpConnectionInput = {
-  baseUrl: string
-  model: string
-  localOnly?: boolean
-}
 export type ConnectionTestResult = {
   ok: boolean
   message: string
   path?: string
   version?: string
 }
-export type BrokerageStatus = "connected" | "needs_auth" | "configured" | "error"
-export type BrokerageConnectionType = "mcp" | "connector" | "plugin"
-export type BrokerageDetailKind =
-  | "ready_tools"
-  | "connector_authorized"
-  | "claude_connected"
-  | "oauth_required"
-  | "claude_auth_required"
-  | "claude_failed"
-  | "loopback_online"
-  | "loopback_offline"
-  | "config_unverified"
-  | "upstream_error"
-export type DetectedBrokerage = {
-  brokerId: string
-  serverName: string
-  connectionType: BrokerageConnectionType
-  status: BrokerageStatus
-  toolCount?: number
-  detailKind?: BrokerageDetailKind
-  port?: number
-  transportHint?: string
-  detail?: string
-  authUrl?: string
-  loginCommand?: string
-}
-export type CliBrokerageReport = {
-  installed: boolean
-  source: string
-  items: DetectedBrokerage[]
-}
-export type CliBrokeragesSnapshot = {
-  checkedAt: number
-  codex: CliBrokerageReport
-  claude: CliBrokerageReport
-  antigravity: CliBrokerageReport
-}
 export const connections = () => invoke<ProvidersSnapshot>("connections")
 export const cliBrokerages = () => invoke<CliBrokeragesSnapshot>("cli_brokerages")
 export const saveHttpConnection = (input: HttpConnectionInput) =>
   invoke<ProvidersSnapshot>("save_http_connection", { input })
-export const testConnection = (
-  provider: "codex" | "claude" | "antigravity" | "http",
-  input?: HttpConnectionInput,
-) =>
+export const testConnection = (provider: Provider, input?: HttpConnectionInput) =>
   invoke<ConnectionTestResult>("test_connection", { provider, input: input ?? null }).then((result) => ({
     ...result,
     message: result.ok ? tr("ai.testOk", { detail: result.message }) : result.message,
@@ -121,10 +85,8 @@ export type DataSourceKeysStatus = {
   sec: { configured: boolean; source: string; value: string }
 }
 export const getDataSourceKeys = () => invoke<DataSourceKeysStatus>("data_source_keys")
-export const saveDataSourceKey = (source: "finnhub" | "sec", value: string | null) => {
-  clearQueryCache()
-  return invoke<DataSourceKeysStatus>("save_data_source_key", { source, value })
-}
+export const saveDataSourceKey = (source: "finnhub" | "sec", value: string | null) =>
+  mutate<DataSourceKeysStatus>("save_data_source_key", { source, value })
 export const testDataSourceKey = (source: "finnhub", draft?: string) =>
   invoke<ConnectionTestResult>("test_data_source_key", {
     source,
@@ -176,10 +138,19 @@ export function query(
 }
 
 export const editConnection = () => invoke<void>("edit_connection")
-export const undoFinancialsBatch = (batchId: string) => {
-  clearQueryCache()
-  return invoke<{ undone: boolean; batchId: string; removedRows: number; restoredRows: number }>(
+export const undoFinancialsBatch = (batchId: string) =>
+  mutate<{ undone: boolean; batchId: string; removedRows: number; restoredRows: number }>(
     "undo_financials_batch",
     { batchId },
   )
-}
+
+export const undoPortfolioBatch = (batchId: string) =>
+  mutate<{
+    undone: boolean
+    batchId: string
+    accountKey: string
+    broker: string
+    restoredHoldings: number
+    restoredCash: number
+    restoredSnapshot: boolean
+  }>("undo_portfolio_batch", { batchId })

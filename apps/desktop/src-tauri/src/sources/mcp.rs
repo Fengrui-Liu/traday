@@ -7,9 +7,15 @@
 use super::*;
 use crate::net::{pinned_client, validate_url, UrlPolicy};
 use crate::tools::{ConnectionSource, SourceTool, SHARED};
-use reqwest::{
-    header::{HeaderName, HeaderValue},
-    Client, Url,
+use http::{HeaderName, HeaderValue};
+use reqwest::{Client, Url};
+use rmcp::{
+    handler::client::ClientHandler,
+    model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation},
+    service::{serve_client, RoleClient, RunningService},
+    transport::streamable_http_client::{
+        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    },
 };
 use serde::Serialize;
 use std::path::Path;
@@ -18,7 +24,6 @@ const MAX_MCP_SOURCES: usize = 12;
 const MAX_MCP_TOOLS: usize = 24;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 2500;
-const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MCP_CACHE_TTL: Duration = Duration::from_secs(300);
 const MCP_MAX_CACHED_RESULTS: usize = 64;
 
@@ -76,7 +81,7 @@ impl McpCache {
     }
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, ts_rs::TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpInput {
     pub name: String,
@@ -236,221 +241,111 @@ fn sanitize_input_schema(raw: &Value) -> (Value, bool) {
     (schema, has_required)
 }
 
-pub(crate) fn parse_sse_rpc_response(body: &str, expected_id: u64) -> Result<Value> {
-    let mut data_lines: Vec<&str> = Vec::new();
-    let mut matched: Option<Value> = None;
-    let mut flush = |lines: &mut Vec<&str>| {
-        if lines.is_empty() {
-            return;
-        }
-        let payload = lines.join("\n");
-        lines.clear();
-        if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
-            if v["id"].as_u64() == Some(expected_id)
-                || (matched.is_none() && (v.get("result").is_some() || v.get("error").is_some()))
-            {
-                matched = Some(v);
-            }
-        }
-    };
-    for line in body.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            flush(&mut data_lines);
-        } else if let Some(rest) = trimmed.strip_prefix("data:") {
-            data_lines.push(rest.trim_start());
-        }
-    }
-    flush(&mut data_lines);
-    matched.ok_or_else(|| "MCP 流式响应中未找到有效的 JSON-RPC 结果".into())
-}
+#[derive(Clone, Default)]
+struct TradayMcpClient;
 
-struct McpHttpSession<'a> {
-    client: Client,
-    url: Url,
-    auth_header: &'a str,
-    auth_value: &'a str,
-    session_id: Option<String>,
-    serial: u64,
-}
-
-impl<'a> McpHttpSession<'a> {
-    async fn open(
-        url: Url,
-        external: bool,
-        auth_header: &'a str,
-        auth_value: &'a str,
-        timeout: Duration,
-    ) -> Result<Self> {
-        let client = build_client(&url, external, timeout).await?;
-        let mut s = Self {
-            client,
-            url,
-            auth_header,
-            auth_value,
-            session_id: None,
-            serial: 0,
-        };
-        s.rpc(
-            "initialize",
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "traday", "version": "0.1.0"}
-            }),
+impl ClientHandler for TradayMcpClient {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("traday", "0.1.0"),
         )
-        .await?;
-        // Best-effort initialized notification; stateless servers may reply 202/204/405.
-        let _ = s.notify("notifications/initialized", json!({})).await;
-        Ok(s)
     }
+}
 
-    fn apply_headers(&self, mut req: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        req = req
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream");
-        if !self.auth_header.is_empty() && !self.auth_value.is_empty() {
-            let name = HeaderName::from_bytes(self.auth_header.as_bytes())
-                .map_err(|_| "认证请求头名称无效")?;
-            let val = HeaderValue::from_str(self.auth_value).map_err(|_| "认证凭据无效")?;
-            req = req.header(name, val);
-        }
-        if let Some(sid) = &self.session_id {
-            if let Ok(val) = HeaderValue::from_str(sid) {
-                req = req.header("Mcp-Session-Id", val);
-            }
-        }
-        Ok(req)
+async fn open_mcp_client(
+    url: Url,
+    external: bool,
+    auth_header: &str,
+    auth_value: &str,
+    timeout: Duration,
+) -> Result<RunningService<RoleClient, TradayMcpClient>> {
+    let http = build_client(&url, external, timeout).await?;
+    let mut custom_headers = HashMap::new();
+    if !auth_header.is_empty() && !auth_value.is_empty() {
+        let name =
+            HeaderName::from_bytes(auth_header.as_bytes()).map_err(|_| "error.authHeader")?;
+        let val = HeaderValue::from_str(auth_value).map_err(|_| "error.auth")?;
+        custom_headers.insert(name, val);
     }
+    let config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
+        .custom_headers(custom_headers)
+        .max_sse_event_size(MAX_RESPONSE_BYTES)
+        .max_json_response_size(MAX_RESPONSE_BYTES);
+    let transport = StreamableHttpClientTransport::with_client(http, config);
+    serve_client(TradayMcpClient, transport)
+        .await
+        .map_err(|err| {
+            json!({
+                "key": "error.mcpConnectFailed",
+                "params": {"detail": err.to_string()}
+            })
+            .to_string()
+        })
+}
 
-    async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        let body = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        let req = self.apply_headers(self.client.post(self.url.clone()))?;
-        let _ = req.json(&body).send().await;
-        Ok(())
-    }
-
-    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.serial += 1;
-        let id = self.serial;
-        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let req = self.apply_headers(self.client.post(self.url.clone()))?;
-        let mut resp = req.json(&body).send().await.map_err(|e| {
-            if e.is_timeout() {
-                "连接 MCP 服务超时".to_owned()
-            } else {
-                format!("无法连接 MCP 服务（请检查地址和服务状态）· {e}")
-            }
-        })?;
-        let status = resp.status();
-        if let Some(sid) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-        {
-            self.session_id = Some(sid.to_owned());
-        }
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| "读取 MCP 响应中断")? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err("MCP 响应超过 2 MB 上限".into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if !status.is_success() {
-            let hint = String::from_utf8_lossy(&bytes);
-            let snippet: String = hint.trim().chars().take(160).collect();
-            return Err(if snippet.is_empty() {
-                format!("MCP 服务返回 HTTP {status}")
-            } else {
-                format!("MCP 服务返回 HTTP {status} · {snippet}")
-            });
-        }
-        let text = String::from_utf8(bytes).map_err(|_| "MCP 响应不是有效的 UTF-8 文本")?;
-        let envelope = if content_type.contains("text/event-stream")
-            || text.trim_start().starts_with("event:")
-            || text.trim_start().starts_with("data:")
-        {
-            parse_sse_rpc_response(&text, id)?
-        } else {
-            serde_json::from_str::<Value>(text.trim())
-                .map_err(|_| "MCP 响应不是有效的 JSON-RPC 对象")?
+async fn discover_tools(
+    client: &RunningService<RoleClient, TradayMcpClient>,
+    source_id: &str,
+) -> Result<Vec<McpToolSpec>> {
+    let raw_tools = client
+        .peer()
+        .list_all_tools_with_max_pages(3)
+        .await
+        .map_err(|err| {
+            json!({
+                "key": "error.mcpListFailed",
+                "params": {"detail": err.to_string()}
+            })
+            .to_string()
+        })?
+        .items;
+    let mut used = BTreeSet::new();
+    let mut specs = Vec::new();
+    for tool_def in raw_tools {
+        let Ok(tool) = serde_json::to_value(&tool_def) else {
+            continue;
         };
-        if !envelope["error"].is_null() {
-            let msg = envelope["error"]["message"]
-                .as_str()
-                .unwrap_or("MCP 工具调用失败");
-            return Err(format!("MCP 错误 · {msg}"));
+        if !is_read_only_tool(&tool) {
+            continue;
         }
-        Ok(envelope["result"].clone())
+        let Some(remote_name) = tool["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let base = format!("{}_{}", source_id, slugify(&remote_name));
+        let mut local_name: String = base.chars().take(60).collect();
+        let mut suffix = 2usize;
+        while !used.insert(local_name.clone()) {
+            local_name = format!("{}_{suffix}", base.chars().take(54).collect::<String>());
+            suffix += 1;
+        }
+        let raw_desc = tool["description"]
+            .as_str()
+            .unwrap_or("远程 MCP 只读数据工具")
+            .trim();
+        let desc: String = raw_desc.chars().take(360).collect();
+        let (parameters, has_required_args) = sanitize_input_schema(&tool["inputSchema"]);
+        let description = format!("[MCP:{remote_name}] {desc}");
+        specs.push(McpToolSpec {
+            definition: tool,
+            local_name,
+            remote_name,
+            description,
+            parameters,
+            has_required_args,
+        });
+        if specs.len() >= MAX_MCP_TOOLS {
+            break;
+        }
     }
-
-    async fn discover(&mut self, source_id: &str) -> Result<Vec<McpToolSpec>> {
-        let mut cursor: Option<String> = None;
-        let mut raw_tools = Vec::new();
-        for _ in 0..3 {
-            let params = match &cursor {
-                Some(c) => json!({"cursor": c}),
-                None => json!({}),
-            };
-            let result = self.rpc("tools/list", params).await?;
-            if let Some(arr) = result["tools"].as_array() {
-                raw_tools.extend(arr.iter().cloned());
-            }
-            cursor = result["nextCursor"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if cursor.is_none() || raw_tools.len() >= MAX_MCP_TOOLS * 2 {
-                break;
-            }
-        }
-        let mut used = BTreeSet::new();
-        let mut specs = Vec::new();
-        for tool in raw_tools {
-            if !is_read_only_tool(&tool) {
-                continue;
-            }
-            let Some(remote_name) = tool["name"].as_str().filter(|s| !s.trim().is_empty()) else {
-                continue;
-            };
-            let base = format!("{}_{}", source_id, slugify(remote_name));
-            let mut local_name: String = base.chars().take(60).collect();
-            let mut suffix = 2usize;
-            while !used.insert(local_name.clone()) {
-                local_name = format!("{}_{suffix}", base.chars().take(54).collect::<String>());
-                suffix += 1;
-            }
-            let raw_desc = tool["description"]
-                .as_str()
-                .unwrap_or("远程 MCP 只读数据工具")
-                .trim();
-            let desc: String = raw_desc.chars().take(360).collect();
-            let (parameters, has_required_args) = sanitize_input_schema(&tool["inputSchema"]);
-            specs.push(McpToolSpec {
-                definition: tool.clone(),
-                local_name,
-                remote_name: remote_name.to_owned(),
-                description: format!("[MCP:{remote_name}] {desc}"),
-                parameters,
-                has_required_args,
-            });
-            if specs.len() >= MAX_MCP_TOOLS {
-                break;
-            }
-        }
-        if specs.is_empty() {
-            return Err("error.readOnly".into());
-        }
-        Ok(specs)
+    if specs.is_empty() {
+        return Err("error.readOnly".into());
     }
+    Ok(specs)
 }
 
 fn extract_rows_from_value(value: &Value) -> Option<Vec<Value>> {
@@ -552,7 +447,7 @@ impl McpSource {
         let name = input.name.trim().to_owned();
         let (auth_header, auth_value) = configured_auth(dir, &url, &input.auth_header)?;
         let id = format!("mcp_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let mut session = McpHttpSession::open(
+        let client = open_mcp_client(
             url.clone(),
             external,
             &auth_header,
@@ -560,7 +455,9 @@ impl McpSource {
             Duration::from_secs(20),
         )
         .await?;
-        let tools = session.discover(&id).await?;
+        let tools = discover_tools(&client, &id).await;
+        let _ = client.cancel().await;
+        let tools = tools?;
         Ok(Self {
             id,
             name,
@@ -604,7 +501,7 @@ impl McpSource {
     pub async fn refresh_tools(&self, dir: &Path) -> Result<Vec<McpToolSpec>> {
         let (url, external) = validate_mcp_url(&self.url)?;
         let credential = self.credential(dir, &url)?;
-        let mut session = McpHttpSession::open(
+        let client = open_mcp_client(
             url,
             external,
             &self.auth_header,
@@ -612,7 +509,9 @@ impl McpSource {
             Duration::from_secs(20),
         )
         .await?;
-        session.discover(&self.id).await
+        let tools = discover_tools(&client, &self.id).await;
+        let _ = client.cancel().await;
+        tools
     }
 
     pub async fn invoke(
@@ -626,7 +525,7 @@ impl McpSource {
     ) -> Result<Value> {
         let (url, external) = validate_mcp_url(&self.url)?;
         let credential = self.credential(dir, &url)?;
-        let mut session = McpHttpSession::open(
+        let client = open_mcp_client(
             url,
             external,
             &self.auth_header,
@@ -643,28 +542,42 @@ impl McpSource {
             .ok_or("mcp.changed")?;
         let verified = match cache.verified_tools(epoch, &self.id) {
             Some(tools) => tools,
-            None => {
-                let discovered = session.discover(&self.id).await?;
-                cache.save_verified_tools(epoch, &self.id, discovered.clone());
-                discovered
-            }
+            None => match discover_tools(&client, &self.id).await {
+                Ok(discovered) => {
+                    cache.save_verified_tools(epoch, &self.id, discovered.clone());
+                    discovered
+                }
+                Err(err) => {
+                    let _ = client.cancel().await;
+                    return Err(err);
+                }
+            },
         };
         if !verified.contains(approved) {
+            let _ = client.cancel().await;
             return Err("mcp.changed".into());
         }
         // Discovery/handshake involves network I/O. Access may have been revoked meanwhile.
-        check_access()?;
-        let result = session
-            .rpc(
-                "tools/call",
-                json!({
-                    "name": remote_name,
-                    "arguments": args
-                }),
-            )
-            .await?;
+        if let Err(err) = check_access() {
+            let _ = client.cancel().await;
+            return Err(err);
+        }
+        let mut params = CallToolRequestParams::new(remote_name.to_owned());
+        if let Some(obj) = args.as_object() {
+            params = params.with_arguments(obj.clone());
+        }
+        let call_result = client.call_tool(params).await;
+        let _ = client.cancel().await;
+        let result = call_result.map_err(|err| {
+            json!({
+                "key": "error.mcpCallFailed",
+                "params": {"detail": err.to_string()}
+            })
+            .to_string()
+        })?;
+        let result_val = serde_json::to_value(&result).map_err(|_| "error.mcpResultSerialize")?;
         let as_of = Utc::now().format("%Y-%m-%d").to_string();
-        normalize_mcp_result(result, &as_of)
+        normalize_mcp_result(result_val, &as_of)
     }
 
     pub fn metadata(&self) -> Value {
@@ -802,18 +715,14 @@ mod tests {
     }
 
     #[test]
-    fn sse_and_result_normalizers_handle_structured_json_and_text() {
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n\n";
-        let parsed = parse_sse_rpc_response(sse, 2).unwrap();
-        assert_eq!(parsed["id"], 2);
-
+    fn result_normalizers_handle_structured_json_and_text() {
         let structured = normalize_mcp_result(
             json!({"structuredContent": {"rows": [{"symbol": "NVDA", "pe": 42.5}]}}),
             "2026-12-25",
         )
         .unwrap();
         assert_eq!(structured["rows"][0]["symbol"], "NVDA");
-        assert_eq!(structured["columns"], json!(["pe", "symbol"]));
+        assert_eq!(structured["columns"], json!(["symbol", "pe"]));
 
         let json_text = normalize_mcp_result(
             json!({"content": [{"type": "text", "text": "[{\"date\":\"2026-12-24\",\"close\":140.2}]"}]}),
@@ -849,7 +758,7 @@ mod tests {
         let list_counter = list_calls.clone();
         let tool_counter = tool_calls.clone();
         let server = tokio::spawn(async move {
-            for _ in 0..24 {
+            for _ in 0..32 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -867,6 +776,12 @@ mod tests {
                             .contains("authorization: bearer test-secret"),
                         "missing auth header in: {req_text}"
                     );
+                    if req_text.starts_with("GET ") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
                     let body_str = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
                     let rpc: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
                     let id = rpc["id"].clone();

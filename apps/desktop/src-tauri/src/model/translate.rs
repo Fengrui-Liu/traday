@@ -36,7 +36,7 @@ struct TranslationPayload {
 }
 
 pub struct Translator {
-    pub provider: String,
+    pub provider: Provider,
     pub endpoint: Option<Endpoint>,
 }
 
@@ -50,7 +50,7 @@ impl Translator {
         if stories.is_empty() {
             return Ok(Vec::new());
         }
-        let en = target_locale.to_ascii_lowercase().starts_with("en");
+        let en = is_english_locale(target_locale);
         let mut id_map: HashMap<String, String> = HashMap::with_capacity(stories.len());
         let mut input_items = Vec::with_capacity(stories.len());
         for (idx, (story_id, title, summary)) in stories.iter().enumerate() {
@@ -86,39 +86,23 @@ impl Translator {
             )
         };
         let prompt = json!({ "items": input_items }).to_string();
-        let invalid_msg = if en {
-            "AI returned an invalid translation payload"
-        } else {
-            "AI 返回的翻译结果格式无效"
-        };
-        let timeout_msg = if en {
-            "AI news translation timed out"
-        } else {
-            "AI 资讯翻译超时"
-        };
-
         let payload: TranslationPayload = run_structured_tool(
-            &self.provider,
+            self.provider,
             self.endpoint.as_ref(),
             StructuredToolSpec {
                 tool_name: TRANSLATE_TOOL,
-                tool_desc: TRANSLATE_TOOL_DESC,
+                tool_desc: if en {
+                    "Submit batch-translated financial news titles and summaries strictly matching the JSON schema."
+                } else {
+                    TRANSLATE_TOOL_DESC
+                },
                 system: &system,
                 prompt: &prompt,
                 schema: output_schema,
                 timeout: Duration::from_secs(90),
-                timeout_msg,
-                invalid_msg,
-                missing_endpoint_msg: if en {
-                    "Re-verify your compatible API in Settings"
-                } else {
-                    "请在基础设置中重新检测兼容 API"
-                },
-                unconfigured_msg: if en {
-                    "No AI runtime configured in Settings"
-                } else {
-                    "尚未在「基础设置」中配置 AI 运行时"
-                },
+                timeout_msg: "error.translateTimeout",
+                invalid_msg: "error.translateInvalid",
+                missing_endpoint_msg: "error.reverifyApiSettings",
             },
             || Ok(()),
         )
