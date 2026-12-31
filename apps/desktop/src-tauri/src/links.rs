@@ -225,6 +225,20 @@ fn would_create_supersedes_cycle(
     Ok(false)
 }
 
+pub(crate) fn list_journal_links_with_conn(conn: &Connection) -> Result<Vec<EntityLink>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, from_kind, from_id, from_rev, to_kind, to_id, to_rev, relation, note, created_at
+             FROM entity_links
+             WHERE from_kind IN ('journal_entry','journal_day')
+                OR to_kind IN ('journal_entry','journal_day')
+             ORDER BY created_at DESC, rowid DESC",
+        )
+        .map_err(db)?;
+    let rows = stmt.query_map([], row_to_link).map_err(db)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+}
+
 impl Store {
     pub fn list_entity_links(&self, query: &EntityLinkQuery) -> Result<Vec<EntityLink>> {
         let conn = self.conn()?;

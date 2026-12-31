@@ -1339,6 +1339,7 @@ export const en: Record<keyof TranslationDict, string> = {
   "links.unlink": "Unlink",
   "links.toastLinked": "Linked “{{title}}” ({{relation}})",
   "links.toastUnlinked": "Link removed",
+  "links.revisionUnavailable": "Historical content for this pinned revision is unavailable.",
   "journal.verdict.keep": "Hold Thesis",
   "journal.verdict.revise": "Revise Targets",
   "journal.verdict.reopen": "Reopen Watch",

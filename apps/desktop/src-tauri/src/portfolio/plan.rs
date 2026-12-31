@@ -1,7 +1,7 @@
 //! Versioned target portfolio plans, context staleness fingerprinting,
 //! shared policy + EWMA risk evaluation, and 3-way allocation diff with comparable scenario bridge.
 use super::{
-    current_position_weights, enum_str, holdings_summary, load_risk_closes,
+    current_position_weights, enum_str, holdings_summary_with_conn, load_risk_closes,
     risk::{
         calculate_portfolio_risk, evaluate_constraints, evaluate_policy_clauses,
         ConstraintEvaluation, PortfolioRiskReport, PositionWeight,
@@ -12,13 +12,13 @@ use crate::{
     calendar::{fingerprint_hex, us_eastern_today},
     journal::JournalEntry,
     links::{CreateEntityLinkInput, EntityKind, LinkRelation},
-    methods::{ConstraintMode, PortfolioConstraints},
+    methods::{enabled_policy_bundle_with_conn, ConstraintMode, PolicyScope, PortfolioConstraints},
     model::Result,
     tools::{i18n_err, parse_validated},
     warehouse::Warehouse,
 };
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -467,10 +467,9 @@ pub(crate) async fn evaluate_target_portfolio(
     })
 }
 
-/// Deterministic staleness fingerprint combining current holdings, cash, and enabled policies.
-pub fn portfolio_context_fingerprint(
-    warehouse: &Warehouse,
-    store: Option<&crate::store::Store>,
+fn fingerprint_from_conns(
+    warehouse_db: &rusqlite::Connection,
+    store_conn: Option<&rusqlite::Connection>,
     broker: Option<Broker>,
     account_id: Option<&str>,
 ) -> Result<String> {
@@ -479,7 +478,8 @@ pub fn portfolio_context_fingerprint(
     let account_filter = trim_opt(account_id).map(str::to_owned);
     let mut parts: Vec<String> = vec![format!("scope:{scope}")];
 
-    let holdings = holdings_summary(warehouse, broker, account_id)?;
+    let holdings = holdings_summary_with_conn(warehouse_db, broker, account_id)
+        .map_err(|_| "error.portfolioDb".to_owned())?;
     for h in &holdings {
         parts.push(format!(
             "h:{}:{:.4}:{:.2}:{}",
@@ -490,8 +490,35 @@ pub fn portfolio_context_fingerprint(
         ));
     }
 
-    let cash_parts: Vec<String> = warehouse.with(|db| {
-        let mut stmt = db.prepare(
+    // Include full holding classification rows (including options and market/asset_class/currency)
+    // so any metadata or option sync change invalidates stale plans.
+    let attr_parts: Vec<String> = (|| -> rusqlite::Result<Vec<String>> {
+        let mut stmt = warehouse_db.prepare(
+            "SELECT account_key, symbol, asset_class, market, currency, quantity, as_of
+             FROM _portfolio_holdings
+             WHERE (?1 IS NULL OR broker = ?1)
+               AND (?2 IS NULL OR account_id = ?2)
+             ORDER BY account_key ASC, symbol ASC, asset_class ASC",
+        )?;
+        let rows = stmt.query_map(params![broker_filter, account_filter], |r| {
+            Ok(format!(
+                "a:{}:{}:{}:{}:{}:{:.4}:{}",
+                r.get::<_, String>(0)?,
+                crate::sources::Sources::canonical_symbol(&r.get::<_, String>(1)?),
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, f64>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    })()
+    .map_err(|_| "error.portfolioDb".to_owned())?;
+    parts.extend(attr_parts);
+
+    let cash_parts: Vec<String> = (|| -> rusqlite::Result<Vec<String>> {
+        let mut stmt = warehouse_db.prepare(
             "SELECT account_key, currency, amount, as_of
              FROM _portfolio_cash
              WHERE (?1 IS NULL OR broker = ?1)
@@ -508,18 +535,67 @@ pub fn portfolio_context_fingerprint(
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-    })?;
+    })()
+    .map_err(|_| "error.portfolioDb".to_owned())?;
     parts.extend(cash_parts);
 
-    if let Some(db) = store {
-        let bundle = db.enabled_policy_bundle()?;
-        for (id, rev) in bundle.revisions {
+    if let Some(sc) = store_conn {
+        let bundle = enabled_policy_bundle_with_conn(sc)?;
+        for (id, rev) in &bundle.revisions {
             parts.push(format!("p:{id}:{rev}"));
+        }
+        if bundle
+            .clauses
+            .iter()
+            .any(|c| c.scope == PolicyScope::Research)
+        {
+            let journal_parts: Vec<String> = (|| -> rusqlite::Result<Vec<String>> {
+                let mut stmt = sc.prepare(
+                    "SELECT id, MAX(revision)
+                     FROM journal_entry_versions
+                     GROUP BY id
+                     ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(format!(
+                        "j:{}:{}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })()
+            .map_err(|_| "error.journalDb".to_owned())?;
+            parts.extend(journal_parts);
         }
     }
 
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     Ok(fingerprint_hex(&refs))
+}
+
+/// Deterministic staleness fingerprint combining current holdings, cash, and enabled policies.
+pub fn portfolio_context_fingerprint(
+    warehouse: &Warehouse,
+    store: Option<&crate::store::Store>,
+    broker: Option<Broker>,
+    account_id: Option<&str>,
+) -> Result<String> {
+    warehouse.with(|db| {
+        let sc = match store {
+            Some(s) => match s.conn() {
+                Ok(guard) => Some(guard),
+                Err(e) => return Ok(Err(e)),
+            },
+            None => None,
+        };
+        Ok(fingerprint_from_conns(
+            db,
+            sc.as_deref(),
+            broker,
+            account_id,
+        ))
+    })?
 }
 
 fn decode_plan_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PortfolioPlan> {
@@ -836,6 +912,18 @@ pub async fn build_portfolio_plan_proposal(
         return Err(strict_violation_err(&outcome.eval.violations));
     }
 
+    // Re-verify context fingerprint after asynchronous risk-price evaluation so concurrent
+    // holdings syncs or policy edits invalidate the proposal instead of emitting stale state.
+    let post_fp = portfolio_context_fingerprint(
+        &sources.warehouse,
+        sources.store.as_ref(),
+        parsed.broker,
+        parsed.account_id.as_deref(),
+    )?;
+    if post_fp != live_fp {
+        return Err("error.portfolioContextStale".into());
+    }
+
     let scope = account_scope_key(parsed.broker, parsed.account_id.as_deref());
     let prev_plan = latest_active_plans(&sources.warehouse, &scope, 1)?
         .into_iter()
@@ -870,6 +958,79 @@ pub async fn build_portfolio_plan_proposal(
         policy_violations: outcome.eval.violations,
         scenario_bridge,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_portfolio_plan_if_fresh(
+    warehouse: &Warehouse,
+    store: &crate::store::Store,
+    broker: Option<Broker>,
+    account_id: Option<&str>,
+    expected_fp: &str,
+    scope: &str,
+    title: &str,
+    base_as_of: &str,
+    cash_target: f64,
+    alloc_json: &str,
+    rationale: &str,
+    risk_json: &str,
+    eval_json: &str,
+    created_at: &str,
+) -> Result<(String, i64)> {
+    warehouse.with(|db| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Acquire store mutex in strict lock order (warehouse -> store) and hold across the
+        // freshness check and commit so neither a concurrent holdings sync nor a policy/journal
+        // edit can race between re-evaluation and persistence.
+        let store_conn = match store.conn() {
+            Ok(guard) => guard,
+            Err(e) => return Ok(Err(e)),
+        };
+        let current_fp = match fingerprint_from_conns(&tx, Some(&store_conn), broker, account_id) {
+            Ok(fp) => fp,
+            Err(e) => return Ok(Err(e)),
+        };
+        if current_fp != expected_fp {
+            return Ok(Err("error.portfolioContextStale".into()));
+        }
+        let latest: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, revision FROM _portfolio_plans
+                 WHERE account_scope = ?1
+                 ORDER BY created_at DESC, revision DESC LIMIT 1",
+                [scope],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (plan_id, next_rev) = match latest {
+            Some((existing_id, rev)) => (existing_id, rev + 1),
+            None => (uuid::Uuid::new_v4().to_string(), 1),
+        };
+        tx.execute(
+            "INSERT INTO _portfolio_plans(
+                id, revision, account_scope, title, base_as_of, context_fingerprint,
+                cash_target_weight_pct, allocations_json, rationale,
+                risk_snapshot_json, policy_eval_json, status, created_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'active',?12)",
+            params![
+                &plan_id,
+                next_rev,
+                scope,
+                title,
+                base_as_of,
+                expected_fp,
+                cash_target,
+                alloc_json,
+                rationale,
+                risk_json,
+                eval_json,
+                created_at,
+            ],
+        )?;
+        tx.commit()?;
+        drop(store_conn);
+        Ok(Ok((plan_id, next_rev)))
+    })?
 }
 
 /// Persists a user-confirmed `PortfolioPlanProposal` as an immutable append-only revision in
@@ -960,45 +1121,24 @@ pub async fn save_portfolio_plan(
     }))
     .map_err(|_| "error.portfolioSerialize")?;
 
-    let (id, revision) = sources.warehouse.with(|db| {
-        let tx = db.transaction()?;
-        let latest: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT id, revision FROM _portfolio_plans
-                 WHERE account_scope = ?1
-                 ORDER BY created_at DESC, revision DESC LIMIT 1",
-                [&scope],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (plan_id, next_rev) = match latest {
-            Some((existing_id, rev)) => (existing_id, rev + 1),
-            None => (uuid::Uuid::new_v4().to_string(), 1),
-        };
-        tx.execute(
-            "INSERT INTO _portfolio_plans(
-                id, revision, account_scope, title, base_as_of, context_fingerprint,
-                cash_target_weight_pct, allocations_json, rationale,
-                risk_snapshot_json, policy_eval_json, status, created_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'active',?12)",
-            params![
-                &plan_id,
-                next_rev,
-                &scope,
-                &title,
-                &base_as_of,
-                &live_fp,
-                cash_target,
-                &alloc_json,
-                &rationale,
-                &risk_json,
-                &eval_json,
-                &created_at,
-            ],
-        )?;
-        tx.commit()?;
-        Ok((plan_id, next_rev))
-    })?;
+    // Atomically re-verify context freshness inside the write transaction after the async
+    // risk evaluation so concurrent syncs or policy changes cannot slip past persistence.
+    let (id, revision) = insert_portfolio_plan_if_fresh(
+        &sources.warehouse,
+        store,
+        proposal.broker,
+        proposal.account_id.as_deref(),
+        &live_fp,
+        &scope,
+        &title,
+        &base_as_of,
+        cash_target,
+        &alloc_json,
+        &rationale,
+        &risk_json,
+        &eval_json,
+        &created_at,
+    )?;
 
     // Record provenance edges from the persisted plan to any cited journal entries.
     for alloc in &normalized_allocs {

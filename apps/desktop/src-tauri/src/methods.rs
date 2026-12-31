@@ -382,23 +382,56 @@ fn current(conn: &Connection, id: &str) -> Result<Option<Method>> {
     .transpose()
 }
 
+fn methods_with_conn(conn: &Connection, history: Option<&str>) -> Result<Vec<Method>> {
+    let query = if history.is_some() {
+        "SELECT document FROM method_versions WHERE id=?1 ORDER BY revision DESC"
+    } else {
+        "SELECT document FROM method_versions AS v
+         WHERE revision=(SELECT max(revision) FROM method_versions WHERE id=v.id)
+         ORDER BY rowid DESC"
+    };
+    let mut stmt = conn.prepare(query).map_err(db)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(history), |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(db)?;
+    rows.map(|row| decode(row.map_err(db)?)).collect()
+}
+
+pub(crate) fn enabled_policy_bundle_with_conn(conn: &Connection) -> Result<EnabledPolicyBundle> {
+    let mut bundle = EnabledPolicyBundle::default();
+    for m in methods_with_conn(conn, None)? {
+        if !m.enabled {
+            continue;
+        }
+        let mut contributes = false;
+        if m.kind == Kind::Profile {
+            if let Some(c) = m.constraints {
+                if c.mode != ConstraintMode::None && c.has_any_limit() {
+                    bundle.constraints.push(c);
+                    contributes = true;
+                }
+            }
+        }
+        for clause in m.clauses {
+            if clause.enforcement != ConstraintMode::None {
+                bundle.clauses.push(clause);
+                contributes = true;
+            }
+        }
+        if contributes {
+            bundle.revisions.push((m.id, m.revision));
+        }
+    }
+    bundle.revisions.sort();
+    Ok(bundle)
+}
+
 impl Store {
     pub fn methods(&self, history: Option<&str>) -> Result<Vec<Method>> {
         let conn = self.conn()?;
-        let query = if history.is_some() {
-            "SELECT document FROM method_versions WHERE id=?1 ORDER BY revision DESC"
-        } else {
-            "SELECT document FROM method_versions AS v
-             WHERE revision=(SELECT max(revision) FROM method_versions WHERE id=v.id)
-             ORDER BY rowid DESC"
-        };
-        let mut stmt = conn.prepare(query).map_err(db)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(history), |r| {
-                r.get::<_, String>(0)
-            })
-            .map_err(db)?;
-        rows.map(|row| decode(row.map_err(db)?)).collect()
+        methods_with_conn(&conn, history)
     }
 
     pub fn profile_constraints(&self) -> Result<Option<PortfolioConstraints>> {
@@ -413,32 +446,8 @@ impl Store {
     /// Returns all active portfolio constraints and declarative policy clauses across enabled
     /// profiles and rules, plus sorted `(id, revision)` pairs for deterministic staleness hashing.
     pub fn enabled_policy_bundle(&self) -> Result<EnabledPolicyBundle> {
-        let mut bundle = EnabledPolicyBundle::default();
-        for m in self.methods(None)? {
-            if !m.enabled {
-                continue;
-            }
-            let mut contributes = false;
-            if m.kind == Kind::Profile {
-                if let Some(c) = m.constraints {
-                    if c.mode != ConstraintMode::None && c.has_any_limit() {
-                        bundle.constraints.push(c);
-                        contributes = true;
-                    }
-                }
-            }
-            for clause in m.clauses {
-                if clause.enforcement != ConstraintMode::None {
-                    bundle.clauses.push(clause);
-                    contributes = true;
-                }
-            }
-            if contributes {
-                bundle.revisions.push((m.id, m.revision));
-            }
-        }
-        bundle.revisions.sort();
-        Ok(bundle)
+        let conn = self.conn()?;
+        enabled_policy_bundle_with_conn(&conn)
     }
 
     pub fn method_exists(&self, id: &str, revision: i64) -> Result<bool> {

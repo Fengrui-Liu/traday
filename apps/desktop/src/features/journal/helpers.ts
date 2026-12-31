@@ -1,7 +1,8 @@
+import type { Method } from "../methods/methods"
 import { isPseudoNewsSymbol, type NewsStory } from "../news/types"
 import { freshEntry } from "./drafts"
 import { todayIso } from "./format"
-import type { JournalBundle, JournalEntry, JournalQuote } from "./types"
+import type { EntityLink, JournalBundle, JournalEntry, JournalQuote } from "./types"
 
 /** Splits tracked journal tickers into sorted holdings vs watchlist groups (excluding abandoned). */
 export function groupJournalTickers(bundle: JournalBundle): { holdings: string[]; watchlist: string[] } {
@@ -78,4 +79,41 @@ export function entryFromNewsStory(
     ...draft.catalysts,
   ].slice(0, 12)
   return draft
+}
+
+export type LinkedMethodLookup = {
+  methodId: string
+  methodRev: number
+  /** Exact method snapshot matching `methodRev` (or latest when `methodRev <= 0`). Never substitutes a newer revision for an older pinned revision. */
+  pinned: Method | null
+  /** Current live method record (if it still exists) for navigating to the Methods page. */
+  current: Method | null
+  /** True when the pinned historical revision was queried (or cannot be resolved) and its content is unavailable. */
+  unavailable: boolean
+}
+
+export function pinnedMethodKey(methodId: string, methodRev: number): string {
+  return `${methodId}:${methodRev}`
+}
+
+export function resolveLinkedMethod(
+  link: EntityLink,
+  methodsById: Map<string, Method>,
+  pinnedRevisions: Record<string, Method | null>,
+): LinkedMethodLookup {
+  const methodId = link.toKind === "method" ? link.toId : link.fromId
+  const methodRev = link.toKind === "method" ? link.toRev : link.fromRev
+  const current = methodsById.get(methodId) ?? null
+  if (methodRev <= 0) {
+    return { methodId, methodRev, pinned: current, current, unavailable: current === null }
+  }
+  if (current && current.revision === methodRev) {
+    return { methodId, methodRev, pinned: current, current, unavailable: false }
+  }
+  const key = pinnedMethodKey(methodId, methodRev)
+  if (Object.hasOwn(pinnedRevisions, key)) {
+    const exact = pinnedRevisions[key] ?? null
+    return { methodId, methodRev, pinned: exact, current, unavailable: exact === null }
+  }
+  return { methodId, methodRev, pinned: null, current, unavailable: false }
 }

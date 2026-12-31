@@ -505,119 +505,125 @@ fn holdings_summary(
     broker: Option<Broker>,
     account_id: Option<&str>,
 ) -> Result<Vec<crate::journal::JournalHolding>> {
+    warehouse.with(|db| holdings_summary_with_conn(db, broker, account_id))
+}
+
+fn holdings_summary_with_conn(
+    db: &rusqlite::Connection,
+    broker: Option<Broker>,
+    account_id: Option<&str>,
+) -> rusqlite::Result<Vec<crate::journal::JournalHolding>> {
     let broker_filter = broker.map(enum_str);
     let account_filter = trim_opt(account_id).map(str::to_owned);
-    warehouse.with(|db| {
-        let mut stmt = db.prepare(&format!(
-            "SELECT {HOLDING_COLS}
-             FROM _portfolio_holdings
-             WHERE asset_class != 'option'
-               AND (?1 IS NULL OR broker = ?1)
-               AND (?2 IS NULL OR account_id = ?2)
-             ORDER BY symbol ASC, account_key ASC"
-        ))?;
-        let holdings: Vec<StoredHolding> = stmt
-            .query_map(params![broker_filter, account_filter], holding_from_row)?
-            .collect::<rusqlite::Result<_>>()?;
-        if holdings.is_empty() {
-            return Ok(Vec::new());
-        }
+    let mut stmt = db.prepare(&format!(
+        "SELECT {HOLDING_COLS}
+         FROM _portfolio_holdings
+         WHERE asset_class != 'option'
+           AND (?1 IS NULL OR broker = ?1)
+           AND (?2 IS NULL OR account_id = ?2)
+         ORDER BY symbol ASC, account_key ASC"
+    ))?;
+    let holdings: Vec<StoredHolding> = stmt
+        .query_map(params![broker_filter, account_filter], holding_from_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    if holdings.is_empty() {
+        return Ok(Vec::new());
+    }
 
-        // Gather latest NAV per matching account (for multi-account weight aggregation).
-        let mut s_stmt = db.prepare(
-            "SELECT account_key, base_currency, net_liquidation
-             FROM (
-               SELECT account_key, base_currency, net_liquidation,
-                      ROW_NUMBER() OVER (PARTITION BY account_key ORDER BY as_of DESC, observed_at DESC) AS rn
-               FROM _portfolio_snapshots
-               WHERE (?1 IS NULL OR broker = ?1)
-                 AND (?2 IS NULL OR account_id = ?2)
-             ) WHERE rn = 1",
-        )?;
-        let acct_navs: Vec<(String, String, Option<f64>)> = s_stmt
-            .query_map(params![broker_filter, account_filter], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let single_currency_total_nav: Option<(String, f64)> = acct_navs
-            .first()
-            .filter(|(_, first_cur, _)| {
-                acct_navs
-                    .iter()
-                    .all(|(_, c, nav)| c == first_cur && nav.is_some_and(|v| v > 0.0))
-            })
-            .map(|(_, first_cur, _)| {
-                (
-                    first_cur.clone(),
-                    acct_navs.iter().filter_map(|(_, _, nav)| *nav).sum(),
-                )
-            });
+    // Gather latest NAV per matching account (for multi-account weight aggregation).
+    let mut s_stmt = db.prepare(
+        "SELECT account_key, base_currency, net_liquidation
+         FROM (
+           SELECT account_key, base_currency, net_liquidation,
+                  ROW_NUMBER() OVER (PARTITION BY account_key ORDER BY as_of DESC, observed_at DESC) AS rn
+           FROM _portfolio_snapshots
+           WHERE (?1 IS NULL OR broker = ?1)
+             AND (?2 IS NULL OR account_id = ?2)
+         ) WHERE rn = 1",
+    )?;
+    let acct_navs: Vec<(String, String, Option<f64>)> = s_stmt
+        .query_map(params![broker_filter, account_filter], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let single_currency_total_nav: Option<(String, f64)> = acct_navs
+        .first()
+        .filter(|(_, first_cur, _)| {
+            acct_navs
+                .iter()
+                .all(|(_, c, nav)| c == first_cur && nav.is_some_and(|v| v > 0.0))
+        })
+        .map(|(_, first_cur, _)| {
+            (
+                first_cur.clone(),
+                acct_navs.iter().filter_map(|(_, _, nav)| *nav).sum(),
+            )
+        });
 
-        let mut by_sym: BTreeMap<String, Vec<StoredHolding>> = BTreeMap::new();
-        for h in holdings {
-            by_sym.entry(h.symbol.clone()).or_default().push(h);
-        }
+    let mut by_sym: BTreeMap<String, Vec<StoredHolding>> = BTreeMap::new();
+    for h in holdings {
+        by_sym.entry(h.symbol.clone()).or_default().push(h);
+    }
 
-        let nav_weight = |cur: &str, mv: Option<f64>| -> Option<f64> {
-            match (&single_currency_total_nav, mv) {
-                (Some((nav_cur, total_nav)), Some(m)) if nav_cur == cur && *total_nav > 0.0 => {
-                    Some(round2((m / total_nav) * 100.0))
-                }
-                _ => None,
+    let nav_weight = |cur: &str, mv: Option<f64>| -> Option<f64> {
+        match (&single_currency_total_nav, mv) {
+            (Some((nav_cur, total_nav)), Some(m)) if nav_cur == cur && *total_nav > 0.0 => {
+                Some(round2((m / total_nav) * 100.0))
             }
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity(by_sym.len());
+    for (symbol, rows) in by_sym {
+        let accounts: BTreeSet<&str> = rows.iter().map(|r| r.account_key.as_str()).collect();
+        let brokers: BTreeSet<&str> = rows.iter().map(|r| r.broker.as_str()).collect();
+        let broker = brokers.into_iter().collect::<Vec<_>>().join("+");
+        let quantity: f64 = rows.iter().map(|r| r.quantity).sum();
+        let as_of = rows
+            .iter()
+            .map(|r| r.as_of.as_str())
+            .max()
+            .unwrap_or("")
+            .to_owned();
+        let first_cur = rows[0].currency.clone();
+        let same_cur = rows.iter().all(|r| r.currency == first_cur);
+
+        let (market_value, unrealized_pnl, unrealized_pnl_pct, weight_pct) = if rows.len() == 1 {
+            let r = &rows[0];
+            let w = if acct_navs.len() <= 1 {
+                r.weight_pct
+            } else {
+                nav_weight(&r.currency, r.market_value)
+            };
+            (r.market_value, r.unrealized_pnl, r.unrealized_pnl_pct, w)
+        } else if same_cur {
+            let mv = sum_if_complete(&rows, |r| r.market_value);
+            let pnl = sum_if_complete(&rows, |r| r.unrealized_pnl);
+            let cb = sum_if_complete(&rows, |r| r.cost_basis);
+            let pnl_pct = match (pnl, cb) {
+                (Some(p), Some(c)) if c.abs() > 1e-6 => Some(round2((p / c.abs()) * 100.0)),
+                _ => None,
+            };
+            (mv, pnl, pnl_pct, nav_weight(&first_cur, mv))
+        } else {
+            (None, None, None, None)
         };
 
-        let mut out = Vec::with_capacity(by_sym.len());
-        for (symbol, rows) in by_sym {
-            let accounts: BTreeSet<&str> = rows.iter().map(|r| r.account_key.as_str()).collect();
-            let brokers: BTreeSet<&str> = rows.iter().map(|r| r.broker.as_str()).collect();
-            let broker = brokers.into_iter().collect::<Vec<_>>().join("+");
-            let quantity: f64 = rows.iter().map(|r| r.quantity).sum();
-            let as_of = rows
-                .iter()
-                .map(|r| r.as_of.as_str())
-                .max()
-                .unwrap_or("")
-                .to_owned();
-            let first_cur = rows[0].currency.clone();
-            let same_cur = rows.iter().all(|r| r.currency == first_cur);
-
-            let (market_value, unrealized_pnl, unrealized_pnl_pct, weight_pct) = if rows.len() == 1 {
-                let r = &rows[0];
-                let w = if acct_navs.len() <= 1 {
-                    r.weight_pct
-                } else {
-                    nav_weight(&r.currency, r.market_value)
-                };
-                (r.market_value, r.unrealized_pnl, r.unrealized_pnl_pct, w)
-            } else if same_cur {
-                let mv = sum_if_complete(&rows, |r| r.market_value);
-                let pnl = sum_if_complete(&rows, |r| r.unrealized_pnl);
-                let cb = sum_if_complete(&rows, |r| r.cost_basis);
-                let pnl_pct = match (pnl, cb) {
-                    (Some(p), Some(c)) if c.abs() > 1e-6 => Some(round2((p / c.abs()) * 100.0)),
-                    _ => None,
-                };
-                (mv, pnl, pnl_pct, nav_weight(&first_cur, mv))
-            } else {
-                (None, None, None, None)
-            };
-
-            out.push(crate::journal::JournalHolding {
-                symbol,
-                broker,
-                account_count: accounts.len() as u32,
-                quantity,
-                currency: if same_cur { first_cur } else { "MULTI".into() },
-                market_value,
-                weight_pct,
-                unrealized_pnl,
-                unrealized_pnl_pct,
-                as_of,
-            });
-        }
-        Ok(out)
-    })
+        out.push(crate::journal::JournalHolding {
+            symbol,
+            broker,
+            account_count: accounts.len() as u32,
+            quantity,
+            currency: if same_cur { first_cur } else { "MULTI".into() },
+            market_value,
+            weight_pct,
+            unrealized_pnl,
+            unrealized_pnl_pct,
+            as_of,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) struct CurrentWeights {

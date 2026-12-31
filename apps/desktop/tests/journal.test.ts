@@ -6,6 +6,9 @@ import {
   groupJournalTickers,
   hasPendingReview,
   isCarriedJudgment,
+  pinnedMethodKey,
+  resolveLinkedMethod,
+  type EntityLink,
   type JournalBundle,
   type Stance,
   dpadNeighbors,
@@ -262,5 +265,58 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     const exitedModel = buildMatrixModel(bundle, { ...defaultFilters, onlyExited: true }, "2026-12-26")
     expect(exitedModel.exitedCount).toBe(1)
     expect(exitedModel.columns.map((c) => c.symbol)).toEqual(["TSM"])
+  })
+
+  it("resolves linked methods at their exact pinned revision instead of substituting latest edits", () => {
+    const baseMethod = {
+      id: "m1",
+      kind: "rule" as const,
+      group: "",
+      tags: [],
+      scope: "",
+      quote: "",
+      enabled: true,
+      constraints: null,
+      clauses: [],
+      updatedAt: "2026-06-01T00:00:00Z",
+    }
+    const v1 = { ...baseMethod, revision: 1, title: "Original Rule v1", body: "Original body v1" }
+    const v2 = { ...baseMethod, revision: 2, title: "Edited Rule v2", body: "Edited body v2" }
+    const linkV1: EntityLink = {
+      id: "l1",
+      fromKind: "journal_entry",
+      fromId: "e1",
+      fromRev: 1,
+      toKind: "method",
+      toId: "m1",
+      toRev: 1,
+      relation: "applies_method",
+      note: "",
+      createdAt: "2026-06-01T00:00:00Z",
+    }
+    const methodsById = new Map([["m1", v2]])
+
+    // Before history is loaded, must NOT substitute v2 under the v1 label.
+    const pending = resolveLinkedMethod(linkV1, methodsById, {})
+    expect(pending.pinned).toBeNull()
+    expect(pending.current?.revision).toBe(2)
+    expect(pending.unavailable).toBe(false)
+
+    // Once history is loaded, resolves exact v1 snapshot.
+    const resolved = resolveLinkedMethod(linkV1, methodsById, { [pinnedMethodKey("m1", 1)]: v1 })
+    expect(resolved.pinned?.title).toBe("Original Rule v1")
+    expect(resolved.pinned?.body).toBe("Original body v1")
+    expect(resolved.unavailable).toBe(false)
+
+    // When historical revision is missing (e.g. deleted method), marks unavailable explicitly.
+    const missing = resolveLinkedMethod(linkV1, new Map(), { [pinnedMethodKey("m1", 1)]: null })
+    expect(missing.pinned).toBeNull()
+    expect(missing.unavailable).toBe(true)
+
+    // Exact match against current latest revision resolves immediately without extra lookup.
+    const linkV2: EntityLink = { ...linkV1, id: "l2", toRev: 2 }
+    const latestMatch = resolveLinkedMethod(linkV2, methodsById, {})
+    expect(latestMatch.pinned?.title).toBe("Edited Rule v2")
+    expect(latestMatch.unavailable).toBe(false)
   })
 })

@@ -10,7 +10,7 @@ pub use claims::{ClaimAuthor, ConditionStatus, PredicateOp, PricedInStatus, Scen
 
 use crate::{
     calendar::{us_eastern_today, HorizonUnit},
-    links::{EntityLink, EntityLinkQuery, LinkRelation},
+    links::{EntityLink, LinkRelation},
     store::Store,
     tools::{i18n_err, journal::ReadJournalArgs, parse_validated, ToolSpec},
     warehouse::Warehouse,
@@ -476,44 +476,39 @@ fn infer_previous_stance(
 
 impl Store {
     pub fn journal_bundle(&self) -> Result<JournalBundle> {
-        let (entries, days, tickers) = {
-            let conn = self.conn()?;
-            let mut entry_stmt = conn
-                .prepare(
-                    "SELECT document FROM journal_entry_versions AS v
-                     WHERE revision=(SELECT max(revision) FROM journal_entry_versions WHERE id=v.id)
-                     ORDER BY session_date DESC, rowid DESC",
-                )
-                .map_err(db)?;
-            let entries: Vec<JournalEntry> = entry_stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(db)?
-                .map(|r| decode_entry(r.map_err(db)?))
-                .collect::<Result<_>>()?;
+        let conn = self.conn()?;
+        let mut entry_stmt = conn
+            .prepare(
+                "SELECT document FROM journal_entry_versions AS v
+                 WHERE revision=(SELECT max(revision) FROM journal_entry_versions WHERE id=v.id)
+                 ORDER BY session_date DESC, rowid DESC",
+            )
+            .map_err(db)?;
+        let entries: Vec<JournalEntry> = entry_stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db)?
+            .map(|r| decode_entry(r.map_err(db)?))
+            .collect::<Result<_>>()?;
 
-            let mut day_stmt = conn
-                .prepare("SELECT document FROM journal_days ORDER BY session_date DESC")
-                .map_err(db)?;
-            let days: Vec<JournalDay> = day_stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(db)?
-                .map(|r| decode_day(r.map_err(db)?))
-                .collect::<Result<_>>()?;
+        let mut day_stmt = conn
+            .prepare("SELECT document FROM journal_days ORDER BY session_date DESC")
+            .map_err(db)?;
+        let days: Vec<JournalDay> = day_stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db)?
+            .map(|r| decode_day(r.map_err(db)?))
+            .collect::<Result<_>>()?;
 
-            let mut ticker_stmt = conn
-                .prepare("SELECT document FROM journal_tickers ORDER BY symbol ASC")
-                .map_err(db)?;
-            let tickers: Vec<JournalTicker> = ticker_stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(db)?
-                .map(|r| decode_ticker(r.map_err(db)?))
-                .collect::<Result<_>>()?;
-            (entries, days, tickers)
-        };
+        let mut ticker_stmt = conn
+            .prepare("SELECT document FROM journal_tickers ORDER BY symbol ASC")
+            .map_err(db)?;
+        let tickers: Vec<JournalTicker> = ticker_stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db)?
+            .map(|r| decode_ticker(r.map_err(db)?))
+            .collect::<Result<_>>()?;
 
-        let links = self
-            .list_entity_links(&EntityLinkQuery::default())
-            .unwrap_or_default();
+        let links = crate::links::list_journal_links_with_conn(&conn)?;
 
         Ok(JournalBundle {
             entries,
@@ -1768,5 +1763,57 @@ mod tests {
         // Stale revision 1 rejected
         assert!(db.save_journal_day(day1).is_err());
         assert_eq!(db.journal_day_history("2026-07-02").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn journal_bundle_loads_all_journal_links_beyond_global_default_page() {
+        use crate::links::{CreateEntityLinkInput, EntityKind};
+        let db = store::open(Path::new(":memory:")).unwrap();
+
+        let oldest = db
+            .create_entity_link(CreateEntityLinkInput {
+                from_kind: EntityKind::JournalEntry,
+                from_id: "entry-oldest".into(),
+                from_rev: 1,
+                to_kind: EntityKind::Method,
+                to_id: "method-core".into(),
+                to_rev: 1,
+                relation: LinkRelation::AppliesMethod,
+                note: "pinned oldest link".into(),
+            })
+            .unwrap();
+
+        // Insert > 205 unrelated portfolio_plan links so a global LIMIT 200 query would drop `oldest`.
+        for i in 0..210 {
+            db.create_entity_link(CreateEntityLinkInput {
+                from_kind: EntityKind::PortfolioPlan,
+                from_id: format!("plan-{i}"),
+                from_rev: 1,
+                to_kind: EntityKind::News,
+                to_id: format!("news-{i}"),
+                to_rev: 0,
+                relation: LinkRelation::CitesEvidence,
+                note: String::new(),
+            })
+            .unwrap();
+        }
+        // Also insert > 205 journal_entry links to confirm journal links themselves are never truncated at 200.
+        for i in 0..205 {
+            db.create_entity_link(CreateEntityLinkInput {
+                from_kind: EntityKind::JournalEntry,
+                from_id: format!("entry-{i}"),
+                from_rev: 1,
+                to_kind: EntityKind::Method,
+                to_id: format!("method-{i}"),
+                to_rev: 1,
+                relation: LinkRelation::AppliesMethod,
+                note: String::new(),
+            })
+            .unwrap();
+        }
+
+        let bundle = db.journal_bundle().unwrap();
+        assert_eq!(bundle.links.len(), 206);
+        assert!(bundle.links.iter().any(|l| l.id == oldest.id));
     }
 }

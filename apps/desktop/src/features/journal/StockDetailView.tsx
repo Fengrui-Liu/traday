@@ -21,6 +21,7 @@ import {
 import { LoadingPanel } from "../../components/Controls"
 import { getResolvedLocale } from "../../lib/i18n"
 import { openExternalUrl } from "../../lib/ipc"
+import { listMethods } from "../../lib/ipc/methods"
 import { formatPortfolioQty } from "../assistant/portfolioSync"
 import { brokerDisplayName } from "../settings/brokerages"
 import type { Method } from "../methods/methods"
@@ -33,7 +34,9 @@ import {
   formatSignedPct,
   formatTargetPrice,
   hasPendingReview,
+  pinnedMethodKey,
   previousEntryFor,
+  resolveLinkedMethod,
   todayIso,
   type JournalEntry,
   type LinkRelation,
@@ -65,6 +68,7 @@ export function StockDetailView({
   const [versions, setVersions] = useState<JournalEntry[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [pinnedMethodRevisions, setPinnedMethodRevisions] = useState<Record<string, Method | null>>({})
 
   const ticker = journal.bundle.tickers.find((t) => t.symbol === entry.symbol)
   const holding = (journal.bundle.holdings ?? []).find((h) => h.symbol === entry.symbol)
@@ -105,6 +109,48 @@ export function StockDetailView({
   )
 
   const methodsById = useMemo(() => new Map(methods.map((m) => [m.id, m])), [methods])
+
+  // Fetch exact historical method revisions when a link pins a non-latest revision so we never
+  // mislabel edited method content under an older revision badge.
+  useEffect(() => {
+    const neededByMethod = new Map<string, Set<number>>()
+    for (const link of entryMethodLinks) {
+      const methodId = link.toKind === "method" ? link.toId : link.fromId
+      const methodRev = link.toKind === "method" ? link.toRev : link.fromRev
+      if (methodRev <= 0) continue
+      const current = methodsById.get(methodId)
+      if (current && current.revision === methodRev) continue
+      if (Object.hasOwn(pinnedMethodRevisions, pinnedMethodKey(methodId, methodRev))) continue
+      let revs = neededByMethod.get(methodId)
+      if (!revs) {
+        revs = new Set<number>()
+        neededByMethod.set(methodId, revs)
+      }
+      revs.add(methodRev)
+    }
+    if (neededByMethod.size === 0) return
+    let cancelled = false
+    void Promise.all(
+      Array.from(neededByMethod.entries()).map(async ([methodId, revs]) => {
+        const history = await listMethods(methodId).catch(() => [] as Method[])
+        return [methodId, revs, history] as const
+      }),
+    ).then((results) => {
+      if (cancelled) return
+      setPinnedMethodRevisions((prev) => {
+        const next = { ...prev }
+        for (const [methodId, revs, history] of results) {
+          for (const rev of revs) {
+            next[pinnedMethodKey(methodId, rev)] = history.find((m) => m.revision === rev) ?? null
+          }
+        }
+        return next
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [entryMethodLinks, methodsById, pinnedMethodRevisions])
 
   const linkedMethodIds = useMemo(
     () => new Set(entryMethodLinks.map((l) => (l.toKind === "method" ? l.toId : l.fromId))),
@@ -800,15 +846,13 @@ export function StockDetailView({
                 </h3>
                 <div className="jd-methods-list">
                   {entryMethodLinks.map((link) => {
-                    const methodId = link.toKind === "method" ? link.toId : link.fromId
-                    const methodRev = link.toKind === "method" ? link.toRev : link.fromRev
-                    const method = methodsById.get(methodId)
+                    const resolved = resolveLinkedMethod(link, methodsById, pinnedMethodRevisions)
                     return (
                       <div key={link.id} className="jd-method-item is-linked">
                         <div className="jd-method-top">
-                          <b onClick={() => method && openMethods(method.id)}>
-                            {method?.title ?? methodId}
-                            {methodRev > 0 ? ` (v${methodRev})` : ""}
+                          <b onClick={() => resolved.current && openMethods(resolved.current.id)}>
+                            {resolved.pinned?.title ?? resolved.methodId}
+                            {resolved.methodRev > 0 ? ` (v${resolved.methodRev})` : ""}
                           </b>
                           <div className="jd-head-pills">
                             <span
@@ -833,7 +877,10 @@ export function StockDetailView({
                           </div>
                         </div>
                         {link.note && <p>{link.note}</p>}
-                        {method && !link.note && <p>{method.body}</p>}
+                        {resolved.pinned && !link.note && <p>{resolved.pinned.body}</p>}
+                        {resolved.unavailable && (
+                          <p className="secondary">{t("links.revisionUnavailable")}</p>
+                        )}
                       </div>
                     )
                   })}

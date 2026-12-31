@@ -1288,6 +1288,7 @@ export const zhCN = {
   "links.unlink": "解除关联",
   "links.toastLinked": "已关联「{{title}}」（{{relation}}）",
   "links.toastUnlinked": "已解除关联",
+  "links.revisionUnavailable": "该锁定版本的历史方法内容已不可用。",
   "journal.verdict.keep": "维持原判",
   "journal.verdict.revise": "修订目标",
   "journal.verdict.reopen": "恢复观察",

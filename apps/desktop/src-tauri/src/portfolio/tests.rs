@@ -1465,3 +1465,120 @@ async fn group_caps_classify_unheld_symbols_and_fail_closed_when_unclassifiable(
     assert!(missing_meta_err.contains("error.policyViolation.groupMetadataMissing"));
     assert!(missing_meta_err.contains("QQQ"));
 }
+
+#[test]
+fn atomic_plan_insert_rejects_midflight_sync_or_policy_changes() {
+    let wh = Warehouse::temporary();
+    let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U88",
+            "asOf": "2026-06-01",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "totalCash": 50_000.0,
+            "positions": [
+                {"symbol": "NVDA", "market": "US", "assetClass": "equity", "currency": "USD", "quantity": 500.0, "marketValue": 50_000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    let fp_before_sync =
+        portfolio_context_fingerprint(&wh, Some(&store), Some(Broker::Ibkr), Some("U88")).unwrap();
+
+    // Simulate a concurrent holdings sync completing while async risk loading was in flight.
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U88",
+            "asOf": "2026-06-02",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "totalCash": 20_000.0,
+            "positions": [
+                {"symbol": "NVDA", "market": "US", "assetClass": "equity", "currency": "USD", "quantity": 500.0, "marketValue": 50_000.0},
+                {"symbol": "AAPL", "market": "US", "assetClass": "equity", "currency": "USD", "quantity": 150.0, "marketValue": 30_000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    let sync_err = super::plan::insert_portfolio_plan_if_fresh(
+        &wh,
+        &store,
+        Some(Broker::Ibkr),
+        Some("U88"),
+        &fp_before_sync,
+        "ibkr:U88",
+        "Stale Plan",
+        "2026-06-01",
+        50.0,
+        "[]",
+        "test",
+        "{}",
+        "{}",
+        "2026-06-02T00:00:00Z",
+    )
+    .unwrap_err();
+    assert_eq!(sync_err, "error.portfolioContextStale");
+    assert!(list_portfolio_plans(&wh, Some("ibkr:U88"))
+        .unwrap()
+        .is_empty());
+
+    // Now take a fresh fingerprint, then tighten an enabled strict policy concurrently.
+    let fp_before_policy =
+        portfolio_context_fingerprint(&wh, Some(&store), Some(Broker::Ibkr), Some("U88")).unwrap();
+    store
+        .change_method(
+            crate::methods::Method {
+                id: uuid::Uuid::new_v4().to_string(),
+                revision: 0,
+                kind: crate::methods::Kind::Profile,
+                title: "Strict Cap".into(),
+                body: "Tighten cash floor".into(),
+                group: String::new(),
+                tags: vec![],
+                scope: String::new(),
+                quote: String::new(),
+                enabled: true,
+                constraints: Some(crate::methods::PortfolioConstraints {
+                    mode: ConstraintMode::Strict,
+                    min_cash_weight_pct: Some(25.0),
+                    ..Default::default()
+                }),
+                clauses: vec![],
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+
+    let policy_err = super::plan::insert_portfolio_plan_if_fresh(
+        &wh,
+        &store,
+        Some(Broker::Ibkr),
+        Some("U88"),
+        &fp_before_policy,
+        "ibkr:U88",
+        "Stale Policy Plan",
+        "2026-06-02",
+        20.0,
+        "[]",
+        "test",
+        "{}",
+        "{}",
+        "2026-06-02T00:00:01Z",
+    )
+    .unwrap_err();
+    assert_eq!(policy_err, "error.portfolioContextStale");
+    assert!(list_portfolio_plans(&wh, Some("ibkr:U88"))
+        .unwrap()
+        .is_empty());
+}
