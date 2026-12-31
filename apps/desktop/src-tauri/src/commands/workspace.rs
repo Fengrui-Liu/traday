@@ -21,8 +21,14 @@ pub(crate) fn change_method(
 }
 
 #[tauri::command]
-pub(crate) fn list_journal(state: State<store::Store>) -> Result<journal::JournalBundle> {
-    state.journal_bundle()
+pub(crate) fn list_journal(
+    state: State<store::Store>,
+    sources: State<Arc<sources::Sources>>,
+) -> Result<journal::JournalBundle> {
+    Ok(journal::enrich_bundle(
+        state.journal_bundle()?,
+        &sources.warehouse,
+    ))
 }
 #[tauri::command]
 pub(crate) fn journal_entry_history(

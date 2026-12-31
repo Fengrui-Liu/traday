@@ -5,7 +5,8 @@ import type { Snapshot } from "../src/lib/workspace"
 import { preview } from "../src/features/boards/dashboardPlan"
 import { boot } from "../src/app/workspaceSession"
 import { listTools, query, setSource } from "../src/lib/ipc"
-import { listJournal, journalEntryHistory } from "../src/lib/ipc/journal"
+import { listJournal, journalEntryHistory, saveJournalEntry } from "../src/lib/ipc/journal"
+import { freshEntry } from "../src/features/journal"
 import { dashboardInterpreter } from "../src/openui/dataTools"
 import { liveWorkspace, pricesWorkspace } from "./liveWorkspace"
 const pricesOnly = import.meta.env.VITE_CARD_TOOLS === "prices"
@@ -1826,17 +1827,11 @@ async function testFirstJournalEntry() {
   assert(!entries.length && !days.length && !tickers.length, "New journal must be empty")
   const actions = await wait(".jm-empty-actions")
   assert(actions.querySelectorAll("button").length === 1, "Expected a single first-entry action")
-  await inArea(".jm-empty-actions", "记第一笔日记")
-  const symbol = await wait(".jf-form .jf-grid-4 input")
-  assert(symbol instanceof HTMLInputElement && symbol.value === "", "New entry should have no ticker")
-  fill(symbol, "test")
-  await sleep(70)
-  const field = await wait(".jf-form input[maxlength='280']")
-  assert(field instanceof HTMLInputElement && field.value === "", "New entry should have no thesis")
-  fill(field, summary)
-  await sleep(70)
-  await inArea(".jf-form", "保存日记")
-  await wait(".jm-cell")
+  await inArea(".jm-empty-actions", "和助手聊第一笔判断")
+  await wait(".agent textarea, .agent [contenteditable=true]")
+  const draft = freshEntry("test")
+  draft.summary = summary
+  await saveJournalEntry(draft)
   sessionStorage.setItem("journal-reload", "1")
   location.reload()
 }

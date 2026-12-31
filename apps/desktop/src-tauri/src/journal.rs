@@ -1,12 +1,14 @@
 use crate::{
     store::Store,
-    tools::{parse_validated, ToolSpec},
+    tools::{i18n_err, parse_validated, ConnectionSource, SourceTool, ToolSpec, SHARED},
+    warehouse::Warehouse,
 };
-use chrono::{NaiveDate, Utc};
+use chrono::{Days, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
@@ -87,6 +89,10 @@ pub struct JournalEntry {
     pub target_base: Option<f64>,
     #[serde(default)]
     pub target_bull: Option<f64>,
+    #[serde(default)]
+    pub target_horizon_days: Option<u16>,
+    #[serde(default)]
+    pub target_date: String,
     pub summary: String,
     #[serde(default)]
     pub analysis: String,
@@ -170,23 +176,81 @@ pub struct JournalTicker {
     pub updated_at: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct JournalHolding {
+    pub symbol: String,
+    pub broker: String,
+    pub account_count: u32,
+    pub quantity: f64,
+    pub currency: String,
+    pub market_value: Option<f64>,
+    pub weight_pct: Option<f64>,
+    pub unrealized_pnl: Option<f64>,
+    pub unrealized_pnl_pct: Option<f64>,
+    pub as_of: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RealizationStatus {
+    Pending,
+    Matured,
+    MissingPrice,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+pub enum RealizationTier {
+    Bear,
+    Base,
+    Bull,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct JournalRealization {
+    pub status: RealizationStatus,
+    pub target_date: String,
+    pub horizon_days: Option<u16>,
+    pub days_remaining: Option<i64>,
+    pub anchor_price: Option<f64>,
+    pub realized_date: Option<String>,
+    pub realized_price: Option<f64>,
+    pub realized_return_pct: Option<f64>,
+    pub nearest_tier: Option<RealizationTier>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalBundle {
     pub entries: Vec<JournalEntry>,
     pub days: Vec<JournalDay>,
     pub tickers: Vec<JournalTicker>,
+    #[serde(default)]
+    pub holdings: Vec<JournalHolding>,
+    #[serde(default)]
+    pub realizations: BTreeMap<String, JournalRealization>,
 }
 
-const CHANGED: &str = "日记记录已经变化，请刷新后再试";
+const CHANGED: &str = "error.journalChanged";
 
 fn db(_: rusqlite::Error) -> String {
-    "无法读写本机投资日记，请重试".into()
+    "error.journalDb".into()
 }
 
-fn check_text(text: &str, limit: usize, required: bool, label: &str) -> Result<()> {
+fn field_key(name: &str) -> String {
+    format!("error.journalField.{name}")
+}
+
+fn check_text(text: &str, limit: usize, required: bool, field: &str) -> Result<()> {
     if (required && text.trim().is_empty()) || text.chars().count() > limit || text.contains('\0') {
-        return Err(format!("请检查{label}，必填项不能为空且不超过 {limit} 字"));
+        return Err(i18n_err(
+            "error.journalTextInvalid",
+            json!({"field": field_key(field), "limit": limit}),
+        ));
     }
     Ok(())
 }
@@ -199,69 +263,152 @@ fn normalize_symbol(raw: &str) -> Result<String> {
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
     if !valid {
-        return Err("请提供有效的标的代码（如 NVDA、MU、BRK-B、0700.HK）".into());
+        return Err("error.journalInvalidSymbol".into());
     }
     Ok(symbol)
 }
 
-fn check_date(raw: &str, required: bool, label: &str) -> Result<String> {
+fn check_date(raw: &str, required: bool, field: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         if required {
-            return Err(format!("请填写{label}（格式 YYYY-MM-DD）"));
+            return Err(i18n_err(
+                "error.journalDateRequired",
+                json!({"field": field_key(field)}),
+            ));
         }
         return Ok(String::new());
     }
-    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-        .map_err(|_| format!("{label}格式需为 YYYY-MM-DD"))?;
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
+        i18n_err(
+            "error.journalDateFormat",
+            json!({"field": field_key(field)}),
+        )
+    })?;
     Ok(trimmed.to_owned())
 }
 
-fn check_positive(v: Option<f64>, label: &str) -> Result<Option<f64>> {
+fn resolve_target_horizon(
+    session_date: &str,
+    horizon_days: Option<u16>,
+    raw_target_date: &str,
+) -> Result<(Option<u16>, String)> {
+    if let Some(days) = horizon_days {
+        if !(1..=1095).contains(&days) {
+            return Err("error.journalHorizonRange".into());
+        }
+    }
+    let mut target_date = check_date(raw_target_date, false, "targetDate")?;
+    let session = NaiveDate::parse_from_str(session_date, "%Y-%m-%d").map_err(|_| {
+        i18n_err(
+            "error.journalDateFormat",
+            json!({"field": field_key("sessionDate")}),
+        )
+    })?;
+    if target_date.is_empty() {
+        if let Some(days) = horizon_days {
+            if let Some(derived) = session.checked_add_days(Days::new(u64::from(days))) {
+                target_date = derived.to_string();
+            }
+        }
+    } else {
+        let target = NaiveDate::parse_from_str(&target_date, "%Y-%m-%d").map_err(|_| {
+            i18n_err(
+                "error.journalDateFormat",
+                json!({"field": field_key("targetDate")}),
+            )
+        })?;
+        if target < session {
+            return Err("error.journalTargetDateBeforeSession".into());
+        }
+    }
+    Ok((horizon_days, target_date))
+}
+
+fn check_positive(v: Option<f64>, field: &str) -> Result<Option<f64>> {
     match v {
         None => Ok(None),
         Some(n) if n.is_finite() && n > 0.0 && n < 1_000_000_000.0 => Ok(Some(n)),
-        _ => Err(format!("{label}必须是大于 0 的有效数字")),
+        _ => Err(i18n_err(
+            "error.journalPositiveNumber",
+            json!({"field": field_key(field)}),
+        )),
     }
 }
 
-fn check_finite(v: Option<f64>, min: f64, max: f64, label: &str) -> Result<Option<f64>> {
+fn check_finite(v: Option<f64>, min: f64, max: f64, field: &str) -> Result<Option<f64>> {
     match v {
         None => Ok(None),
         Some(n) if n.is_finite() && (min..=max).contains(&n) => Ok(Some(n)),
-        _ => Err(format!("{label}超出有效范围")),
+        _ => Err(i18n_err(
+            "error.journalRangeNumber",
+            json!({"field": field_key(field)}),
+        )),
     }
 }
 
 fn check_targets(bear: Option<f64>, base: Option<f64>, bull: Option<f64>) -> Result<()> {
     if let (Some(lo), Some(mid)) = (bear, base) {
         if lo > mid {
-            return Err("三档目标价需满足：保守目标价 ≤ 基准目标价".into());
+            return Err("error.journalTargetBearBase".into());
         }
     }
     if let (Some(mid), Some(hi)) = (base, bull) {
         if mid > hi {
-            return Err("三档目标价需满足：基准目标价 ≤ 乐观目标价".into());
+            return Err("error.journalTargetBaseBull".into());
         }
     }
     if let (Some(lo), Some(hi)) = (bear, bull) {
         if lo > hi {
-            return Err("三档目标价需满足：保守目标价 ≤ 乐观目标价".into());
+            return Err("error.journalTargetBearBull".into());
         }
     }
     Ok(())
 }
 
+macro_rules! validate_entry_fields {
+    ($item:expr, $quote:ident) => {{
+        $item.symbol = normalize_symbol(&$item.symbol)?;
+        $item.session_date = check_date(&$item.session_date, true, "sessionDate")?;
+        $item.review_date = check_date(&$item.review_date, false, "reviewDate")?;
+        let (horizon_days, target_date) = resolve_target_horizon(
+            &$item.session_date,
+            $item.target_horizon_days,
+            &$item.target_date,
+        )?;
+        $item.target_horizon_days = horizon_days;
+        $item.target_date = target_date;
+        for (field, limit, required, key) in [
+            (&mut $item.company_name, 80, false, "companyName"),
+            (&mut $item.summary, 280, true, "summary"),
+            (&mut $item.analysis, 6000, false, "analysis"),
+            (&mut $item.invalidation, 600, false, "invalidation"),
+            (&mut $item.review_note, 80, false, "reviewNote"),
+            (&mut $item.$quote, 800, false, "sourceQuote"),
+        ] {
+            *field = field.trim().to_owned();
+            check_text(field, limit, required, key)?;
+        }
+        $item.anchor_price = check_positive($item.anchor_price, "anchorPrice")?;
+        $item.anchor_change_pct =
+            check_finite($item.anchor_change_pct, -100.0, 1000.0, "changePct")?;
+        $item.target_bear = check_positive($item.target_bear, "targetBear")?;
+        $item.target_base = check_positive($item.target_base, "targetBase")?;
+        $item.target_bull = check_positive($item.target_bull, "targetBull")?;
+        check_targets($item.target_bear, $item.target_base, $item.target_bull)
+    }};
+}
+
 fn decode_entry(doc: String) -> Result<JournalEntry> {
-    serde_json::from_str(&doc).map_err(|_| "日记记录无法解析".into())
+    serde_json::from_str(&doc).map_err(|_| "error.journalEntryCorrupt".into())
 }
 
 fn decode_day(doc: String) -> Result<JournalDay> {
-    serde_json::from_str(&doc).map_err(|_| "交易日分层记录无法解析".into())
+    serde_json::from_str(&doc).map_err(|_| "error.journalDayCorrupt".into())
 }
 
 fn decode_ticker(doc: String) -> Result<JournalTicker> {
-    serde_json::from_str(&doc).map_err(|_| "标的元数据无法解析".into())
+    serde_json::from_str(&doc).map_err(|_| "error.journalTickerCorrupt".into())
 }
 
 fn current_entry(conn: &Connection, id: &str) -> Result<Option<JournalEntry>> {
@@ -334,11 +481,13 @@ impl Store {
             entries,
             days,
             tickers,
+            holdings: Vec::new(),
+            realizations: BTreeMap::new(),
         })
     }
 
     pub fn journal_entry_history(&self, id: &str) -> Result<Vec<JournalEntry>> {
-        Uuid::parse_str(id).map_err(|_| "无效的日记标识")?;
+        Uuid::parse_str(id).map_err(|_| "error.journalInvalidId")?;
         let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
@@ -356,7 +505,7 @@ impl Store {
         mut item: JournalEntry,
         remove: bool,
     ) -> Result<Option<JournalEntry>> {
-        Uuid::parse_str(&item.id).map_err(|_| "无效的日记标识")?;
+        Uuid::parse_str(&item.id).map_err(|_| "error.journalInvalidId")?;
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(db)?;
         let old = current_entry(&tx, &item.id)?;
@@ -373,47 +522,24 @@ impl Store {
             return Ok(None);
         }
 
-        item.symbol = normalize_symbol(&item.symbol)?;
-        item.session_date = check_date(&item.session_date, true, "交易日期")?;
-        item.review_date = check_date(&item.review_date, false, "复核日期")?;
-        item.company_name = item.company_name.trim().to_owned();
-        item.summary = item.summary.trim().to_owned();
-        item.analysis = item.analysis.trim().to_owned();
-        item.invalidation = item.invalidation.trim().to_owned();
-        item.review_note = item.review_note.trim().to_owned();
-        item.source_quote = item.source_quote.trim().to_owned();
-
-        check_text(&item.company_name, 80, false, "标的名称")?;
-        check_text(&item.summary, 280, true, "核心判断摘要")?;
-        check_text(&item.analysis, 6000, false, "分析详情")?;
-        check_text(&item.invalidation, 600, false, "失效条件")?;
-        check_text(&item.review_note, 80, false, "复核说明")?;
-        check_text(&item.source_quote, 800, false, "用户原话")?;
-
-        item.anchor_price = check_positive(item.anchor_price, "锚定现价")?;
-        item.anchor_change_pct =
-            check_finite(item.anchor_change_pct, -100.0, 1000.0, "当日涨跌幅")?;
-        item.target_bear = check_positive(item.target_bear, "保守目标价")?;
-        item.target_base = check_positive(item.target_base, "基准目标价")?;
-        item.target_bull = check_positive(item.target_bull, "乐观目标价")?;
-        check_targets(item.target_bear, item.target_base, item.target_bull)?;
+        validate_entry_fields!(item, source_quote)?;
 
         if item.tags.len() > 12 {
-            return Err("最多 12 个标签".into());
+            return Err("error.journalTooManyTags".into());
         }
         for tag in &mut item.tags {
             *tag = tag.trim().to_owned();
-            check_text(tag, 24, true, "标签")?;
+            check_text(tag, 24, true, "tag")?;
         }
         if item.catalysts.len() > 12 {
-            return Err("最多记录 12 条关键事件".into());
+            return Err("error.journalTooManyCatalysts".into());
         }
         for c in &mut item.catalysts {
             c.title = c.title.trim().to_owned();
-            c.date = check_date(&c.date, false, "事件日期")?;
+            c.date = check_date(&c.date, false, "eventDate")?;
             c.note = c.note.trim().to_owned();
-            check_text(&c.title, 100, true, "事件标题")?;
-            check_text(&c.note, 240, false, "事件备注")?;
+            check_text(&c.title, 100, true, "eventTitle")?;
+            check_text(&c.note, 240, false, "eventNote")?;
         }
 
         // Prevent duplicate active entry for the same (symbol, session_date) under a different ID.
@@ -429,9 +555,9 @@ impl Store {
             .optional()
             .map_err(db)?;
         if duplicate.is_some() {
-            return Err(format!(
-                "{} 在 {} 已有记录，请在原记录上修订以保留版本历史",
-                item.symbol, item.session_date
+            return Err(i18n_err(
+                "error.journalDuplicateSession",
+                json!({"symbol": item.symbol, "date": item.session_date}),
             ));
         }
 
@@ -442,7 +568,7 @@ impl Store {
 
         item.revision += 1;
         item.updated_at = Utc::now().to_rfc3339();
-        let doc = serde_json::to_string(&item).map_err(|_| "无法序列化日记记录")?;
+        let doc = serde_json::to_string(&item).map_err(|_| "error.journalSerialize")?;
         tx.execute(
             "INSERT INTO journal_entry_versions(id,revision,symbol,session_date,document) VALUES(?1,?2,?3,?4,?5)",
             params![&item.id, item.revision, &item.symbol, &item.session_date, doc],
@@ -484,7 +610,7 @@ impl Store {
                 "INSERT INTO journal_tickers(symbol,document) VALUES(?1,?2)",
                 params![
                     &ticker.symbol,
-                    serde_json::to_string(&ticker).map_err(|_| "无法保存标的元数据")?
+                    serde_json::to_string(&ticker).map_err(|_| "error.journalSerialize")?
                 ],
             )
             .map_err(db)?;
@@ -495,35 +621,35 @@ impl Store {
     }
 
     pub fn save_journal_day(&self, mut day: JournalDay) -> Result<JournalDay> {
-        day.session_date = check_date(&day.session_date, true, "交易日期")?;
+        day.session_date = check_date(&day.session_date, true, "sessionDate")?;
         day.headline = day.headline.trim().to_owned();
         day.market_note = day.market_note.trim().to_owned();
-        check_text(&day.headline, 120, false, "当日概览标题")?;
-        check_text(&day.market_note, 600, false, "市场摘要")?;
+        check_text(&day.headline, 120, false, "dayHeadline")?;
+        check_text(&day.market_note, 600, false, "dayMarketNote")?;
         if day.shared_events.len() > 12 {
-            return Err("共享事件最多 12 条".into());
+            return Err("error.journalTooManySharedEvents".into());
         }
         for ev in &mut day.shared_events {
             ev.category = ev.category.trim().to_owned();
             ev.title = ev.title.trim().to_owned();
-            ev.date = check_date(&ev.date, false, "共享事件日期")?;
+            ev.date = check_date(&ev.date, false, "sharedEventDate")?;
             ev.impact = ev.impact.trim().to_owned();
-            check_text(&ev.category, 20, true, "事件分类")?;
-            check_text(&ev.title, 100, true, "事件标题")?;
-            check_text(&ev.impact, 300, false, "传导影响")?;
+            check_text(&ev.category, 20, true, "eventCategory")?;
+            check_text(&ev.title, 100, true, "eventTitle")?;
+            check_text(&ev.impact, 300, false, "eventImpact")?;
         }
         if day.macro_judgments.len() > 12 {
-            return Err("宏观与板块判断最多 12 条".into());
+            return Err("error.journalTooManyMacroJudgments".into());
         }
         for item in &mut day.macro_judgments {
             item.title = item.title.trim().to_owned();
             item.rationale = item.rationale.trim().to_owned();
-            check_text(&item.title, 120, true, "判断标题")?;
-            check_text(&item.rationale, 800, true, "判断依据")?;
+            check_text(&item.title, 120, true, "judgmentTitle")?;
+            check_text(&item.rationale, 800, true, "judgmentRationale")?;
         }
         day.updated_at = Utc::now().to_rfc3339();
         let conn = self.conn()?;
-        let doc = serde_json::to_string(&day).map_err(|_| "无法序列化交易日记录")?;
+        let doc = serde_json::to_string(&day).map_err(|_| "error.journalSerialize")?;
         conn.execute(
             "INSERT INTO journal_days(session_date,document) VALUES(?1,?2)
              ON CONFLICT(session_date) DO UPDATE SET document=excluded.document",
@@ -550,13 +676,13 @@ impl Store {
         }
         ticker.company_name = ticker.company_name.trim().to_owned();
         ticker.next_catalyst = ticker.next_catalyst.trim().to_owned();
-        check_text(&ticker.company_name, 80, false, "公司名称")?;
-        check_text(&ticker.next_catalyst, 100, false, "关键事件")?;
-        ticker.pe = check_finite(ticker.pe, -10000.0, 100000.0, "PE")?;
-        ticker.forward_pe = check_finite(ticker.forward_pe, -10000.0, 100000.0, "Fwd PE")?;
-        ticker.weight_pct = check_finite(ticker.weight_pct, 0.0, 100.0, "仓位占比")?;
+        check_text(&ticker.company_name, 80, false, "companyName")?;
+        check_text(&ticker.next_catalyst, 100, false, "nextCatalyst")?;
+        ticker.pe = check_finite(ticker.pe, -10000.0, 100000.0, "pe")?;
+        ticker.forward_pe = check_finite(ticker.forward_pe, -10000.0, 100000.0, "forwardPe")?;
+        ticker.weight_pct = check_finite(ticker.weight_pct, 0.0, 100.0, "weightPct")?;
         ticker.updated_at = Utc::now().to_rfc3339();
-        let doc = serde_json::to_string(&ticker).map_err(|_| "无法序列化标的元数据")?;
+        let doc = serde_json::to_string(&ticker).map_err(|_| "error.journalSerialize")?;
         conn.execute(
             "INSERT INTO journal_tickers(symbol,document) VALUES(?1,?2)
              ON CONFLICT(symbol) DO UPDATE SET document=excluded.document",
@@ -564,6 +690,344 @@ impl Store {
         )
         .map_err(db)?;
         Ok(Some(ticker))
+    }
+}
+
+fn nearest_target_tier(entry: &JournalEntry, realized_price: f64) -> Option<RealizationTier> {
+    let candidates = [
+        entry.target_bear.map(|p| (RealizationTier::Bear, p)),
+        entry.target_base.map(|p| (RealizationTier::Base, p)),
+        entry.target_bull.map(|p| (RealizationTier::Bull, p)),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| {
+            (a.1 - realized_price)
+                .abs()
+                .total_cmp(&(b.1 - realized_price).abs())
+        })
+        .map(|(tier, _)| tier)
+}
+
+/// Evaluates target-date realization for all entries with a `target_date` against `stock_daily`.
+pub fn compute_realizations(
+    entries: &[JournalEntry],
+    warehouse: &Warehouse,
+    today: &str,
+) -> BTreeMap<String, JournalRealization> {
+    let today_date = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok();
+    let mut out = BTreeMap::new();
+    let targets: Vec<&JournalEntry> = entries
+        .iter()
+        .filter(|e| !e.target_date.trim().is_empty())
+        .collect();
+    if targets.is_empty() {
+        return out;
+    }
+
+    let lookup = |sym: &str, target_date: &str| -> Option<(String, f64)> {
+        warehouse
+            .with(|db| {
+                db.query_row(
+                    "SELECT trade_date, close FROM stock_daily
+                     WHERE symbol=?1 AND trade_date>=?2
+                     ORDER BY trade_date ASC LIMIT 1",
+                    params![sym, target_date],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+    };
+
+    for entry in targets {
+        let target_date = entry.target_date.trim();
+        let days_remaining = today_date
+            .zip(NaiveDate::parse_from_str(target_date, "%Y-%m-%d").ok())
+            .map(|(t, d)| (d - t).num_days());
+        let mut realization = JournalRealization {
+            status: RealizationStatus::Pending,
+            target_date: target_date.to_owned(),
+            horizon_days: entry.target_horizon_days,
+            days_remaining,
+            anchor_price: entry.anchor_price,
+            realized_date: None,
+            realized_price: None,
+            realized_return_pct: None,
+            nearest_tier: None,
+        };
+        if target_date <= today {
+            if let Some((realized_date, realized_price)) = lookup(&entry.symbol, target_date) {
+                realization.status = RealizationStatus::Matured;
+                realization.realized_date = Some(realized_date);
+                realization.realized_price = Some((realized_price * 10000.0).round() / 10000.0);
+                realization.realized_return_pct = entry
+                    .anchor_price
+                    .filter(|p| *p > 0.0)
+                    .map(|anchor| (((realized_price / anchor) - 1.0) * 10000.0).round() / 100.0);
+                realization.nearest_tier = nearest_target_tier(entry, realized_price);
+            } else {
+                realization.status = RealizationStatus::MissingPrice;
+            }
+        }
+        out.insert(entry.id.clone(), realization);
+    }
+    out
+}
+
+pub fn enrich_bundle(mut bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
+    let today = Utc::now().date_naive().to_string();
+    bundle.holdings = crate::portfolio::journal_holdings_summary(warehouse).unwrap_or_default();
+    bundle.realizations = compute_realizations(&bundle.entries, warehouse, &today);
+    bundle
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JournalEntriesQuery {
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    stance: Option<Stance>,
+    #[serde(default = "default_true")]
+    only_latest: bool,
+    #[serde(default)]
+    only_due: bool,
+    #[serde(default = "default_entries_limit")]
+    #[schemars(range(min = 1, max = 200))]
+    limit: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_entries_limit() -> usize {
+    60
+}
+
+#[derive(Serialize)]
+struct JournalEntryRow<'a> {
+    id: &'a str,
+    symbol: &'a str,
+    company_name: &'a str,
+    session_date: &'a str,
+    stance: Stance,
+    previous_stance: Option<Stance>,
+    conviction: Conviction,
+    anchor_price: Option<f64>,
+    live_price: Option<f64>,
+    target_bear: Option<f64>,
+    target_base: Option<f64>,
+    target_bull: Option<f64>,
+    target_horizon_days: Option<u16>,
+    target_date: &'a str,
+    base_upside_pct: Option<f64>,
+    holding_weight_pct: Option<f64>,
+    holding_pnl_pct: Option<f64>,
+    realization_status: Option<RealizationStatus>,
+    realized_price: Option<f64>,
+    realized_return_pct: Option<f64>,
+    nearest_tier: Option<RealizationTier>,
+    review_date: &'a str,
+    review_verdict: Option<ReviewVerdict>,
+    summary: &'a str,
+    invalidation: &'a str,
+    updated_at: &'a str,
+}
+
+/// Exposes local investment journal records joined with synced holdings and target realizations
+/// as a read-only OpenUI dashboard & agent data source.
+pub fn source() -> ConnectionSource {
+    ConnectionSource {
+        id: "journal".into(),
+        name: "投资日记".into(),
+        kind: "journal",
+        external: true,
+        summary: "本地投资日记 · 立场、三档目标价、预测到期兑现与已同步持仓对照",
+        probe: Value::Null,
+        tools: vec![SourceTool::new(
+            "journal_entries",
+            "读取本地投资日记记录，自动关联最新收盘价、已同步券商持仓权重/浮盈以及目标价到期兑现状态（pending/matured/missing_price）。支持按 symbol、stance、onlyLatest（默认 true，每只标的仅返回最新一期，适合首页盯盘表）与 onlyDue（仅到期或待复核）筛选。",
+            SHARED,
+            json!({
+                "asOf": "date",
+                "columns": [
+                    "id", "symbol", "company_name", "session_date", "stance", "previous_stance",
+                    "conviction", "anchor_price", "live_price", "target_bear", "target_base",
+                    "target_bull", "target_horizon_days", "target_date", "base_upside_pct",
+                    "holding_weight_pct", "holding_pnl_pct", "realization_status",
+                    "realized_price", "realized_return_pct", "nearest_tier", "review_date",
+                    "review_verdict", "summary", "invalidation", "updated_at"
+                ],
+                "rows": [{
+                    "id": "string", "symbol": "string", "company_name": "string",
+                    "session_date": "date", "stance": "string", "previous_stance": "string | null",
+                    "conviction": "string", "anchor_price": "number | null",
+                    "live_price": "number | null", "target_bear": "number | null",
+                    "target_base": "number | null", "target_bull": "number | null",
+                    "target_horizon_days": "integer | null", "target_date": "string",
+                    "base_upside_pct": "number | null", "holding_weight_pct": "number | null",
+                    "holding_pnl_pct": "number | null", "realization_status": "string | null",
+                    "realized_price": "number | null", "realized_return_pct": "number | null",
+                    "nearest_tier": "string | null", "review_date": "string",
+                    "review_verdict": "string | null", "summary": "string",
+                    "invalidation": "string", "updated_at": "string"
+                }],
+                "truncated": false
+            }),
+            |ctx, args: JournalEntriesQuery| {
+                Box::pin(async move {
+                    let Some(store) = ctx.sources.store.as_ref() else {
+                        return Ok(json!({
+                            "asOf": Utc::now().date_naive().to_string(),
+                            "rows": [],
+                            "truncated": false
+                        }));
+                    };
+                    let bundle = enrich_bundle(store.journal_bundle()?, &ctx.sources.warehouse);
+                    let today = Utc::now().date_naive().to_string();
+                    let today_parsed = NaiveDate::parse_from_str(&today, "%Y-%m-%d").ok();
+                    let sym_filter = args
+                        .symbol
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_uppercase);
+                    let holding_map: BTreeMap<&str, &JournalHolding> = bundle
+                        .holdings
+                        .iter()
+                        .map(|h| (h.symbol.as_str(), h))
+                        .collect();
+                    let ticker_map: BTreeMap<&str, &JournalTicker> = bundle
+                        .tickers
+                        .iter()
+                        .map(|t| (t.symbol.as_str(), t))
+                        .collect();
+
+                    let mut latest_seen = std::collections::BTreeSet::new();
+                    let mut selected: Vec<&JournalEntry> = Vec::new();
+                    let mut entries_sorted: Vec<&JournalEntry> = bundle.entries.iter().collect();
+                    entries_sorted.sort_by(|a, b| {
+                        b.session_date
+                            .cmp(&a.session_date)
+                            .then_with(|| b.revision.cmp(&a.revision))
+                    });
+
+                    for entry in entries_sorted {
+                        if let Some(ref sym) = sym_filter {
+                            if &entry.symbol != sym {
+                                continue;
+                            }
+                        }
+                        if args.only_latest && !latest_seen.insert(entry.symbol.as_str()) {
+                            continue;
+                        }
+                        if let Some(st) = args.stance {
+                            if entry.stance != st {
+                                continue;
+                            }
+                        }
+                        if args.only_due {
+                            let review_due = today_parsed
+                                .zip(NaiveDate::parse_from_str(&entry.review_date, "%Y-%m-%d").ok())
+                                .is_some_and(|(t, r)| (r - t).num_days() <= 30);
+                            let target_due = !entry.target_date.is_empty()
+                                && entry.target_date.as_str() <= today.as_str();
+                            if !review_due && !target_due {
+                                continue;
+                            }
+                        }
+                        selected.push(entry);
+                    }
+
+                    let limit = args.limit.clamp(1, 200);
+                    let truncated = selected.len() > limit;
+                    selected.truncate(limit);
+
+                    // Fetch latest cached local close per symbol cleanly without network side effects.
+                    let latest_prices: BTreeMap<String, f64> = ctx
+                        .sources
+                        .warehouse
+                        .with(|db| {
+                            let mut out = BTreeMap::new();
+                            let mut stmt = db.prepare(
+                                "SELECT close FROM stock_daily WHERE symbol=?1 ORDER BY trade_date DESC LIMIT 1",
+                            )?;
+                            for entry in &selected {
+                                if out.contains_key(&entry.symbol) {
+                                    continue;
+                                }
+                                if let Some(close) = stmt
+                                    .query_row([&entry.symbol], |r| r.get::<_, f64>(0))
+                                    .optional()?
+                                {
+                                    out.insert(entry.symbol.clone(), close);
+                                }
+                            }
+                            Ok(out)
+                        })
+                        .unwrap_or_default();
+
+                    let rows: Vec<JournalEntryRow<'_>> = selected
+                        .into_iter()
+                        .map(|e| {
+                            let live = latest_prices.get(&e.symbol).copied().or(e.anchor_price);
+                            let base_upside_pct = match (e.target_base, live) {
+                                (Some(b), Some(p)) if p > 0.0 => {
+                                    Some((((b - p) / p) * 1000.0).round() / 10.0)
+                                }
+                                _ => None,
+                            };
+                            let holding = holding_map.get(e.symbol.as_str()).copied();
+                            let ticker = ticker_map.get(e.symbol.as_str()).copied();
+                            let real = bundle.realizations.get(&e.id);
+                            JournalEntryRow {
+                                id: &e.id,
+                                symbol: &e.symbol,
+                                company_name: if e.company_name.is_empty() {
+                                    ticker.map(|t| t.company_name.as_str()).unwrap_or("")
+                                } else {
+                                    e.company_name.as_str()
+                                },
+                                session_date: &e.session_date,
+                                stance: e.stance,
+                                previous_stance: e.previous_stance,
+                                conviction: e.conviction,
+                                anchor_price: e.anchor_price,
+                                live_price: live.map(|v| (v * 10000.0).round() / 10000.0),
+                                target_bear: e.target_bear,
+                                target_base: e.target_base,
+                                target_bull: e.target_bull,
+                                target_horizon_days: e.target_horizon_days,
+                                target_date: &e.target_date,
+                                base_upside_pct,
+                                holding_weight_pct: holding
+                                    .and_then(|h| h.weight_pct)
+                                    .or_else(|| ticker.and_then(|t| t.weight_pct)),
+                                holding_pnl_pct: holding.and_then(|h| h.unrealized_pnl_pct),
+                                realization_status: real.map(|r| r.status),
+                                realized_price: real.and_then(|r| r.realized_price),
+                                realized_return_pct: real.and_then(|r| r.realized_return_pct),
+                                nearest_tier: real.and_then(|r| r.nearest_tier),
+                                review_date: &e.review_date,
+                                review_verdict: e.review_verdict,
+                                summary: &e.summary,
+                                invalidation: &e.invalidation,
+                                updated_at: &e.updated_at,
+                            }
+                        })
+                        .collect();
+
+                    Ok(json!({
+                        "asOf": today,
+                        "rows": rows,
+                        "truncated": truncated,
+                    }))
+                })
+            },
+        )],
     }
 }
 
@@ -615,6 +1079,12 @@ pub struct JournalProposal {
     #[serde(default)]
     #[schemars(extend("exclusiveMinimum" = 0.0))]
     pub target_bull: Option<f64>,
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 1095))]
+    pub target_horizon_days: Option<u16>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub target_date: String,
     #[schemars(length(min = 1, max = 280))]
     pub summary: String,
     #[serde(default)]
@@ -640,8 +1110,6 @@ pub struct JournalProposal {
 
 impl JournalProposal {
     pub fn validate(&mut self, default_date: &str) -> Result<()> {
-        self.symbol = normalize_symbol(&self.symbol)?;
-        self.company_name = self.company_name.trim().to_owned();
         if self.session_date.trim().is_empty() {
             self.session_date = if default_date.trim().is_empty() {
                 Utc::now().format("%Y-%m-%d").to_string()
@@ -649,27 +1117,7 @@ impl JournalProposal {
                 default_date.trim().to_owned()
             };
         }
-        self.session_date = check_date(&self.session_date, true, "交易日期")?;
-        self.review_date = check_date(&self.review_date, false, "复核日期")?;
-        self.summary = self.summary.trim().to_owned();
-        self.analysis = self.analysis.trim().to_owned();
-        self.invalidation = self.invalidation.trim().to_owned();
-        self.review_note = self.review_note.trim().to_owned();
-        self.quote = self.quote.trim().to_owned();
-        check_text(&self.company_name, 80, false, "标的名称")?;
-        check_text(&self.summary, 280, true, "核心判断摘要")?;
-        check_text(&self.analysis, 6000, false, "分析详情")?;
-        check_text(&self.invalidation, 600, false, "失效条件")?;
-        check_text(&self.review_note, 80, false, "复核说明")?;
-        check_text(&self.quote, 800, false, "用户原话")?;
-        self.anchor_price = check_positive(self.anchor_price, "锚定现价")?;
-        self.anchor_change_pct =
-            check_finite(self.anchor_change_pct, -100.0, 1000.0, "当日涨跌幅")?;
-        self.target_bear = check_positive(self.target_bear, "保守目标价")?;
-        self.target_base = check_positive(self.target_base, "基准目标价")?;
-        self.target_bull = check_positive(self.target_bull, "乐观目标价")?;
-        check_targets(self.target_bear, self.target_base, self.target_bull)?;
-        Ok(())
+        validate_entry_fields!(self, quote)
     }
 }
 
@@ -738,7 +1186,7 @@ impl JournalContext {
             ),
             ToolSpec::agent::<JournalProposal>(
                 "propose_journal_entry",
-                "当用户要求记录、更新某只标的的投资日记判断、立场（holding/focused/watching/abandoned）、三档目标价（targetBear/targetBase/targetBull）、失效条件或复核日期时调用。严禁编造非标准指标；仅供用户确认，不会直接写入数据库。",
+                "当用户要求记录、更新某只标的的投资日记判断、立场（holding/focused/watching/abandoned）、三档目标价（targetBear/targetBase/targetBull）、目标期限（targetHorizonDays 或 targetDate）、失效条件或复核日期时调用。严禁编造非标准指标；仅供用户确认，不会直接写入数据库。",
             ),
         ]
     }
@@ -831,6 +1279,8 @@ fn entry_view(e: &JournalEntry) -> Value {
         "targetBear": e.target_bear,
         "targetBase": e.target_base,
         "targetBull": e.target_bull,
+        "targetHorizonDays": e.target_horizon_days,
+        "targetDate": e.target_date,
         "summary": e.summary,
         "analysis": e.analysis,
         "invalidation": e.invalidation,
@@ -864,6 +1314,8 @@ mod tests {
             target_bear: Some(84.0),
             target_base: Some(102.0),
             target_bull: Some(118.0),
+            target_horizon_days: Some(90),
+            target_date: String::new(),
             summary: "消费级 NAND 拖累毛利指引，放弃左侧抄底。".into(),
             analysis: "等待 1 月中旬合约价确认底部。".into(),
             invalidation: "毛利指引回升至 >= 38%".into(),
@@ -959,5 +1411,121 @@ mod tests {
             .unwrap();
         assert_eq!(draft.symbol, "MU");
         assert_eq!(draft.session_date, "2026-12-23");
+    }
+
+    #[test]
+    fn target_horizon_derives_date_and_computes_realizations() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+        let wh = Warehouse::temporary();
+        let mut entry = sample_entry("NVDA", "2026-01-10", Stance::Holding);
+        entry.anchor_price = Some(100.0);
+        entry.target_bear = Some(85.0);
+        entry.target_base = Some(120.0);
+        entry.target_bull = Some(150.0);
+        entry.target_horizon_days = Some(30);
+        entry.target_date.clear();
+        let saved = db.save_journal_entry(entry, false).unwrap().unwrap();
+        assert_eq!(saved.target_date, "2026-02-09");
+
+        // Reject target_date earlier than session_date.
+        let mut invalid = sample_entry("AMD", "2026-03-10", Stance::Watching);
+        invalid.target_date = "2026-03-01".into();
+        assert!(db.save_journal_entry(invalid, false).is_err());
+
+        // Before maturity -> Pending.
+        let pending = compute_realizations(std::slice::from_ref(&saved), &wh, "2026-02-01");
+        assert_eq!(pending[&saved.id].status, RealizationStatus::Pending);
+        assert_eq!(pending[&saved.id].days_remaining, Some(8));
+
+        // After maturity without price bar -> MissingPrice.
+        let missing = compute_realizations(std::slice::from_ref(&saved), &wh, "2026-02-20");
+        assert_eq!(missing[&saved.id].status, RealizationStatus::MissingPrice);
+
+        // Insert price bar on 2026-02-10 -> Matured, nearest Base.
+        wh.with(|conn| {
+            conn.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source) VALUES('NVDA','2026-02-10',124.0,'2026-02-10T21:00:00Z','yahoo')",
+                [],
+            )
+        })
+        .unwrap();
+        let matured = compute_realizations(std::slice::from_ref(&saved), &wh, "2026-02-20");
+        let real = &matured[&saved.id];
+        assert_eq!(real.status, RealizationStatus::Matured);
+        assert_eq!(real.realized_date.as_deref(), Some("2026-02-10"));
+        assert_eq!(real.realized_price, Some(124.0));
+        assert_eq!(real.realized_return_pct, Some(24.0));
+        assert_eq!(real.nearest_tier, Some(RealizationTier::Base));
+    }
+
+    #[tokio::test]
+    async fn journal_dashboard_source_joins_holdings_and_realizations() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+        let wh = Warehouse::temporary();
+        let dir = wh.test_directory().to_owned();
+        let mut entry = sample_entry("NVDA", "2026-01-10", Stance::Holding);
+        entry.anchor_price = Some(100.0);
+        entry.target_bear = Some(85.0);
+        entry.target_base = Some(120.0);
+        entry.target_bull = Some(150.0);
+        entry.target_horizon_days = Some(30);
+        db.save_journal_entry(entry, false).unwrap();
+
+        wh.with(|conn| {
+            conn.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source) VALUES('NVDA','2026-02-10',126.0,'2026-02-10T21:00:00Z','yahoo')",
+                [],
+            )
+        })
+        .unwrap();
+        crate::portfolio::sync_batch(
+            &wh,
+            json!({
+                "broker": "ibkr",
+                "accountId": "U1",
+                "baseCurrency": "USD",
+                "asOf": "2026-02-10",
+                "netLiquidation": 100000.0,
+                "positions": [{
+                    "symbol": "NVDA",
+                    "assetClass": "equity",
+                    "market": "US",
+                    "currency": "USD",
+                    "quantity": 100.0,
+                    "avgCost": 100.0,
+                    "marketPrice": 126.0,
+                    "marketValue": 12600.0
+                }]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        let sources = crate::sources::Sources::with_warehouse(
+            true,
+            crate::sources::Config::default(),
+            wh,
+            &dir,
+        )
+        .unwrap()
+        .with_store(db);
+
+        let res = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "onlyLatest": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        let rows = res["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["symbol"], "NVDA");
+        assert_eq!(rows[0]["holding_weight_pct"], 12.6);
+        assert_eq!(rows[0]["holding_pnl_pct"], 26.0);
+        assert_eq!(rows[0]["realization_status"], "matured");
+        assert_eq!(rows[0]["nearest_tier"], "base");
     }
 }

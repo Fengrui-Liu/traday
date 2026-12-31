@@ -36,9 +36,13 @@ export type RemoteScope = { epoch: number, date: string, useMethods: boolean, };
 
 export type Kind = "profile" | "rule" | "experience";
 
+export type ConstraintMode = "none" | "guidance" | "strict";
+
+export type PortfolioConstraints = { mode: ConstraintMode, minPositionWeightPct?: number | null, maxPositionWeightPct?: number | null, maxHoldings?: number | null, maxNewPositions?: number | null, maxAdjustedPositions?: number | null, maxOneWayTurnoverPct?: number | null, maxWeightChangePctPoints?: number | null, };
+
 export type Suggestion = { kind: Kind, title: string, body: string, quote: string, scope: string, };
 
-export type Method = { id: string, revision: number, kind: Kind, title: string, body: string, group: string, tags: Array<string>, scope: string, quote: string, enabled: boolean, updatedAt: string, };
+export type Method = { id: string, revision: number, kind: Kind, title: string, body: string, group: string, tags: Array<string>, scope: string, quote: string, enabled: boolean, constraints?: PortfolioConstraints | null, updatedAt: string, };
 
 export type Stance = "holding" | "focused" | "watching" | "abandoned";
 
@@ -52,7 +56,7 @@ export type EvidenceStatus = "support" | "mixed" | "against";
 
 export type JournalCatalyst = { title: string, date: string, kind: CatalystKind, note: string, };
 
-export type JournalEntry = { id: string, revision: number, symbol: string, companyName: string, sessionDate: string, stance: Stance, previousStance?: Stance | null, conviction: Conviction, anchorPrice?: number | null, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, summary: string, analysis: string, invalidation: string, reviewDate: string, reviewNote: string, catalysts: Array<JournalCatalyst>, tags: Array<string>, reviewVerdict?: ReviewVerdict | null, sourceQuote: string, updatedAt: string, };
+export type JournalEntry = { id: string, revision: number, symbol: string, companyName: string, sessionDate: string, stance: Stance, previousStance?: Stance | null, conviction: Conviction, anchorPrice?: number | null, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetDate: string, summary: string, analysis: string, invalidation: string, reviewDate: string, reviewNote: string, catalysts: Array<JournalCatalyst>, tags: Array<string>, reviewVerdict?: ReviewVerdict | null, sourceQuote: string, updatedAt: string, };
 
 export type SharedEvent = { category: string, title: string, date: string, impact: string, };
 
@@ -62,9 +66,17 @@ export type JournalDay = { sessionDate: string, headline: string, marketNote: st
 
 export type JournalTicker = { symbol: string, companyName: string, pe?: number | null, forwardPe?: number | null, weightPct?: number | null, nextCatalyst: string, updatedAt: string, };
 
-export type JournalBundle = { entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, };
+export type JournalHolding = { symbol: string, broker: string, accountCount: number, quantity: number, currency: string, marketValue?: number | null, weightPct?: number | null, unrealizedPnl?: number | null, unrealizedPnlPct?: number | null, asOf: string, };
 
-export type JournalProposal = { symbol: string, companyName?: string, sessionDate: string, stance: Stance, conviction?: Conviction, anchorPrice?: number | null, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, summary: string, analysis?: string, invalidation?: string, reviewDate?: string, reviewNote?: string, quote?: string, };
+export type RealizationStatus = "pending" | "matured" | "missing_price";
+
+export type RealizationTier = "bear" | "base" | "bull";
+
+export type JournalRealization = { status: RealizationStatus, targetDate: string, horizonDays?: number | null, daysRemaining?: number | null, anchorPrice?: number | null, realizedDate?: string | null, realizedPrice?: number | null, realizedReturnPct?: number | null, nearestTier?: RealizationTier | null, };
+
+export type JournalBundle = { entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, holdings: Array<JournalHolding>, realizations: { [key in string]: JournalRealization }, };
+
+export type JournalProposal = { symbol: string, companyName?: string, sessionDate: string, stance: Stance, conviction?: Conviction, anchorPrice?: number | null, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetDate?: string, summary: string, analysis?: string, invalidation?: string, reviewDate?: string, reviewNote?: string, quote?: string, };
 
 export type CustomFeed = { id: string, name: string, url: string, enabled: boolean, };
 

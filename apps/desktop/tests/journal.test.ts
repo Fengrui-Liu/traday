@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest"
 import {
+  addDaysIso,
   buildMatrixModel,
   freshEntry,
+  groupJournalTickers,
+  hasPendingReview,
+  isCarriedJudgment,
   type JournalBundle,
   type Stance,
   dpadNeighbors,
@@ -37,12 +41,17 @@ function journalRecords(): JournalBundle {
     ],
     days: [],
     tickers: [],
+    holdings: [],
+    realizations: {},
   }
 }
 
 describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
   it("leaves a new journal empty until the user writes an entry", () => {
-    const model = buildMatrixModel({ entries: [], days: [], tickers: [] }, defaultFilters)
+    const model = buildMatrixModel(
+      { entries: [], days: [], tickers: [], holdings: [], realizations: {} },
+      defaultFilters,
+    )
     expect(model.columns).toEqual([])
     expect(model.dates).toEqual([])
     expect(model.cells.size).toBe(0)
@@ -161,5 +170,69 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(fresh.revision).toBe(0)
     expect(fresh.previousStance).toBe("abandoned")
     expect(fresh.anchorPrice).toBe(98.5)
+  })
+
+  it("handles horizon dates, matured reviews, carried judgments, and synced holdings", () => {
+    expect(addDaysIso("2026-01-10", 90)).toBe("2026-04-10")
+
+    const keptEn = {
+      ...freshEntry("NVDA", "2026-03-01"),
+      stance: "holding" as const,
+      previousStance: "holding" as const,
+      reviewVerdict: "keep" as const,
+      summary: "Thesis unchanged after Q4 earnings.",
+    }
+    expect(isCarriedJudgment(keptEn)).toBe(true)
+
+    const switched = { ...keptEn, previousStance: "watching" as const }
+    expect(isCarriedJudgment(switched)).toBe(false)
+
+    const maturedPending = {
+      ...freshEntry("NVDA", "2026-01-10"),
+      targetHorizonDays: 30,
+      targetDate: "2026-02-09",
+      reviewDate: "",
+      reviewVerdict: null,
+    }
+    expect(hasPendingReview(maturedPending, "2026-02-15")).toBe(true)
+    expect(hasPendingReview({ ...maturedPending, reviewVerdict: "keep" }, "2026-02-15")).toBe(false)
+
+    const bundle = journalRecords()
+    bundle.holdings = [
+      {
+        symbol: "LITE",
+        broker: "ibkr",
+        accountCount: 1,
+        quantity: 50,
+        currency: "USD",
+        marketValue: 5000,
+        weightPct: 8.5,
+        unrealizedPnl: 400,
+        unrealizedPnlPct: 8.7,
+        asOf: "2026-12-23",
+      },
+      {
+        symbol: "AAPL",
+        broker: "ibkr",
+        accountCount: 1,
+        quantity: 20,
+        currency: "USD",
+        marketValue: 4000,
+        weightPct: 6.8,
+        unrealizedPnl: 200,
+        unrealizedPnlPct: 5.2,
+        asOf: "2026-12-23",
+      },
+    ]
+
+    const heldModel = buildMatrixModel(bundle, { ...defaultFilters, onlyHeld: true }, "2026-12-26")
+    expect(heldModel.heldCount).toBe(1)
+    expect(heldModel.columns.map((c) => c.symbol)).toEqual(["LITE"])
+    expect(heldModel.columns[0].holding?.weightPct).toBe(8.5)
+
+    // News ticker grouping includes synced brokerage holdings even if not yet in journal entries.
+    const groups = groupJournalTickers(bundle)
+    expect(groups.holdings).toContain("AAPL")
+    expect(groups.holdings).toContain("LITE")
   })
 })

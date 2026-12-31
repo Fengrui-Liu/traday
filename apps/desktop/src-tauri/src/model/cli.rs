@@ -6,7 +6,7 @@ use super::{
     Provider, Request, Result,
 };
 use crate::{sources::Sources, store::Store};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -22,9 +22,7 @@ use uuid::Uuid;
 /// Shared per-turn idle timeout across local CLI and streaming HTTP providers.
 pub const TURN_IDLE: Duration = Duration::from_secs(180);
 
-pub fn i18n_err(key: &str, params: Value) -> String {
-    json!({"key": key, "params": params}).to_string()
-}
+pub use crate::tools::i18n_err;
 
 pub fn cli_unavailable_err(cli: &str) -> String {
     i18n_err("error.cliConversationUnavailable", json!({"cli": cli}))

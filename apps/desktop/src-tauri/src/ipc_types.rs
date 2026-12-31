@@ -32,6 +32,8 @@ fn render_ipc_types() -> String {
         crate::model::chat_links::Scope::decl(&cfg),
         // Research methods
         crate::methods::Kind::decl(&cfg),
+        crate::methods::ConstraintMode::decl(&cfg),
+        crate::methods::PortfolioConstraints::decl(&cfg),
         crate::methods::Suggestion::decl(&cfg),
         crate::methods::Method::decl(&cfg),
         // Investment journal
@@ -46,6 +48,10 @@ fn render_ipc_types() -> String {
         crate::journal::MacroJudgment::decl(&cfg),
         crate::journal::JournalDay::decl(&cfg),
         crate::journal::JournalTicker::decl(&cfg),
+        crate::journal::JournalHolding::decl(&cfg),
+        crate::journal::RealizationStatus::decl(&cfg),
+        crate::journal::RealizationTier::decl(&cfg),
+        crate::journal::JournalRealization::decl(&cfg),
         crate::journal::JournalBundle::decl(&cfg),
         crate::journal::JournalProposal::decl(&cfg),
         // Financial news

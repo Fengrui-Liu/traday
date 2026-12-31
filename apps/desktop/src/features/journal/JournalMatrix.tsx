@@ -1,7 +1,15 @@
 import { useMemo } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@openuidev/react-ui"
-import { ArrowUpRight, Calendar, ChevronRight, Eye, EyeOff, NotebookPen, Pencil, Plus } from "lucide-react"
+import {
+  ArrowUpRight,
+  Calendar,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  MessageSquareText,
+  NotebookPen,
+} from "lucide-react"
 import { EmptyState, LoadingPanel, PageHeader, SearchInput, Select } from "../../components/Controls"
 import {
   cellKey,
@@ -11,10 +19,8 @@ import {
   formatShortMonthDay,
   formatSignedPct,
   formatTargetPrice,
-  freshEntry,
-  freshTicker,
   hasPendingReview,
-  stanceLabel,
+  isCarriedJudgment,
   todayIso,
   upsidePct,
   type JournalEntry,
@@ -61,13 +67,11 @@ function TickerHeader({
   quote,
   selected,
   hideWeight,
-  onEdit,
 }: {
   col: MatrixColumn
   quote?: JournalQuote
   selected: boolean
   hideWeight: boolean
-  onEdit: () => void
 }) {
   const { t } = useTranslation()
   const price = quote?.close ?? col.latest?.anchorPrice ?? null
@@ -75,14 +79,20 @@ function TickerHeader({
   const positive = (change ?? 0) >= 0
   const spark = quote?.sparkline ?? []
   const stanceText = t(`journal.stance.${col.stance}`)
+  const effectiveWeight = col.holding?.weightPct ?? col.ticker.weightPct
   const stanceTag =
     col.stance === "holding"
-      ? col.ticker.weightPct !== null && col.ticker.weightPct !== undefined && !hideWeight
-        ? t("journal.matrix.holdingWeight", { pct: col.ticker.weightPct })
+      ? effectiveWeight !== null && effectiveWeight !== undefined && !hideWeight
+        ? t("journal.matrix.holdingWeight", { pct: effectiveWeight })
         : stanceText
       : col.hasReview
         ? t("journal.matrix.stanceReview", { stance: stanceText })
         : stanceText
+  const showSyncedBadge = Boolean(col.holding) && col.stance !== "holding"
+  const syncedBadgeText =
+    col.holding?.weightPct !== null && col.holding?.weightPct !== undefined && !hideWeight
+      ? t("journal.matrix.syncedHoldingBadge", { pct: col.holding.weightPct })
+      : t("journal.matrix.syncedHoldingNoWeight")
 
   return (
     <th className={"jm-th-ticker" + (selected ? " is-selected" : "")} scope="col">
@@ -91,17 +101,11 @@ function TickerHeader({
           <div className="jm-th-title-row">
             <span className="jm-th-sym">{col.symbol}</span>
             {col.ticker.companyName && <span className="jm-th-cn">{col.ticker.companyName}</span>}
-            <button
-              type="button"
-              className="jm-th-edit"
-              title={t("journal.matrix.editTickerTitle", { symbol: col.symbol })}
-              aria-label={t("journal.matrix.editTickerAria", { symbol: col.symbol })}
-              onClick={onEdit}
-            >
-              <Pencil size={11} />
-            </button>
           </div>
-          <span className={`jm-pill jm-stance-${col.stance}`}>{stanceTag}</span>
+          <div className="jm-th-pills">
+            <span className={`jm-pill jm-stance-${col.stance}`}>{stanceTag}</span>
+            {showSyncedBadge && <span className="jm-pill is-pine">{syncedBadgeText}</span>}
+          </div>
         </div>
         <div className="jm-th-price-col">
           <div className="jm-th-price">{formatPrice(price)}</div>
@@ -166,28 +170,22 @@ function TargetStrip({ entry, refPrice }: { entry: JournalEntry; refPrice: numbe
   )
 }
 
-export function JournalMatrix({ journal }: { journal: JournalStore }) {
+export function JournalMatrix({
+  journal,
+  askAssistant,
+}: {
+  journal: JournalStore
+  askAssistant: () => void
+}) {
   const { t } = useTranslation()
   const { matrix, quotes, filters, setFilters, hideWeight, setHideWeight, selectedCell, setSelectedCell } =
     journal
   const today = useMemo(() => todayIso(), [])
   const isEmpty = journal.bundle.entries.length === 0 && journal.bundle.tickers.length === 0
-
-  function openNewEntry(symbol = "", sessionDate = today) {
-    const prev = symbol
-      ? journal.bundle.entries
-          .filter((e) => e.symbol === symbol && e.sessionDate <= sessionDate)
-          .sort((a, b) => b.sessionDate.localeCompare(a.sessionDate))[0]
-      : undefined
-    const ticker = symbol ? journal.bundle.tickers.find((t) => t.symbol === symbol) : undefined
-    const live = symbol ? quotes[symbol] : undefined
-    const draft = freshEntry(symbol, sessionDate, prev, ticker)
-    if (live) {
-      draft.anchorPrice = live.close
-      draft.anchorChangePct = live.changePct
-    }
-    journal.setEntryEditor({ value: draft, isNew: true })
-  }
+  const hasWeights = useMemo(
+    () => matrix.columns.some((col) => (col.holding?.weightPct ?? col.ticker.weightPct) != null),
+    [matrix.columns],
+  )
 
   return (
     <div className="wp-page jm-root">
@@ -203,35 +201,11 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
           ) : undefined
         }
         actions={
-          <>
-            <Button
-              size="small"
-              variant="secondary"
-              className={hideWeight ? "is-active" : undefined}
-              iconLeft={hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
-              title={t("journal.matrix.hideWeightTitle")}
-              onClick={() => setHideWeight(!hideWeight)}
-            >
-              {hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeight")}
+          !isEmpty ? (
+            <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
+              {t("journal.matrix.askAssistant")}
             </Button>
-
-            <Button
-              size="small"
-              variant="secondary"
-              iconLeft={<Plus size={14} />}
-              onClick={() => journal.setTickerEditor({ value: freshTicker(), isNew: true })}
-            >
-              {t("journal.matrix.addTicker")}
-            </Button>
-
-            <Button
-              size="small"
-              iconLeft={<Plus size={14} />}
-              onClick={() => openNewEntry(selectedCell?.symbol ?? "")}
-            >
-              {t("journal.matrix.addEntry")}
-            </Button>
-          </>
+          ) : undefined
         }
       />
 
@@ -242,9 +216,9 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
             <button
               type="button"
               role="tab"
-              aria-selected={!filters.onlyReview}
-              className={"wp-tab" + (!filters.onlyReview ? " is-active" : "")}
-              onClick={() => setFilters((f) => ({ ...f, onlyReview: false }))}
+              aria-selected={!filters.onlyReview && !filters.onlyHeld}
+              className={"wp-tab" + (!filters.onlyReview && !filters.onlyHeld ? " is-active" : "")}
+              onClick={() => setFilters((f) => ({ ...f, onlyReview: false, onlyHeld: false }))}
             >
               {t("common.all")} <span>{journal.bundle.entries.length}</span>
             </button>
@@ -253,10 +227,21 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
               role="tab"
               aria-selected={filters.onlyReview}
               className={"wp-tab" + (filters.onlyReview ? " is-active" : "")}
-              onClick={() => setFilters((f) => ({ ...f, onlyReview: true }))}
+              onClick={() => setFilters((f) => ({ ...f, onlyReview: true, onlyHeld: false }))}
             >
               {t("journal.matrix.dueFilter")} <span>{matrix.dueCount}</span>
             </button>
+            {matrix.heldCount > 0 && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={Boolean(filters.onlyHeld)}
+                className={"wp-tab" + (filters.onlyHeld ? " is-active" : "")}
+                onClick={() => setFilters((f) => ({ ...f, onlyReview: false, onlyHeld: true }))}
+              >
+                {t("journal.matrix.heldFilter")} <span>{matrix.heldCount}</span>
+              </button>
+            )}
           </div>
 
           <span className="wp-bar-sep" aria-hidden="true" />
@@ -280,6 +265,18 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
         </div>
 
         <div className="wp-bar-tools">
+          {hasWeights && (
+            <button
+              type="button"
+              className={"jm-icon-btn" + (hideWeight ? " is-active" : "")}
+              title={hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeightTitle")}
+              aria-label={hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeight")}
+              aria-pressed={hideWeight}
+              onClick={() => setHideWeight(!hideWeight)}
+            >
+              {hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
+            </button>
+          )}
           <Select
             aria-label={t("journal.matrix.sortAria")}
             value={filters.sort}
@@ -316,7 +313,7 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
           title={t("journal.matrix.emptyTitle")}
           description={t("journal.matrix.emptyDesc")}
           actions={
-            <Button iconLeft={<Plus size={15} />} onClick={() => openNewEntry()}>
+            <Button iconLeft={<MessageSquareText size={15} />} onClick={askAssistant}>
               {t("journal.matrix.firstEntry")}
             </Button>
           }
@@ -326,19 +323,21 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
           title={t("journal.matrix.filteredEmptyTitle")}
           description={t("journal.matrix.filteredEmptyDesc")}
           actions={
-            <>
-              <Button
-                variant="secondary"
-                onClick={() =>
-                  setFilters({ query: "", fromDate: "", toDate: "", sort: "stance", onlyReview: false })
-                }
-              >
-                {t("journal.matrix.resetFilters")}
-              </Button>
-              <Button iconLeft={<Plus size={14} />} onClick={() => openNewEntry()}>
-                {t("journal.matrix.addEntry")}
-              </Button>
-            </>
+            <Button
+              variant="secondary"
+              onClick={() =>
+                setFilters({
+                  query: "",
+                  fromDate: "",
+                  toDate: "",
+                  sort: "stance",
+                  onlyReview: false,
+                  onlyHeld: false,
+                })
+              }
+            >
+              {t("journal.matrix.resetFilters")}
+            </Button>
           }
         />
       ) : (
@@ -364,7 +363,6 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
                       quote={quotes[col.symbol]}
                       selected={selectedCell?.symbol === col.symbol}
                       hideWeight={hideWeight}
-                      onEdit={() => journal.setTickerEditor({ value: { ...col.ticker }, isNew: false })}
                     />
                   ))}
                 </tr>
@@ -446,26 +444,18 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
                         if (!entry) {
                           return (
                             <td key={col.symbol} className="jm-td-cell is-empty">
-                              <button
-                                type="button"
-                                className="jm-empty-cell-btn"
-                                onClick={() => openNewEntry(col.symbol, sessionDate)}
-                              >
-                                <Plus size={13} />
-                                <span>{t("journal.matrix.backfill", { symbol: col.symbol })}</span>
-                              </button>
+                              <div className="jm-empty-cell" aria-hidden="true">
+                                —
+                              </div>
                             </td>
                           )
                         }
 
                         const refPrice = entry.anchorPrice ?? quotes[col.symbol]?.close ?? null
                         const chg = entry.anchorChangePct ?? null
-                        const stanceChanged =
-                          entry.previousStance !== null &&
-                          entry.previousStance !== undefined &&
-                          entry.previousStance !== entry.stance
-                        const isCarried = !stanceChanged && entry.summary.trim().startsWith("沿用上次判断")
+                        const isCarried = isCarriedJudgment(entry)
                         const pendingRev = hasPendingReview(entry, today)
+                        const realization = journal.bundle.realizations?.[entry.id]
 
                         return (
                           <td
@@ -482,8 +472,7 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
                                   {entry.previousStance ? (
                                     <>
                                       <span className="jm-flow-prev">
-                                        {t(`journal.stance.${entry.previousStance}`) ||
-                                          stanceLabel[entry.previousStance]}
+                                        {t(`journal.stance.${entry.previousStance}`)}
                                       </span>
                                       <span className="jm-flow-arrow">→</span>
                                       <span className={`jm-flow-curr jm-stance-txt-${entry.stance}`}>
@@ -534,10 +523,29 @@ export function JournalMatrix({ journal }: { journal: JournalStore }) {
                                   </span>
                                 )}
 
-                                {pendingRev ? (
+                                {realization?.status === "matured" && realization.nearestTier ? (
+                                  <span className="jm-foot-badge is-pine">
+                                    {t("journal.matrix.maturedBadge", {
+                                      tier: t(`journal.tier.${realization.nearestTier}`),
+                                    })}
+                                  </span>
+                                ) : realization?.status === "missing_price" ? (
+                                  <span className="jm-foot-badge is-bronze">
+                                    {t("journal.matrix.maturedMissingBadge")}
+                                  </span>
+                                ) : pendingRev && entry.reviewDate ? (
                                   <span className="jm-foot-badge is-bronze">
                                     {t("journal.matrix.reviewDateBadge", {
                                       date: formatShortMonthDay(entry.reviewDate),
+                                    })}
+                                  </span>
+                                ) : realization?.status === "pending" &&
+                                  realization.daysRemaining !== null &&
+                                  realization.daysRemaining !== undefined &&
+                                  realization.daysRemaining <= 14 ? (
+                                  <span className="jm-foot-badge is-bronze">
+                                    {t("journal.matrix.targetDueBadge", {
+                                      date: formatShortMonthDay(realization.targetDate),
                                     })}
                                   </span>
                                 ) : (

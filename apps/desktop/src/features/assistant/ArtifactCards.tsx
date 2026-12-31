@@ -87,6 +87,7 @@ function JournalProposalResult({ value }: { value: JournalReview }) {
       {value.invalidation && (
         <p className="js-extra">{t("artifact.invalidation", { text: value.invalidation })}</p>
       )}
+      {value.targetDate && <p className="js-extra">{t("artifact.targetDate", { date: value.targetDate })}</p>}
       {(value.reviewDate || value.reviewNote) && (
         <p className="js-extra">{t("artifact.reviewNode", { text: value.reviewNote || value.reviewDate })}</p>
       )}
