@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest"
+import { syncAppLocale } from "../src/lib/i18n"
 import {
   createStreamReconciler,
   formatCompactTokens,
@@ -136,6 +137,34 @@ describe("createStreamReconciler", () => {
     push({ type: "TEXT_MESSAGE_END", messageId: "run-5" })
 
     expect(emitted.filter((e) => e.type === "TEXT_MESSAGE_CONTENT")).toHaveLength(1)
+  })
+
+  test("localizes RUN_ERROR keys and parameterized payloads in the active locale", () => {
+    const httpErr = JSON.stringify({
+      key: "error.httpStatus",
+      params: { status: "429 Too Many Requests" },
+    })
+
+    syncAppLocale("zh-CN")
+    const zhEvents: StreamEvent[] = []
+    const pushZh = createStreamReconciler({
+      runId: "run-err-zh",
+      emit: (e) => zhEvents.push(e),
+    })
+    pushZh({ type: "RUN_ERROR", message: httpErr })
+    expect(zhEvents).toEqual([{ type: "RUN_ERROR", message: "兼容接口返回 HTTP 429 Too Many Requests" }])
+
+    syncAppLocale("en")
+    const enEvents: StreamEvent[] = []
+    const pushEn = createStreamReconciler({
+      runId: "run-err-en",
+      emit: (e) => enEvents.push(e),
+    })
+    pushEn({ type: "RUN_ERROR", message: "error.timeout" })
+    expect(enEvents).toEqual([
+      { type: "RUN_ERROR", message: "The model timed out. Check the service and try again." },
+    ])
+    syncAppLocale("zh-CN")
   })
 
   test("supports non-streaming fallback when no model_delta preceded final text", () => {

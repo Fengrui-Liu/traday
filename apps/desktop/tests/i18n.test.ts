@@ -62,6 +62,25 @@ describe("bilingual i18n dictionary and locale switching", () => {
       "NVDA FY2027 Q2 (GAAP) 已被更新的批次覆盖，无法乱序撤销；请先撤销更新的批次",
     )
 
+    const httpStatusPayload = JSON.stringify({
+      key: "error.httpStatus",
+      params: { status: "502 Bad Gateway" },
+    })
+    const controlCharsPayload = JSON.stringify({
+      key: "error.envControlChars",
+      params: { field: "ai.setup.modelIdLabel" },
+    })
+    syncAppLocale("en")
+    expect(localizeIpcMessage(httpStatusPayload)).toBe("Compatible endpoint returned HTTP 502 Bad Gateway.")
+    expect(localizeIpcMessage(controlCharsPayload)).toBe(
+      "Model ID cannot contain newlines or control characters.",
+    )
+    expect(localizeIpcError("error.chatBusy")).toBe("This conversation is already generating a reply.")
+    syncAppLocale("zh-CN")
+    expect(localizeIpcMessage(httpStatusPayload)).toBe("兼容接口返回 HTTP 502 Bad Gateway")
+    expect(localizeIpcMessage(controlCharsPayload)).toBe("模型 ID 不能包含换行或控制字符")
+    expect(localizeIpcError("error.chatBusy")).toBe("这条对话正在生成回复")
+
     const multiWarn = JSON.stringify([
       "news.warn.finnhubRateLimited",
       { key: "news.warn.yahooMarketUnavailable", params: { detail: "news.warn.feedTooLarge" } },

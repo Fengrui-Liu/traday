@@ -24,7 +24,7 @@ pub struct HttpConnectionInput {
 pub struct Connections(std::sync::Mutex<Option<(String, Endpoint)>>);
 impl Connections {
     pub fn detect(&self, dir: &Path) -> Result<Value> {
-        let mut active = self.0.lock().map_err(|_| "Failed to detect model config")?;
+        let mut active = self.0.lock().map_err(|_| "error.modelConfigDetect")?;
         let http = Endpoint::read(dir).ok();
         if active.as_ref().map(|(_, endpoint)| endpoint) != http.as_ref() {
             *active = http.map(|endpoint| (uuid::Uuid::new_v4().to_string(), endpoint));
@@ -54,7 +54,7 @@ impl Connections {
         self.checked(Endpoint::read(dir)?, id)
     }
     fn checked(&self, current: Endpoint, id: Option<&str>) -> Result<Endpoint> {
-        let active = self.0.lock().map_err(|_| "Failed to detect model config")?;
+        let active = self.0.lock().map_err(|_| "error.modelConfigDetect")?;
         if active
             .as_ref()
             .is_some_and(|(token, e)| Some(token.as_str()) == id && e == &current)
@@ -66,11 +66,21 @@ impl Connections {
     }
 }
 
-fn validate_env_value(value: &str, label: &str) -> Result<()> {
+fn http_status_error(status: StatusCode) -> String {
+    json!({
+        "key": "error.httpStatus",
+        "params": { "status": status.to_string() }
+    })
+    .to_string()
+}
+
+fn validate_env_value(value: &str, field_key: &str) -> Result<()> {
     if value.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
-        return Err(format!(
-            "{label} cannot contain newlines or control characters"
-        ));
+        return Err(json!({
+            "key": "error.envControlChars",
+            "params": { "field": field_key }
+        })
+        .to_string());
     }
     Ok(())
 }
@@ -145,8 +155,8 @@ impl Endpoint {
     }
 
     pub fn from_input(dir: &Path, input: &HttpConnectionInput) -> Result<Self> {
-        validate_env_value(&input.base_url, "API endpoint")?;
-        validate_env_value(&input.model, "Model ID")?;
+        validate_env_value(&input.base_url, "ai.setup.endpointLabel")?;
+        validate_env_value(&input.model, "ai.setup.modelIdLabel")?;
         Self::resolve(dir, Some(input))
     }
 
@@ -234,7 +244,7 @@ impl Endpoint {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
-            .map_err(|_| "Failed to initialize compatible HTTP client")?;
+            .map_err(|_| "error.httpCompatInit")?;
         let mut req = client.post(self.url.clone());
         if !self.key.is_empty() {
             req = req.bearer_auth(&self.key);
@@ -259,7 +269,7 @@ impl Endpoint {
                 404 => "error.missing".to_owned(),
                 429 => "error.quota".to_owned(),
                 300..=399 => "error.redirect".to_owned(),
-                code => format!("HTTP {code}"),
+                _ => http_status_error(status),
             };
             return Err(msg);
         }
@@ -276,7 +286,7 @@ impl Endpoint {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .build()
-            .map_err(|_| "Failed to initialize compatible HTTP client".into())
+            .map_err(|_| "error.httpCompatInit".into())
     }
 
     pub(super) async fn complete(
@@ -339,12 +349,12 @@ impl Endpoint {
         }
         let mut response = tokio::time::timeout(idle_timeout, r.json(&body).send())
             .await
-            .map_err(|_| "Model response timed out")?
+            .map_err(|_| "error.timeout")?
             .map_err(|e| {
                 if e.is_timeout() {
-                    "Model response timed out"
+                    "error.timeout"
                 } else {
-                    "Failed to connect to compatible endpoint; check URL and service status"
+                    "error.unreachable"
                 }
             })?;
         let status = response.status();
@@ -362,19 +372,16 @@ impl Endpoint {
                         return None;
                     }
                     match tokio::time::timeout(idle_timeout, response.chunk()).await {
-                        Err(_) => Some((
-                            Err("Model response timed out".to_owned()),
-                            (response, total, true),
-                        )),
+                        Err(_) => Some((Err("error.timeout".to_owned()), (response, total, true))),
                         Ok(Err(_)) => Some((
-                            Err("Compatible endpoint stream interrupted".to_owned()),
+                            Err("error.httpStreamInterrupted".to_owned()),
                             (response, total, true),
                         )),
                         Ok(Ok(Some(chunk))) => {
                             total += chunk.len();
                             if total > 512_000 {
                                 Some((
-                                    Err("Endpoint response exceeded size limit".to_owned()),
+                                    Err("error.httpResponseTooLarge".to_owned()),
                                     (response, total, true),
                                 ))
                             } else {
@@ -394,11 +401,11 @@ impl Endpoint {
         let mut bytes = vec![];
         while let Some(chunk) = tokio::time::timeout(idle_timeout, response.chunk())
             .await
-            .map_err(|_| "Model response timed out")?
-            .map_err(|_| "Compatible endpoint stream interrupted")?
+            .map_err(|_| "error.timeout")?
+            .map_err(|_| "error.httpStreamInterrupted")?
         {
             if bytes.len() + chunk.len() > 512_000 {
-                return Err("Endpoint response exceeded size limit".into());
+                return Err("error.httpResponseTooLarge".into());
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -421,8 +428,8 @@ where
         match item {
             Ok(ev) => message.event_data(&ev.data, emit)?,
             Err(EventStreamError::Transport(err)) => return Err(err),
-            Err(EventStreamError::Utf8(_)) => return Err("Invalid UTF-8 in stream event".into()),
-            Err(EventStreamError::Parser(_)) => return Err("Failed to parse stream event".into()),
+            Err(EventStreamError::Utf8(_)) => return Err("error.httpStreamUtf8".into()),
+            Err(EventStreamError::Parser(_)) => return Err("error.httpStreamParse".into()),
         }
     }
     message.finish()
@@ -451,9 +458,9 @@ impl StreamMessage {
         if raw.is_empty() {
             return Ok(());
         }
-        let event: Value = serde_json::from_str(raw).map_err(|_| "Failed to parse stream event")?;
+        let event: Value = serde_json::from_str(raw).map_err(|_| "error.httpStreamParse")?;
         if !event["error"].is_null() {
-            return Err("Compatible endpoint returned an error mid-stream".into());
+            return Err("error.httpStreamMidError".into());
         }
         let choice = &event["choices"][0];
         if !choice["finish_reason"].is_null() {
@@ -497,7 +504,7 @@ impl StreamMessage {
     }
     fn finish(self) -> Result<Vec<u8>> {
         if !self.finished {
-            return Err("Stream ended before completion".into());
+            return Err("error.httpStreamIncomplete".into());
         }
         Ok(json!({"choices":[{"message":{"content":self.content,"tool_calls":self.calls.into_values().collect::<Vec<_>>()}}]}).to_string().into_bytes())
     }
@@ -539,31 +546,32 @@ where
         let (status, bytes) = post(body).await?;
         tools.check()?;
         if !status.is_success() {
-            return Err(format!("Compatible endpoint returned HTTP {status}"));
+            return Err(http_status_error(status));
         }
-        let response: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "Invalid response format from endpoint")?;
+        let response: Value = serde_json::from_slice(&bytes).map_err(|_| "error.invalidJson")?;
         let message = &response["choices"][0]["message"];
         let content = message["content"].as_str().unwrap_or_default();
         let calls = &message["tool_calls"];
         if calls.is_null() || calls.as_array().is_some_and(Vec::is_empty) {
             if content.trim().is_empty() {
-                return Err("Model returned empty content".into());
+                return Err("error.httpEmptyReply".into());
             }
             return Ok(content.to_owned());
         }
         let batch = calls
             .as_array()
             .filter(|a| a.len() <= agent_tools::MAX_HTTP_CALLS)
-            .ok_or("Model returned an invalid tool call list")?;
+            .ok_or("error.httpInvalidToolCalls")?;
         messages.push(json!({"role":"assistant","content":message["content"],"tool_calls":calls}));
         for call in batch {
             if call["type"] != "function" {
-                return Err("Endpoint only supports function tool calls".into());
+                return Err("error.httpUnsupportedToolCall".into());
             }
-            let id = call["id"].as_str().ok_or("Tool call missing ID")?;
+            let id = call["id"].as_str().ok_or("error.httpToolCallMissingId")?;
             let function = &call["function"];
-            let name = function["name"].as_str().ok_or("Tool call missing name")?;
+            let name = function["name"]
+                .as_str()
+                .ok_or("error.httpToolCallMissingName")?;
             let args = super::normalize_tool_args(function["arguments"].clone());
             let outcome = tools.call(id, name, args).await?;
             messages
@@ -613,17 +621,16 @@ where
         let (status, bytes) = post(body).await?;
         check()?;
         if !status.is_success() {
-            return Err(format!("Compatible endpoint returned HTTP {status}"));
+            return Err(http_status_error(status));
         }
-        let response: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "Invalid response format from endpoint")?;
+        let response: Value = serde_json::from_slice(&bytes).map_err(|_| "error.invalidJson")?;
         let message = &response["choices"][0]["message"];
         let calls = &message["tool_calls"];
         if let Some(batch) = calls.as_array().filter(|a| !a.is_empty()) {
             messages
                 .push(json!({"role":"assistant","content":message["content"],"tool_calls":calls}));
             for call in batch {
-                let id = call["id"].as_str().ok_or("Tool call missing ID")?;
+                let id = call["id"].as_str().ok_or("error.httpToolCallMissingId")?;
                 let function = &call["function"];
                 let name = function["name"].as_str().unwrap_or_default();
                 let mut submitted: Option<T> = None;
@@ -637,7 +644,7 @@ where
                     return Ok(val);
                 }
                 if name != tool_name {
-                    return Err("Calling other tools is not allowed".into());
+                    return Err("error.httpToolNotAllowed".into());
                 }
                 messages.push(json!({
                     "role": "tool",
@@ -874,7 +881,12 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert!(status.contains("400"));
+        let status_json: Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(status_json["key"], "error.httpStatus");
+        assert!(status_json["params"]["status"]
+            .as_str()
+            .unwrap()
+            .contains("400"));
         assert_eq!(requests, 1);
     }
     #[tokio::test]
@@ -1348,7 +1360,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err, "Model response timed out");
+        assert_eq!(err, "error.timeout");
         srv_stall.abort();
     }
 }

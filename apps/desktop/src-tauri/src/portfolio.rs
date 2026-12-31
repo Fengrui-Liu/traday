@@ -556,6 +556,8 @@ const HOLDING_COLS: &str = "account_key, position_key, broker, account_id, symbo
 const SNAPSHOT_COLS: &str = "account_key, as_of, broker, account_id, account_name, account_type, base_currency, net_liquidation, total_cash, market_value, unrealized_pnl, realized_pnl, day_pnl, buying_power, positions_count, source_provider, notes, batch_id, observed_at";
 const CASH_COLS: &str = "account_key, currency, broker, account_id, amount, base_equivalent, as_of, batch_id, observed_at";
 
+const QTY_EPSILON: f64 = 1e-9;
+
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -741,7 +743,7 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
         if !pos.quantity.is_finite() {
             return Err(format!("{} 的持仓数量 quantity 非法", pos.symbol));
         }
-        if pos.quantity.abs() < 1e-9 {
+        if pos.quantity.abs() < QTY_EPSILON {
             continue;
         }
         let symbol = normalize_symbol(&pos.symbol)?;
@@ -832,7 +834,7 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
             asset_class: enum_str(pos.asset_class),
             market: enum_str(market),
             currency,
-            quantity: round4(pos.quantity),
+            quantity: pos.quantity,
             avg_cost: avg_cost.map(round4),
             market_price: market_price.map(round4),
             cost_basis: cost_basis.map(round2),
@@ -979,8 +981,8 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
                 weight_pct: h.weight_pct,
             }),
             Some(prev) => {
-                let delta = round4(h.quantity - prev.quantity);
-                if delta.abs() > 1e-6 {
+                let delta = h.quantity - prev.quantity;
+                if delta.abs() > QTY_EPSILON {
                     changed.push(PortfolioDiffChanged {
                         symbol: h.symbol.clone(),
                         name: h.name.clone(),
@@ -1962,5 +1964,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snapshots["rows"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sync_preserves_high_precision_fractional_quantities_and_diffs() {
+        let w = Warehouse::temporary();
+
+        let first = sync_batch(
+            &w,
+            json!({
+                "broker": "robinhood",
+                "accountId": "crypto-1",
+                "asOf": "2026-03-10",
+                "positions": [
+                    {
+                        "symbol": "BTC",
+                        "name": "Bitcoin",
+                        "assetClass": "crypto",
+                        "market": "GLOBAL",
+                        "quantity": 0.00001,
+                        "avgCost": 95000.0,
+                        "marketPrice": 100000.0
+                    }
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        assert_eq!(first["diff"]["added"][0]["quantity"], 0.00001);
+        assert_eq!(first["topHoldings"][0]["quantity"], 0.00001);
+        assert_eq!(first["topHoldings"][0]["marketValue"], 1.0);
+
+        let stored_first = query_all_holdings(&w, Some(Broker::Robinhood), None);
+        assert_eq!(stored_first["rows"][0]["quantity"], 0.00001);
+        assert_eq!(stored_first["rows"][0]["market_value"], 1.0);
+
+        let second = sync_batch(
+            &w,
+            json!({
+                "broker": "robinhood",
+                "accountId": "crypto-1",
+                "asOf": "2026-03-11",
+                "positions": [
+                    {
+                        "symbol": "BTC",
+                        "name": "Bitcoin",
+                        "assetClass": "crypto",
+                        "market": "GLOBAL",
+                        "quantity": 0.000025,
+                        "avgCost": 96000.0,
+                        "marketPrice": 100000.0
+                    }
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        assert_eq!(second["diff"]["changedCount"], 1);
+        assert_eq!(second["diff"]["unchangedCount"], 0);
+        assert_eq!(second["diff"]["changed"][0]["previousQuantity"], 0.00001);
+        assert_eq!(second["diff"]["changed"][0]["quantity"], 0.000025);
+        let delta = second["diff"]["changed"][0]["quantityDelta"]
+            .as_f64()
+            .unwrap();
+        assert!((delta - 0.000015).abs() < 1e-12);
+        assert_eq!(second["topHoldings"][0]["quantity"], 0.000025);
+        assert_eq!(second["topHoldings"][0]["marketValue"], 2.5);
+
+        let third = sync_batch(
+            &w,
+            json!({
+                "broker": "robinhood",
+                "accountId": "crypto-1",
+                "asOf": "2026-03-12",
+                "positions": [
+                    {
+                        "symbol": "BTC",
+                        "name": "Bitcoin",
+                        "assetClass": "crypto",
+                        "market": "GLOBAL",
+                        "quantity": 0.000025,
+                        "avgCost": 96000.0,
+                        "marketPrice": 100000.0
+                    }
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        assert_eq!(third["diff"]["changedCount"], 0);
+        assert_eq!(third["diff"]["unchangedCount"], 1);
     }
 }

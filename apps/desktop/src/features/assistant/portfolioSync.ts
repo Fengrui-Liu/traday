@@ -60,5 +60,6 @@ export function formatPortfolioQty(qty: number, signed = false): string {
   if (!Number.isFinite(qty)) return "—"
   const sign = qty < 0 ? "-" : signed && qty > 0 ? "+" : ""
   const abs = Math.abs(qty)
-  return `${sign}${abs.toLocaleString("en-US", { maximumFractionDigits: 4 })}`
+  const maximumFractionDigits = abs > 0 && abs < 1e-8 ? 9 : 8
+  return `${sign}${abs.toLocaleString("en-US", { maximumFractionDigits })}`
 }

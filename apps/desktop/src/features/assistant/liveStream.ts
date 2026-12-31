@@ -392,8 +392,12 @@ export function createStreamReconciler(hooks: ReconcilerHooks) {
 
     if (event.type === "RUN_FINISHED" || event.type === "RUN_ERROR") {
       closeActiveText()
-      hooks.emit(event)
-      hooks.onTerminal?.(event)
+      const next =
+        event.type === "RUN_ERROR" && typeof event.message === "string"
+          ? { ...event, message: localizeIpcMessage(event.message) }
+          : event
+      hooks.emit(next)
+      hooks.onTerminal?.(next)
       return
     }
 

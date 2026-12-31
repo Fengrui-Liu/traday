@@ -8,9 +8,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use uuid::Uuid;
 
-const STORAGE: &str = "Failed to access local conversation links";
-const UNAVAILABLE: &str =
-    "Conversation not found in the active account; check sign-in or archive status";
+const STORAGE: &str = "error.chatStorage";
+const UNAVAILABLE: &str = "error.chatUnavailable";
 
 #[derive(Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -67,7 +66,7 @@ pub fn lookup_remote(db: &Store, provider: &str, scope: &str, id: &str) -> Resul
         )
         .optional()
         .map_err(|_| STORAGE)?
-        .ok_or_else(|| "Conversation permission scope changed; reopen the chat".into())
+        .ok_or_else(|| "error.chatScopeChanged".into())
 }
 
 pub fn bind_remote(
@@ -87,7 +86,7 @@ pub fn bind_remote(
         )
         .map_err(|_| STORAGE)?;
     if written != 1 {
-        return Err("Conversation link changed; send aborted".into());
+        return Err("error.chatLinkChanged".into());
     }
     Ok(())
 }
@@ -126,7 +125,7 @@ pub fn forget_for(db: &Store, provider: &str, key: &str, id: Uuid) -> Result<()>
 pub fn rename_for(db: &Store, provider: &str, key: &str, id: Uuid, title: &str) -> Result<()> {
     let trimmed = title.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 120 {
-        return Err("Chat title must be between 1 and 120 characters".into());
+        return Err("error.chatTitleLength".into());
     }
     let updated = db
         .conn()

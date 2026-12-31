@@ -1,6 +1,7 @@
 import { agUIAdapter, type ChatLLM } from "@openuidev/react-headless"
 import { startTurn, cancelTurn } from "../../lib/ipc/assistant"
 import { clearQueryCache } from "../../lib/ipc"
+import { localizeIpcMessage } from "../../lib/ipc/invoke"
 import { Channel } from "@tauri-apps/api/core"
 import type { ContextType } from "react"
 import { uid, type Target } from "../boards/board"
@@ -171,7 +172,7 @@ export function createChatLLM(getRun: () => Run): ChatLLM {
             controller.enqueue(encoder.encode("data: " + JSON.stringify(event) + "\n\n"))
           const fail = (e: unknown) => {
             if (done) return
-            send({ type: "RUN_ERROR", message: String(e) })
+            send({ type: "RUN_ERROR", message: localizeIpcMessage(String(e)) })
             finish()
           }
           if (signal.aborted) {

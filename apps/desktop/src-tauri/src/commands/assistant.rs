@@ -69,7 +69,7 @@ pub(crate) async fn provider_chats(
         (Provider::Antigravity, "read", Some(id), None) => {
             antigravity::read(&db, &dir, &key, id).await?
         }
-        _ => return Err("Invalid chat action".into()),
+        _ => return Err("error.invalidChatAction".into()),
     };
     scope.key(&sources)?;
     Ok(result)
@@ -174,7 +174,7 @@ pub(crate) async fn start_turn(
             )?))
         }
         (model::Provider::Http, None) => None,
-        _ => return Err("Please reopen the current conversation".into()),
+        _ => return Err("error.reopenChat".into()),
     };
     let id = request.run_id.clone();
     let sources = sources.inner().clone();
@@ -190,10 +190,10 @@ pub(crate) async fn start_turn(
     {
         let mut guard = active.lock().unwrap();
         if guard.contains_key(&id) || guard.len() >= 4 {
-            return Err("A task is already running".into());
+            return Err("error.taskRunning".into());
         }
         if chat_id.is_some() && guard.values().any(|turn| turn.chat == chat_id) {
-            return Err("This conversation is already generating a reply".into());
+            return Err("error.chatBusy".into());
         }
         guard.insert(
             id.clone(),

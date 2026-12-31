@@ -644,7 +644,7 @@ pub async fn read(db: &Store, key: &str, id: Uuid, title: Option<String>) -> Res
         rpc.check(&thread).await?;
         if let Some(title) = title {
             if title.trim().is_empty() || title.chars().count() > 120 {
-                return Err("Chat title must be between 1 and 120 characters".into());
+                return Err("error.chatTitleLength".into());
             }
             rpc.request(
                 "thread/name/set",
@@ -693,9 +693,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
                 .ok_or("Failed to open Codex session")?
                 .to_owned();
             if result["thread"]["status"]["type"] == "active" {
-                return Err(
-                    "This conversation is already generating a reply; try again shortly".into(),
-                );
+                return Err("error.chatBusy".into());
             }
             let turn_params =
                 json!({"threadId": thread, "input": [{"type": "text", "text": prompt}]});
@@ -842,9 +840,7 @@ pub(super) async fn reply(
                 return Err("Codex session mismatch; turn aborted".to_string());
             }
             if result["thread"]["status"]["type"] == "active" {
-                return Err(
-                    "This conversation is already generating a reply; try again shortly".to_string(),
-                );
+                return Err("error.chatBusy".to_string());
             }
             let mut input_items = vec![json!({"type":"text","text":prompt})];
             if output_schema.is_none() {
