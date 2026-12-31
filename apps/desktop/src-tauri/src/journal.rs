@@ -762,12 +762,13 @@ pub fn compute_realizations(
             nearest_tier: None,
         };
         if target_date <= today {
+            let canonical = crate::sources::Sources::canonical_symbol(&entry.symbol);
             let max_date = target_parsed
                 .and_then(|d| d.checked_add_days(Days::new(MAX_REALIZATION_LAG_DAYS)))
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| target_date.to_owned());
             if let Some((realized_date, realized_price)) =
-                lookup(&entry.symbol, target_date, &max_date)
+                lookup(&canonical, target_date, &max_date)
             {
                 realization.status = RealizationStatus::Matured;
                 realization.realized_date = Some(realized_date);
@@ -903,11 +904,11 @@ pub fn source() -> ConnectionSource {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_ascii_uppercase);
-                    let holding_map: BTreeMap<&str, &JournalHolding> = bundle
+                        .map(crate::sources::Sources::canonical_symbol);
+                    let holding_map: BTreeMap<String, &JournalHolding> = bundle
                         .holdings
                         .iter()
-                        .map(|h| (h.symbol.as_str(), h))
+                        .map(|h| (crate::sources::Sources::canonical_symbol(&h.symbol), h))
                         .collect();
                     let ticker_map: BTreeMap<&str, &JournalTicker> = bundle
                         .tickers
@@ -926,7 +927,7 @@ pub fn source() -> ConnectionSource {
 
                     for entry in entries_sorted {
                         if let Some(ref sym) = sym_filter {
-                            if &entry.symbol != sym {
+                            if crate::sources::Sources::canonical_symbol(&entry.symbol) != *sym {
                                 continue;
                             }
                         }
@@ -955,7 +956,7 @@ pub fn source() -> ConnectionSource {
                     let truncated = selected.len() > limit;
                     selected.truncate(limit);
 
-                    // Fetch latest cached local close per symbol cleanly without network side effects.
+                    // Fetch latest cached local close per canonical symbol cleanly without network side effects.
                     let latest_prices: BTreeMap<String, f64> = ctx
                         .sources
                         .warehouse
@@ -965,14 +966,16 @@ pub fn source() -> ConnectionSource {
                                 "SELECT close FROM stock_daily WHERE symbol=?1 ORDER BY trade_date DESC LIMIT 1",
                             )?;
                             for entry in &selected {
-                                if out.contains_key(&entry.symbol) {
+                                let canonical =
+                                    crate::sources::Sources::canonical_symbol(&entry.symbol);
+                                if out.contains_key(&canonical) {
                                     continue;
                                 }
                                 if let Some(close) = stmt
-                                    .query_row([&entry.symbol], |r| r.get::<_, f64>(0))
+                                    .query_row([&canonical], |r| r.get::<_, f64>(0))
                                     .optional()?
                                 {
-                                    out.insert(entry.symbol.clone(), close);
+                                    out.insert(canonical, close);
                                 }
                             }
                             Ok(out)
@@ -982,14 +985,15 @@ pub fn source() -> ConnectionSource {
                     let rows: Vec<JournalEntryRow<'_>> = selected
                         .into_iter()
                         .map(|e| {
-                            let live = latest_prices.get(&e.symbol).copied().or(e.anchor_price);
+                            let canonical = crate::sources::Sources::canonical_symbol(&e.symbol);
+                            let live = latest_prices.get(&canonical).copied().or(e.anchor_price);
                             let base_upside_pct = match (e.target_base, live) {
                                 (Some(b), Some(p)) if p > 0.0 => {
                                     Some((((b - p) / p) * 1000.0).round() / 10.0)
                                 }
                                 _ => None,
                             };
-                            let holding = holding_map.get(e.symbol.as_str()).copied();
+                            let holding = holding_map.get(&canonical).copied();
                             let ticker = ticker_map.get(e.symbol.as_str()).copied();
                             let real = bundle.realizations.get(&e.id);
                             JournalEntryRow {
@@ -1547,5 +1551,44 @@ mod tests {
         assert_eq!(rows[0]["holding_pnl_pct"], 26.0);
         assert_eq!(rows[0]["realization_status"], "matured");
         assert_eq!(rows[0]["nearest_tier"], "base");
+
+        // Alias symbol saved in journal (`BRK.B`) must match canonical `BRK-B` bars for realization & live price.
+        let mut alias_entry = sample_entry("BRK.B", "2026-01-10", Stance::Watching);
+        alias_entry.anchor_price = Some(400.0);
+        alias_entry.target_bear = Some(360.0);
+        alias_entry.target_base = Some(440.0);
+        alias_entry.target_bull = Some(480.0);
+        alias_entry.target_horizon_days = Some(30);
+        sources
+            .store
+            .as_ref()
+            .unwrap()
+            .save_journal_entry(alias_entry, false)
+            .unwrap();
+        sources
+            .warehouse
+            .with(|conn| {
+                conn.execute(
+                    "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source) VALUES('BRK-B','2026-02-10',445.0,'2026-02-10T21:00:00Z','yahoo')",
+                    [],
+                )
+            })
+            .unwrap();
+        let alias_res = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "BRK-B", "onlyLatest": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        let alias_rows = alias_res["rows"].as_array().unwrap();
+        assert_eq!(alias_rows.len(), 1);
+        assert_eq!(alias_rows[0]["live_price"], 445.0);
+        assert_eq!(alias_rows[0]["realization_status"], "matured");
+        assert_eq!(alias_rows[0]["realized_price"], 445.0);
+        assert_eq!(alias_rows[0]["nearest_tier"], "base");
     }
 }

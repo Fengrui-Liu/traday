@@ -745,4 +745,23 @@ async fn closes_for_risk_checks_freshness_even_with_130_cached_bars_and_falls_ba
     online.session.lock().unwrap().prices.clear();
     let fallback = online.closes_for_risk(&["NVDA".into()], 2).await;
     assert_eq!(fallback["NVDA"].len(), 135);
+
+    // Every accepted symbol (> 40) must be loaded rather than silently truncated at 40.
+    let many_syms: Vec<String> = (1..=45).map(|i| format!("SYM{i:02}")).collect();
+    online
+        .warehouse
+        .with(|c| {
+            let mut stmt = c.prepare(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source)
+                 VALUES(?1,?2,100.0,'2026-10-01T00:00:00Z','yahoo')",
+            )?;
+            let day = today.to_string();
+            for sym in &many_syms {
+                stmt.execute(rusqlite::params![sym, day])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let all_closes = online.closes_for_risk(&many_syms, 2).await;
+    assert_eq!(all_closes.len(), 45);
 }

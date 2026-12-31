@@ -814,7 +814,7 @@ impl Sources {
         let since = Utc::now().date_naive() - chrono::Months::new(16);
         let mut out = BTreeMap::new();
         let mut unique = Vec::new();
-        for raw in symbols.iter().take(40) {
+        for raw in symbols {
             if let Ok(sym) = Self::validated_symbol(raw.clone()) {
                 if !unique.contains(&sym) {
                     unique.push(sym);
