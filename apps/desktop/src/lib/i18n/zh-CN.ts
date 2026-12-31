@@ -311,6 +311,11 @@ export const zhCN = {
   "error.sourceUnsupportedSymbol": "{{symbol}} 不是受支持的美元股票、ETF 或市场指数。",
   "error.sourceMissingTimestamps": "缺少行情日期。",
   "error.sourceMissingCloses": "缺少收盘价。",
+  "error.portfolioWeightsUnavailable":
+    "当前持仓（{{symbols}}）缺少统一仓位权重（例如多币种账户未统一净值或缺少市值），无法准确计算调仓换手与风险变化；请按 broker / accountId 筛选单一账户，或先补全账户净值。",
+  "provenance.table.portfolio_risk": "组合 EWMA 风险",
+  "provenance.table.portfolio_rebalance_check": "调仓与约束核验",
+  "provenance.table.journal_entries": "投资日记追踪",
   "mcp.changed": "工具定义已变更，请刷新并重新授权。",
   "sec.config": "用 TRADAY_SEC_USER_AGENT 设置联系邮箱，随请求发给 SEC。",
   "sec.undeclared": "SEC 未识别自动化请求（HTTP 403）。请检查 TRADAY_SEC_USER_AGENT 中的联系信息及当前网络。",

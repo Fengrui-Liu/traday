@@ -6,10 +6,11 @@
 //! tokens. The user's local AI CLI reads balances/positions via its own authorized
 //! brokerage MCP/Connector and calls `sync_portfolio` with structured snapshot data.
 use crate::{
+    methods::ConstraintMode,
     model::Result,
     portfolio_risk::{
-        calculate_portfolio_risk, evaluate_constraints, PositionWeight, REBALANCE_COLUMNS,
-        RISK_COLUMNS,
+        calculate_portfolio_risk, evaluate_constraints, PortfolioRiskReport, PositionWeight,
+        ANNUALIZATION_FACTOR, DECAY_FACTOR, MIN_OBSERVATIONS, REBALANCE_COLUMNS, RISK_COLUMNS,
     },
     tools::{i18n_err, Caller, ConnectionSource, SourceTool, ToolSpec, SHARED},
     warehouse::Warehouse,
@@ -624,11 +625,39 @@ pub fn source() -> ConnectionSource {
                         let positions = if !args.positions.is_empty() {
                             args.positions
                         } else {
-                            current_position_weights(
+                            let current = current_position_weights(
                                 &ctx.sources.warehouse,
                                 args.broker,
                                 args.account_id.as_deref(),
-                            )?
+                            )?;
+                            if !current.unweighted_symbols.is_empty() {
+                                let risky_weight_pct = round2(
+                                    current
+                                        .weights
+                                        .iter()
+                                        .map(|p| p.weight_pct.abs())
+                                        .sum::<f64>(),
+                                );
+                                let report = PortfolioRiskReport {
+                                    as_of_date: current
+                                        .latest_as_of
+                                        .unwrap_or_else(|| Utc::now().date_naive().to_string()),
+                                    status: "insufficient_data",
+                                    model: "EWMA_LOG_RETURN",
+                                    decay_factor: DECAY_FACTOR,
+                                    annualization_factor: ANNUALIZATION_FACTOR,
+                                    minimum_observations: MIN_OBSERVATIONS,
+                                    risky_weight_pct,
+                                    coverage_pct: 0.0,
+                                    issues: vec![format!(
+                                        "Portfolio weights are unavailable for active holding(s): {} (for example, multi-currency accounts without a common base NAV or missing market value). Filter by broker/accountId or pass explicit positions.",
+                                        current.unweighted_symbols.join(", ")
+                                    )],
+                                    ..Default::default()
+                                };
+                                return Ok(report.into_tool_value());
+                            }
+                            current.weights
                         };
                         let prev = (!args.previous_positions.is_empty())
                             .then_some(args.previous_positions.as_slice());
@@ -685,25 +714,63 @@ pub fn source() -> ConnectionSource {
                             args.broker,
                             args.account_id.as_deref(),
                         )?;
-                        let constraints = if let Some(override_c) = args.constraints {
-                            override_c.validate()?;
-                            override_c
-                        } else if let Some(store) = ctx.sources.store.as_ref() {
-                            store.profile_constraints()?.unwrap_or_default()
+                        if !current.unweighted_symbols.is_empty() {
+                            return Err(i18n_err(
+                                "error.portfolioWeightsUnavailable",
+                                json!({"symbols": current.unweighted_symbols.join(", ")}),
+                            ));
+                        }
+                        let saved_constraints = if let Some(store) = ctx.sources.store.as_ref() {
+                            store.profile_constraints()?
                         } else {
-                            Default::default()
+                            None
+                        };
+                        let saved_strict = saved_constraints
+                            .as_ref()
+                            .filter(|c| c.mode == ConstraintMode::Strict);
+                        let (constraints, had_override) = match args.constraints {
+                            Some(override_c) => {
+                                override_c.validate()?;
+                                (override_c, true)
+                            }
+                            None => (saved_constraints.clone().unwrap_or_default(), false),
                         };
                         let targets: Vec<(String, f64, String)> = args
                             .target_allocations
                             .into_iter()
                             .map(|t| (t.symbol, t.target_weight_pct, t.rationale))
                             .collect();
-                        let eval = evaluate_constraints(
+                        let mut eval = evaluate_constraints(
                             &constraints,
-                            &current,
+                            &current.weights,
                             &targets,
                             args.cash_target_weight_pct,
                         )?;
+                        // Saved enabled strict profile constraints can never be waived or loosened by tool arguments.
+                        let enforced_strict = if had_override {
+                            if let Some(strict_policy) = saved_strict {
+                                let strict_eval = evaluate_constraints(
+                                    strict_policy,
+                                    &current.weights,
+                                    &targets,
+                                    args.cash_target_weight_pct,
+                                )?;
+                                eval.mode = ConstraintMode::Strict;
+                                eval.passed = eval.passed && strict_eval.passed;
+                                let mut merged = strict_eval.violations;
+                                for v in eval.violations {
+                                    if !merged.contains(&v) {
+                                        merged.push(v);
+                                    }
+                                }
+                                eval.violations = merged;
+                                Some(strict_policy)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let proposed_weights: Vec<PositionWeight> = eval
                             .rows
                             .iter()
@@ -723,10 +790,10 @@ pub fn source() -> ConnectionSource {
                             &as_of,
                             &proposed_weights,
                             &closes,
-                            (!current.is_empty()).then_some(current.as_slice()),
+                            (!current.weights.is_empty()).then_some(current.weights.as_slice()),
                             None,
                         );
-                        Ok(json!({
+                        let mut out = json!({
                             "asOf": as_of,
                             "mode": eval.mode,
                             "passed": eval.passed,
@@ -741,7 +808,11 @@ pub fn source() -> ConnectionSource {
                             "columns": REBALANCE_COLUMNS,
                             "rows": eval.rows,
                             "truncated": false
-                        }))
+                        });
+                        if let Some(strict_policy) = enforced_strict {
+                            out["savedStrictConstraints"] = json!(strict_policy);
+                        }
+                        Ok(out)
                     })
                 },
             ),
@@ -898,21 +969,44 @@ fn holdings_summary(
     })
 }
 
+struct CurrentWeights {
+    weights: Vec<PositionWeight>,
+    unweighted_symbols: Vec<String>,
+    latest_as_of: Option<String>,
+}
+
 fn current_position_weights(
     warehouse: &Warehouse,
     broker: Option<Broker>,
     account_id: Option<&str>,
-) -> Result<Vec<PositionWeight>> {
-    Ok(holdings_summary(warehouse, broker, account_id)?
-        .into_iter()
-        .filter_map(|h| {
-            let weight_pct = h.weight_pct.filter(|v| v.is_finite() && v.abs() > 0.0)?;
-            Some(PositionWeight {
+) -> Result<CurrentWeights> {
+    let mut weights = Vec::new();
+    let mut unweighted_symbols = Vec::new();
+    let mut latest_as_of: Option<String> = None;
+    for h in holdings_summary(warehouse, broker, account_id)? {
+        if h.quantity.abs() <= QTY_EPSILON {
+            continue;
+        }
+        if !h.as_of.is_empty()
+            && latest_as_of
+                .as_deref()
+                .is_none_or(|cur| h.as_of.as_str() > cur)
+        {
+            latest_as_of = Some(h.as_of.clone());
+        }
+        match h.weight_pct {
+            Some(w) if w.is_finite() && w.abs() > 0.0 => weights.push(PositionWeight {
                 symbol: h.symbol,
-                weight_pct: round2(weight_pct),
-            })
-        })
-        .collect())
+                weight_pct: round2(w),
+            }),
+            _ => unweighted_symbols.push(h.symbol),
+        }
+    }
+    Ok(CurrentWeights {
+        weights,
+        unweighted_symbols,
+        latest_as_of,
+    })
 }
 
 const HOLDING_COLS: &str = "account_key, position_key, broker, account_id, symbol, underlying, name, asset_class, market, currency, quantity, avg_cost, market_price, cost_basis, market_value, unrealized_pnl, unrealized_pnl_pct, day_pnl, weight_pct, expiry, strike, put_call, as_of, batch_id, observed_at";
@@ -2781,14 +2875,11 @@ mod tests {
         assert_eq!(summary[0].symbol, "AAPL");
         assert_eq!(summary[0].weight_pct, Some(60.0));
 
-        let sources = crate::sources::Sources::with_warehouse(
-            true,
-            crate::sources::Config::default(),
-            wh,
-            &dir,
-        )
-        .unwrap()
-        .with_store(db);
+        let cfg: crate::sources::Config =
+            serde_json::from_value(json!({"disabled": ["yahoo", "stooq"], "feeds": []})).unwrap();
+        let sources = crate::sources::Sources::with_warehouse(true, cfg, wh, &dir)
+            .unwrap()
+            .with_store(db);
 
         let risk = sources
             .run(
@@ -2827,6 +2918,55 @@ mod tests {
         assert!(bad_plan["violations"].as_array().unwrap().len() >= 2);
         assert!(bad_plan["proposedVolatilityPct"].as_f64().is_some());
 
+        // Caller overrides (`mode: none` or looser strict limits) must never waive saved strict limits.
+        let waived_attempt = sources
+            .run(
+                Caller::Agent,
+                "portfolio_rebalance_check",
+                json!({
+                    "connection": "portfolio",
+                    "cashTargetWeightPct": 15.0,
+                    "constraints": {"mode": "none"},
+                    "targetAllocations": [
+                        {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
+                        {"symbol": "NVDA", "targetWeightPct": 55.0, "rationale": "add"}
+                    ]
+                }),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(waived_attempt["mode"], "strict");
+        assert_eq!(waived_attempt["passed"], false);
+        assert!(waived_attempt["violations"].as_array().unwrap().len() >= 2);
+        assert_eq!(
+            waived_attempt["savedStrictConstraints"]["maxPositionWeightPct"],
+            40.0
+        );
+
+        let loosened_attempt = sources
+            .run(
+                Caller::Agent,
+                "portfolio_rebalance_check",
+                json!({
+                    "connection": "portfolio",
+                    "cashTargetWeightPct": 15.0,
+                    "constraints": {"mode": "strict", "maxPositionWeightPct": 90.0},
+                    "targetAllocations": [
+                        {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
+                        {"symbol": "NVDA", "targetWeightPct": 55.0, "rationale": "add"}
+                    ]
+                }),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(loosened_attempt["mode"], "strict");
+        assert_eq!(loosened_attempt["passed"], false);
+        assert!(loosened_attempt["violations"].as_array().unwrap().len() >= 2);
+
         // Compliant plan: AAPL 40%, NVDA 40%, Cash 20% (turnover 20% <= 25%, max 40% <= 40%).
         let ok_plan = sources
             .run(
@@ -2847,5 +2987,57 @@ mod tests {
             .unwrap();
         assert_eq!(ok_plan["passed"], true);
         assert!(ok_plan["violations"].as_array().unwrap().is_empty());
+
+        // Add a second account in HKD so aggregate weights across accounts cannot be computed.
+        sync_batch(
+            &sources.warehouse,
+            json!({
+                "broker": "futu",
+                "accountId": "HK1",
+                "baseCurrency": "HKD",
+                "asOf": "2026-06-01",
+                "netLiquidation": 500_000.0,
+                "positions": [
+                    {"symbol": "0700.HK", "assetClass": "equity", "market": "HK", "currency": "HKD", "quantity": 1000.0, "marketPrice": 400.0, "marketValue": 400_000.0}
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        let multi_cur_risk = sources
+            .run(
+                Caller::Agent,
+                "portfolio_risk",
+                json!({"connection": "portfolio"}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi_cur_risk["status"], "insufficient_data");
+        assert!(multi_cur_risk["annualizedVolatilityPct"].is_null());
+        assert_eq!(multi_cur_risk["coveragePct"], 0.0);
+        assert!(!multi_cur_risk["issues"].as_array().unwrap().is_empty());
+
+        let multi_cur_rebal = sources
+            .run(
+                Caller::Agent,
+                "portfolio_rebalance_check",
+                json!({
+                    "connection": "portfolio",
+                    "cashTargetWeightPct": 20.0,
+                    "targetAllocations": [
+                        {"symbol": "AAPL", "targetWeightPct": 40.0},
+                        {"symbol": "NVDA", "targetWeightPct": 40.0}
+                    ]
+                }),
+                "",
+                0,
+            )
+            .await
+            .unwrap_err();
+        let err_json: Value = serde_json::from_str(&multi_cur_rebal).unwrap();
+        assert_eq!(err_json["key"], "error.portfolioWeightsUnavailable");
     }
 }

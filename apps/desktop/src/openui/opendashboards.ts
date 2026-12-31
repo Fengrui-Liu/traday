@@ -3,6 +3,7 @@
 // MIT, Copyright (c) 2026 Thesys Inc. See src-tauri/THIRD_PARTY_NOTICES.txt.
 // The desktop gets the tool list from the current Rust session instead of Next.js.
 import { ToolExecutionError, type DataTool, type ExecutionContext } from "@openuidev/server"
+import { tr } from "../lib/i18n"
 
 export type ToolContext = ExecutionContext & { date: string; epoch: number; onSignInLost?: () => void }
 
@@ -120,9 +121,9 @@ export function describeSource(catalog: import("../lib/workspace").Catalog, tool
     company_financials: "公司财报库",
     portfolio_holdings: "持仓明细",
     portfolio_snapshots: "持仓净值快照",
-    portfolio_risk: "组合 EWMA 风险",
-    portfolio_rebalance_check: "调仓与约束核验",
-    journal_entries: "投资日记追踪",
+    portfolio_risk: tr("provenance.table.portfolio_risk"),
+    portfolio_rebalance_check: tr("provenance.table.portfolio_rebalance_check"),
+    journal_entries: tr("provenance.table.journal_entries"),
     macro_series: "FRED 宏观序列",
     macro_snapshot: "FRED 宏观快照",
     treasury_data: "美国财政部数据",

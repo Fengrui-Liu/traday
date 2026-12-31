@@ -802,8 +802,9 @@ impl Sources {
         value
     }
 
-    /// Loads daily closes for portfolio risk calculations (preferring cached local bars when
-    /// sufficient, syncing via `history` when online and local coverage is below 130 days).
+    /// Loads daily closes for portfolio risk calculations. When online, refreshes via
+    /// `history` (which honors `_sync` freshness stamps and skips HTTP when cached bars are
+    /// already fresh) and falls back to cached local bars if synchronization fails.
     pub(crate) async fn closes_for_risk(
         &self,
         symbols: &[String],
@@ -826,15 +827,17 @@ impl Sources {
                 .map(|sym| {
                     let sym = sym.clone();
                     Box::pin(async move {
-                        let local = self.local_bars(&sym, since).ok();
-                        let enough_local = local.as_ref().is_some_and(|h| h.len() >= 130);
-                        let hist = if !enough_local && online {
+                        let hist = if online {
                             match self.history(&sym, epoch).await {
-                                Ok(h) if !h.is_empty() => Some(h),
-                                _ => local,
+                                Ok(h) => self
+                                    .local_bars(&sym, since)
+                                    .ok()
+                                    .filter(|bars| !bars.is_empty())
+                                    .or(Some(h)),
+                                Err(_) => self.local_bars(&sym, since).ok(),
                             }
                         } else {
-                            local
+                            self.local_bars(&sym, since).ok()
                         };
                         (sym, hist)
                     })

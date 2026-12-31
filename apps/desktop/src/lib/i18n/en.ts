@@ -328,6 +328,11 @@ export const en: Record<keyof TranslationDict, string> = {
   "error.sourceUnsupportedSymbol": "{{symbol}} is not a supported USD stock, ETF, or index.",
   "error.sourceMissingTimestamps": "Quote response is missing timestamps.",
   "error.sourceMissingCloses": "Quote response is missing closing prices.",
+  "error.portfolioWeightsUnavailable":
+    "Aggregate portfolio weights are unavailable for active holding(s) ({{symbols}}) (for example, multi-currency accounts without a common base NAV or missing market value). Filter by broker/accountId or sync complete account NAVs first.",
+  "provenance.table.portfolio_risk": "Portfolio EWMA Risk",
+  "provenance.table.portfolio_rebalance_check": "Rebalance & Constraints Check",
+  "provenance.table.journal_entries": "Investment Journal Tracking",
   "mcp.changed": "Tool definitions changed. Refresh and approve the tools again.",
   "sec.config": "Set TRADAY_SEC_USER_AGENT to a contact email. Only SEC requests use it.",
   "sec.undeclared":
