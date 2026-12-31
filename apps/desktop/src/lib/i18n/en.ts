@@ -330,6 +330,8 @@ export const en: Record<keyof TranslationDict, string> = {
   "error.sourceMissingCloses": "Quote response is missing closing prices.",
   "error.portfolioWeightsUnavailable":
     "Aggregate portfolio weights are unavailable for active holding(s) ({{symbols}}) (for example, multi-currency accounts without a common base NAV or missing market value). Filter by broker/accountId or sync complete account NAVs first.",
+  "error.portfolioUnsupportedOptionPositions":
+    "Active option position(s) ({{symbols}}) are not supported by linear equity EWMA covariance and rebalance checks. Filter to an equity-only account or pass explicit equity positions.",
   "provenance.table.portfolio_risk": "Portfolio EWMA Risk",
   "provenance.table.portfolio_rebalance_check": "Rebalance & Constraints Check",
   "provenance.table.journal_entries": "Investment Journal Tracking",

@@ -313,6 +313,8 @@ export const zhCN = {
   "error.sourceMissingCloses": "缺少收盘价。",
   "error.portfolioWeightsUnavailable":
     "当前持仓（{{symbols}}）缺少统一仓位权重（例如多币种账户未统一净值或缺少市值），无法准确计算调仓换手与风险变化；请按 broker / accountId 筛选单一账户，或先补全账户净值。",
+  "error.portfolioUnsupportedOptionPositions":
+    "当前账户包含期权持仓（{{symbols}}），线性股票 EWMA 协方差与调仓换手模型暂不支持期权头寸；请筛选纯股票账户，或显式传入股票仓位列表。",
   "provenance.table.portfolio_risk": "组合 EWMA 风险",
   "provenance.table.portfolio_rebalance_check": "调仓与约束核验",
   "provenance.table.journal_entries": "投资日记追踪",

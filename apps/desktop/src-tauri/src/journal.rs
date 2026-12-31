@@ -726,14 +726,16 @@ pub fn compute_realizations(
         return out;
     }
 
-    let lookup = |sym: &str, target_date: &str| -> Option<(String, f64)> {
+    const MAX_REALIZATION_LAG_DAYS: u64 = 7;
+
+    let lookup = |sym: &str, target_date: &str, max_date: &str| -> Option<(String, f64)> {
         warehouse
             .with(|db| {
                 db.query_row(
                     "SELECT trade_date, close FROM stock_daily
-                     WHERE symbol=?1 AND trade_date>=?2
+                     WHERE symbol=?1 AND trade_date>=?2 AND trade_date<=?3
                      ORDER BY trade_date ASC LIMIT 1",
-                    params![sym, target_date],
+                    params![sym, target_date, max_date],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
                 )
                 .optional()
@@ -744,8 +746,9 @@ pub fn compute_realizations(
 
     for entry in targets {
         let target_date = entry.target_date.trim();
+        let target_parsed = NaiveDate::parse_from_str(target_date, "%Y-%m-%d").ok();
         let days_remaining = today_date
-            .zip(NaiveDate::parse_from_str(target_date, "%Y-%m-%d").ok())
+            .zip(target_parsed)
             .map(|(t, d)| (d - t).num_days());
         let mut realization = JournalRealization {
             status: RealizationStatus::Pending,
@@ -759,7 +762,13 @@ pub fn compute_realizations(
             nearest_tier: None,
         };
         if target_date <= today {
-            if let Some((realized_date, realized_price)) = lookup(&entry.symbol, target_date) {
+            let max_date = target_parsed
+                .and_then(|d| d.checked_add_days(Days::new(MAX_REALIZATION_LAG_DAYS)))
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| target_date.to_owned());
+            if let Some((realized_date, realized_price)) =
+                lookup(&entry.symbol, target_date, &max_date)
+            {
                 realization.status = RealizationStatus::Matured;
                 realization.realized_date = Some(realized_date);
                 realization.realized_price = Some((realized_price * 10000.0).round() / 10000.0);
@@ -1441,7 +1450,18 @@ mod tests {
         let missing = compute_realizations(std::slice::from_ref(&saved), &wh, "2026-02-20");
         assert_eq!(missing[&saved.id].status, RealizationStatus::MissingPrice);
 
-        // Insert price bar on 2026-02-10 -> Matured, nearest Base.
+        // An unrelated price bar months after target_date must remain MissingPrice.
+        wh.with(|conn| {
+            conn.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source) VALUES('NVDA','2026-04-15',190.0,'2026-04-15T21:00:00Z','yahoo')",
+                [],
+            )
+        })
+        .unwrap();
+        let far_later = compute_realizations(std::slice::from_ref(&saved), &wh, "2026-04-20");
+        assert_eq!(far_later[&saved.id].status, RealizationStatus::MissingPrice);
+
+        // Insert price bar on 2026-02-10 (+1 day next trading session) -> Matured, nearest Base.
         wh.with(|conn| {
             conn.execute(
                 "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source) VALUES('NVDA','2026-02-10',124.0,'2026-02-10T21:00:00Z','yahoo')",

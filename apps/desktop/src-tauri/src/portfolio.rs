@@ -630,7 +630,9 @@ pub fn source() -> ConnectionSource {
                                 args.broker,
                                 args.account_id.as_deref(),
                             )?;
-                            if !current.unweighted_symbols.is_empty() {
+                            if !current.unweighted_symbols.is_empty()
+                                || !current.unsupported_option_symbols.is_empty()
+                            {
                                 let risky_weight_pct = round2(
                                     current
                                         .weights
@@ -638,6 +640,19 @@ pub fn source() -> ConnectionSource {
                                         .map(|p| p.weight_pct.abs())
                                         .sum::<f64>(),
                                 );
+                                let mut issues = Vec::new();
+                                if !current.unweighted_symbols.is_empty() {
+                                    issues.push(format!(
+                                        "Portfolio weights are unavailable for active holding(s): {} (for example, multi-currency accounts without a common base NAV or missing market value). Filter by broker/accountId or pass explicit positions.",
+                                        current.unweighted_symbols.join(", ")
+                                    ));
+                                }
+                                if !current.unsupported_option_symbols.is_empty() {
+                                    issues.push(format!(
+                                        "Option position(s) are not supported by linear EWMA equity covariance: {}. Filter to an equity-only account or pass explicit positions.",
+                                        current.unsupported_option_symbols.join(", ")
+                                    ));
+                                }
                                 let report = PortfolioRiskReport {
                                     as_of_date: current
                                         .latest_as_of
@@ -649,10 +664,7 @@ pub fn source() -> ConnectionSource {
                                     minimum_observations: MIN_OBSERVATIONS,
                                     risky_weight_pct,
                                     coverage_pct: 0.0,
-                                    issues: vec![format!(
-                                        "Portfolio weights are unavailable for active holding(s): {} (for example, multi-currency accounts without a common base NAV or missing market value). Filter by broker/accountId or pass explicit positions.",
-                                        current.unweighted_symbols.join(", ")
-                                    )],
+                                    issues,
                                     ..Default::default()
                                 };
                                 return Ok(report.into_tool_value());
@@ -714,6 +726,12 @@ pub fn source() -> ConnectionSource {
                             args.broker,
                             args.account_id.as_deref(),
                         )?;
+                        if !current.unsupported_option_symbols.is_empty() {
+                            return Err(i18n_err(
+                                "error.portfolioUnsupportedOptionPositions",
+                                json!({"symbols": current.unsupported_option_symbols.join(", ")}),
+                            ));
+                        }
                         if !current.unweighted_symbols.is_empty() {
                             return Err(i18n_err(
                                 "error.portfolioWeightsUnavailable",
@@ -972,6 +990,7 @@ fn holdings_summary(
 struct CurrentWeights {
     weights: Vec<PositionWeight>,
     unweighted_symbols: Vec<String>,
+    unsupported_option_symbols: Vec<String>,
     latest_as_of: Option<String>,
 }
 
@@ -1002,9 +1021,41 @@ fn current_position_weights(
             _ => unweighted_symbols.push(h.symbol),
         }
     }
+    let broker_filter = broker.map(enum_str);
+    let account_filter = trim_opt(account_id).map(str::to_owned);
+    let option_rows: Vec<(String, String)> = warehouse.with(|db| {
+        let mut stmt = db.prepare(
+            "SELECT symbol, MAX(as_of)
+             FROM _portfolio_holdings
+             WHERE asset_class = 'option'
+               AND ABS(quantity) > ?1
+               AND (?2 IS NULL OR broker = ?2)
+               AND (?3 IS NULL OR account_id = ?3)
+             GROUP BY symbol
+             ORDER BY symbol ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![QTY_EPSILON, broker_filter, account_filter], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    })?;
+    let mut unsupported_option_symbols = Vec::with_capacity(option_rows.len());
+    for (sym, as_of) in option_rows {
+        if !as_of.is_empty()
+            && latest_as_of
+                .as_deref()
+                .is_none_or(|cur| as_of.as_str() > cur)
+        {
+            latest_as_of = Some(as_of);
+        }
+        unsupported_option_symbols.push(sym);
+    }
     Ok(CurrentWeights {
         weights,
         unweighted_symbols,
+        unsupported_option_symbols,
         latest_as_of,
     })
 }
@@ -3039,5 +3090,66 @@ mod tests {
             .unwrap_err();
         let err_json: Value = serde_json::from_str(&multi_cur_rebal).unwrap();
         assert_eq!(err_json["key"], "error.portfolioWeightsUnavailable");
+
+        // An options-only account must report insufficient_data rather than 0% cash volatility.
+        sync_batch(
+            &sources.warehouse,
+            json!({
+                "broker": "robinhood",
+                "accountId": "OPT1",
+                "baseCurrency": "USD",
+                "asOf": "2026-06-01",
+                "netLiquidation": 25_000.0,
+                "positions": [{
+                    "symbol": "NVDA260918C00150000",
+                    "underlying": "NVDA",
+                    "assetClass": "option",
+                    "market": "US",
+                    "currency": "USD",
+                    "quantity": 5.0,
+                    "marketPrice": 12.0,
+                    "marketValue": 6_000.0,
+                    "expiry": "2026-09-18",
+                    "strike": 150.0,
+                    "putCall": "C"
+                }]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        let opt_risk = sources
+            .run(
+                Caller::Agent,
+                "portfolio_risk",
+                json!({"connection": "portfolio", "broker": "robinhood", "accountId": "OPT1"}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(opt_risk["status"], "insufficient_data");
+        assert!(opt_risk["annualizedVolatilityPct"].is_null());
+        assert_eq!(opt_risk["coveragePct"], 0.0);
+        assert!(!opt_risk["issues"].as_array().unwrap().is_empty());
+
+        let opt_rebal = sources
+            .run(
+                Caller::Agent,
+                "portfolio_rebalance_check",
+                json!({
+                    "connection": "portfolio",
+                    "broker": "robinhood",
+                    "accountId": "OPT1",
+                    "cashTargetWeightPct": 100.0,
+                    "targetAllocations": []
+                }),
+                "",
+                0,
+            )
+            .await
+            .unwrap_err();
+        let opt_err: Value = serde_json::from_str(&opt_rebal).unwrap();
+        assert_eq!(opt_err["key"], "error.portfolioUnsupportedOptionPositions");
     }
 }

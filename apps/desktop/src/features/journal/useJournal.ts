@@ -106,12 +106,14 @@ export function useJournal(epoch: number, active = true) {
     if (shouldFetchLive) lastLiveFetch.current = { key: liveKey, at: Date.now() }
     void fetchJournalQuotes(symbols, epoch, !shouldFetchLive)
       .then((next) => {
-        if (quoteRun.current === run) setQuotes(next)
+        if (quoteRun.current !== run) return
+        setQuotes(next)
+        if (shouldFetchLive && Object.keys(next).length > 0) void refresh(true)
       })
       .catch(() => {
         if (shouldFetchLive && lastLiveFetch.current?.key === liveKey) lastLiveFetch.current = null
       })
-  }, [symbolsKey, epoch, active])
+  }, [symbolsKey, epoch, active, refresh])
 
   const matrix = useMemo(() => buildMatrixModel(bundle, filters), [bundle, filters])
 
