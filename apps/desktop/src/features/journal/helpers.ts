@@ -17,17 +17,20 @@ export function groupJournalTickers(bundle: JournalBundle): { holdings: string[]
     }
   }
   const tickerBySym = new Map(bundle.tickers.map((tk) => [tk.symbol, tk]))
+  const holdingBySym = new Map((bundle.holdings ?? []).map((h) => [h.symbol, h]))
   const allSyms = new Set<string>()
   for (const tk of bundle.tickers) allSyms.add(tk.symbol)
   for (const e of bundle.entries) allSyms.add(e.symbol)
+  for (const h of bundle.holdings ?? []) allSyms.add(h.symbol)
 
   const holdings: string[] = []
   const watchlist: string[] = []
   for (const sym of allSyms) {
     const stance = latestBySym.get(sym)?.stance ?? "watching"
-    if (stance === "abandoned") continue
-    const weight = tickerBySym.get(sym)?.weightPct ?? null
-    if (stance === "holding" || (weight !== null && weight > 0)) {
+    if (stance === "abandoned" && !holdingBySym.has(sym)) continue
+    const syncedHolding = holdingBySym.get(sym)
+    const weight = syncedHolding?.weightPct ?? tickerBySym.get(sym)?.weightPct ?? null
+    if (syncedHolding || stance === "holding" || (weight !== null && weight > 0)) {
       holdings.push(sym)
     } else {
       watchlist.push(sym)

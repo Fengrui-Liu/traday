@@ -14,6 +14,7 @@ mod net;
 mod news;
 mod openui;
 mod portfolio;
+mod portfolio_risk;
 #[cfg(test)]
 mod regression;
 mod scripts;
@@ -96,7 +97,8 @@ fn main() {
                     &root,
                 )
                 .map_err(std::io::Error::other)?
-                .with_news(news_rt.clone()),
+                .with_news(news_rt.clone())
+                .with_store(db.clone()),
             ));
             app.manage(db);
             app.manage(root);

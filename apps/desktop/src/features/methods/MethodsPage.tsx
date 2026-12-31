@@ -23,8 +23,45 @@ import {
   Select,
 } from "../../components/Controls"
 import { getResolvedLocale } from "../../lib/i18n"
-import { fresh, matchesMethod, type Method, type MethodLibrary, type MethodEditorState } from "./methods"
+import {
+  fresh,
+  matchesMethod,
+  type ConstraintMode,
+  type Method,
+  type MethodLibrary,
+  type MethodEditorState,
+  type PortfolioConstraints,
+} from "./methods"
 import { Modal } from "../../components/Modal"
+
+const CONSTRAINT_FIELDS = [
+  ["minPositionWeightPct", "methods.constraints.minWeight", false, "%"],
+  ["maxPositionWeightPct", "methods.constraints.maxWeight", false, "%"],
+  ["maxHoldings", "methods.constraints.maxHoldings", true, ""],
+  ["maxNewPositions", "methods.constraints.maxNew", true, ""],
+  ["maxAdjustedPositions", "methods.constraints.maxAdjusted", true, ""],
+  ["maxOneWayTurnoverPct", "methods.constraints.maxTurnover", false, "%"],
+  ["maxWeightChangePctPoints", "methods.constraints.maxDelta", false, "pp"],
+] as const
+
+const EMPTY_CONSTRAINTS: PortfolioConstraints = {
+  mode: "none",
+  minPositionWeightPct: null,
+  maxPositionWeightPct: null,
+  maxHoldings: null,
+  maxNewPositions: null,
+  maxAdjustedPositions: null,
+  maxOneWayTurnoverPct: null,
+  maxWeightChangePctPoints: null,
+}
+
+function parseOptNum(raw: string, integer: boolean): number | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const n = Number(trimmed)
+  if (!Number.isFinite(n)) return null
+  return integer ? Math.trunc(n) : n
+}
 
 const icons = { profile: UserRound, rule: ListChecks, experience: BookOpen }
 const formatDate = (record: Method) =>
@@ -48,6 +85,9 @@ export function MethodEditor({
   const { t } = useTranslation()
   const { original } = state
   const [item, set] = useState(state.value)
+  const [constraints, setConstraints] = useState<PortfolioConstraints>(
+    () => state.value.constraints ?? EMPTY_CONSTRAINTS,
+  )
   const sep = getResolvedLocale() === "en" ? ", " : "、"
   const [tags, tag] = useState(item.tags.join(sep))
   const [enableOnSave, setEnableOnSave] = useState(() => (original ? original.enabled : true))
@@ -58,16 +98,23 @@ export function MethodEditor({
   const close = () => {
     if (!library.busy) library.edit(undefined)
   }
+  const constraintsDirty =
+    profile && JSON.stringify(constraints) !== JSON.stringify(state.value.constraints ?? EMPTY_CONSTRAINTS)
   function cancel() {
     if (library.busy) return
-    if (item !== state.value || tags !== state.value.tags.join(sep)) confirmDiscard(true)
+    if (item !== state.value || tags !== state.value.tags.join(sep) || constraintsDirty) confirmDiscard(true)
     else close()
   }
   const invalid = library.busy || !item.title.trim() || !item.body.trim()
   async function submit(enabled: boolean) {
     if (invalid) return
     try {
-      const saved = await library.persist({ ...item, tags: tagsOf(tags), enabled })
+      const saved = await library.persist({
+        ...item,
+        tags: tagsOf(tags),
+        enabled,
+        constraints: profile ? constraints : null,
+      })
       if (!saved) return
       library.select(saved.kind, saved.id)
       state.after?.(saved)
@@ -136,6 +183,58 @@ export function MethodEditor({
               onChange={(e) => set({ ...item, body: e.target.value })}
             />
           </label>
+          {profile && (
+            <details className="method-constraints-editor" open={constraints.mode !== "none"}>
+              <summary>
+                <span>{t("methods.constraints.heading")}</span>
+                {constraints.mode !== "none" && (
+                  <span className="jm-pill is-pine">{t(`methods.constraints.mode.${constraints.mode}`)}</span>
+                )}
+              </summary>
+              <p className="secondary">{t("methods.constraints.desc")}</p>
+              <div className="method-constraints-grid">
+                <label>
+                  {t("methods.constraints.modeLabel")}
+                  <Select
+                    size="md"
+                    fullWidth
+                    value={constraints.mode}
+                    onChange={(e) =>
+                      setConstraints({ ...constraints, mode: e.target.value as ConstraintMode })
+                    }
+                  >
+                    <option value="none">{t("methods.constraints.mode.none")}</option>
+                    <option value="guidance">{t("methods.constraints.mode.guidance")}</option>
+                    <option value="strict">{t("methods.constraints.mode.strict")}</option>
+                  </Select>
+                </label>
+                {CONSTRAINT_FIELDS.map(([field, labelKey, isInt]) => (
+                  <label key={field}>
+                    {t(labelKey)}
+                    <Input
+                      type="number"
+                      step={isInt ? "1" : "0.5"}
+                      min={0}
+                      max={isInt ? 500 : 100}
+                      disabled={constraints.mode === "none"}
+                      placeholder={t("journal.modal.optional")}
+                      value={
+                        constraints[field] !== null && constraints[field] !== undefined
+                          ? String(constraints[field])
+                          : ""
+                      }
+                      onChange={(e) =>
+                        setConstraints({
+                          ...constraints,
+                          [field]: parseOptNum(e.target.value, isInt),
+                        })
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+            </details>
+          )}
           {!profile && (
             <>
               <label>
@@ -288,6 +387,30 @@ function Detail({
         </div>
       )}
       <p className="prose">{item.body}</p>
+      {item.kind === "profile" && item.constraints && item.constraints.mode !== "none" && (
+        <div className="method-constraints-strip">
+          <div className="method-constraints-strip-head">
+            <span className={"jm-pill " + (item.constraints.mode === "strict" ? "is-bronze" : "is-pine")}>
+              {t("methods.constraints.summaryBadge", {
+                mode: t(`methods.constraints.mode.${item.constraints.mode}`),
+              })}
+            </span>
+          </div>
+          <div className="method-constraints-pills">
+            {CONSTRAINT_FIELDS.flatMap(([field, labelKey, , suffix]) => {
+              const val = item.constraints?.[field]
+              return val !== null && val !== undefined
+                ? [
+                    <span key={field} className="jm-pill is-neutral">
+                      {t(labelKey)}: {val}
+                      {suffix}
+                    </span>,
+                  ]
+                : []
+            })}
+          </div>
+        </div>
+      )}
       {item.scope && (
         <>
           <h3>{t("methods.scopeHeading")}</h3>

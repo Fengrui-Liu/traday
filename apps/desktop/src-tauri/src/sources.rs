@@ -5,7 +5,7 @@ mod mcp;
 mod prices;
 mod stooq;
 mod treasury;
-use crate::tools::{Caller, ConnectionSource, Registry, SourceTool, SHARED};
+use crate::tools::{i18n_err, Caller, ConnectionSource, Registry, SourceTool, SHARED};
 use crate::warehouse::{query, Warehouse};
 use chrono::Utc;
 pub use feed::Endpoint;
@@ -122,7 +122,7 @@ impl SingleStock {
                 };
                 Some(
                     n.filter(|n| (2..=252).contains(n))
-                        .ok_or("请选择 2 至 252 个交易日或近一年")? as usize,
+                        .ok_or("error.sourceDaysRange")? as usize,
                 )
             }
         };
@@ -136,12 +136,12 @@ fn market() -> SourceTool {
         SHARED,
         json!({"asOf":"date","rows":[{"date":"date","day":"MM-DD","MU":"number","NVDA":"number","AMD":"number","SPY":"number","MU_MA5":"number","NVDA_MA5":"number","AMD_MA5":"number","SPY_MA5":"number"}]}),
         |ctx, p: Prices| Box::pin(async move {
-            let connection=ctx.connection.ok_or("未指定行情连接")?;
+            let connection=ctx.connection.ok_or("error.sourceMissingConnection")?;
             let symbols=p.symbols.unwrap_or_else(||SYMBOLS.map(String::from).to_vec())
                 .into_iter().map(|symbol| SingleStock{symbol,days:Period::default()}.parameters().map(|p|p.0))
                 .collect::<Result<Vec<_>>>()?;
             if !(2..=6).contains(&symbols.len()) || symbols.iter().collect::<BTreeSet<_>>().len()!=symbols.len(){
-                return Err("请提供 2 至 6 个不重复的有效代码".into())
+                return Err("error.sourceMarketSymbols".into())
             }
             let futs = symbols
                 .iter()
@@ -219,6 +219,7 @@ impl Config {
             crate::sec::source(),
             crate::financials::source(),
             crate::portfolio::source(),
+            crate::journal::source(),
             fred::source(),
             treasury::source(),
             finnhub::source(),
@@ -270,6 +271,7 @@ impl Session {
 }
 pub struct Sources {
     pub(crate) warehouse: Arc<Warehouse>,
+    pub(crate) store: Option<crate::store::Store>,
     pub(crate) connection_dir: std::path::PathBuf,
     pub(crate) news: crate::news::NewsRuntime,
     pub(crate) http_yahoo: reqwest::Client,
@@ -286,7 +288,7 @@ fn build_pooled_client(user_agent: &str, timeout_secs: u64) -> Result<reqwest::C
         .pool_max_idle_per_host(6)
         .user_agent(user_agent)
         .build()
-        .map_err(|_| "无法创建网络请求客户端".into())
+        .map_err(|_| "error.httpClientInit".into())
 }
 #[cfg(test)]
 impl Default for Sources {
@@ -314,6 +316,7 @@ impl Sources {
         let (registry, available) = config.registry();
         Ok(Self {
             warehouse: Arc::new(warehouse),
+            store: None,
             connection_dir: connection_dir.to_owned(),
             news: crate::news::NewsRuntime::default(),
             http_yahoo: build_pooled_client("Mozilla/5.0 traday", 12)?,
@@ -346,6 +349,10 @@ impl Sources {
         self.news = news;
         self
     }
+    pub fn with_store(mut self, store: crate::store::Store) -> Self {
+        self.store = Some(store);
+        self
+    }
     pub(crate) fn finnhub_configured(&self) -> bool {
         self.news
             .resolve_finnhub_key(&self.connection_dir)
@@ -375,7 +382,7 @@ impl Sources {
     fn active(&self, epoch: u64) -> Result<(Arc<Registry>, bool)> {
         let s = self.session.lock().unwrap();
         if s.epoch != epoch {
-            return Err("数据授权已变化，请重新查询".into());
+            return Err("error.sourceAuthChanged".into());
         }
         Ok((s.registry.clone(), s.online))
     }
@@ -431,7 +438,7 @@ impl Sources {
         designer: Option<crate::model::Designer>,
     ) -> Result<Value> {
         if !self.access(epoch)? {
-            return Err("请先开启公开数据".into());
+            return Err("error.publicAccessOff".into());
         }
         let addr = input.validate()?;
         let _gate = self.warehouse.lock(&format!("new:{addr}")).await;
@@ -439,14 +446,14 @@ impl Sources {
         {
             let s = self.session.lock().unwrap();
             if s.config.feeds.len() >= 12 {
-                return Err("最多连接 12 个公开表".into());
+                return Err("error.sourceTableLimit".into());
             }
             if s.config
                 .feeds
                 .iter()
                 .any(|f| f.url == addr.as_str() && f.path == input.path.trim())
             {
-                return Err("这个地址和数组路径已接入，请直接使用已有连接".into());
+                return Err("error.sourceTableDuplicate".into());
             }
         }
         let feed = feed::Feed::connect(self, epoch, input, designer).await?;
@@ -548,7 +555,7 @@ impl Sources {
         let source = {
             let s = self.session.lock().unwrap();
             if s.epoch != epoch || s.config.disabled.contains(source_id) {
-                return Err("该 MCP 数据源未授权或已停用".into());
+                return Err("error.sourceMcpDisabled".into());
             }
             let found = s
                 .config
@@ -556,9 +563,9 @@ impl Sources {
                 .iter()
                 .find(|m| m.id == source_id)
                 .cloned()
-                .ok_or("未找到该 MCP 数据源")?;
+                .ok_or("error.mcpMissing")?;
             if found.external && !s.online {
-                return Err("公开数据已关闭，无法访问远程 MCP 数据源".into());
+                return Err("error.remoteOffline".into());
             }
             found
         };
@@ -606,9 +613,10 @@ impl Sources {
                         | "stooq"
                         | "financials"
                         | "portfolio"
+                        | "journal"
                 )
             {
-                return Err("找不到数据连接".into());
+                return Err("error.sourceNotFound".into());
             }
             match enabled {
                 Some(false) => {
@@ -627,7 +635,7 @@ impl Sources {
                     }
                     config.disabled.remove(&id);
                 }
-                None => return Err("内置连接只可停用".into()),
+                None => return Err("error.sourceBuiltinDisableOnly".into()),
             }
             Ok(())
         })?;
@@ -644,14 +652,14 @@ impl Sources {
         let feed = {
             let s = self.session.lock().unwrap();
             if s.epoch != epoch || !s.online || s.config.disabled.contains(id) {
-                return Err("该来源未授权".into());
+                return Err("error.sourceUnauthorized".into());
             }
             s.config
                 .feeds
                 .iter()
                 .find(|f| f.id == id)
                 .cloned()
-                .ok_or("未连接该来源")?
+                .ok_or("error.sourceNotConnected")?
         };
         let plan = feed.sync(self, epoch).await?;
         self.access(epoch)?;
@@ -660,7 +668,7 @@ impl Sources {
     pub(crate) fn source_enabled(&self, id: &str, epoch: u64) -> Result<bool> {
         let s = self.session.lock().unwrap();
         if s.epoch != epoch || !s.online {
-            return Err("数据授权已变化".into());
+            return Err("error.sourceAuthChanged".into());
         }
         Ok(!s.config.disabled.contains(id))
     }
@@ -668,7 +676,7 @@ impl Sources {
     pub(crate) fn enabled_price_sources(&self, epoch: u64) -> Result<Vec<&'static str>> {
         let s = self.session.lock().unwrap();
         if s.epoch != epoch || !s.online {
-            return Err("数据授权已变化".into());
+            return Err("error.sourceAuthChanged".into());
         }
         let mut out = Vec::with_capacity(2);
         if !s.config.disabled.contains("yahoo") {
@@ -683,7 +691,7 @@ impl Sources {
     pub(crate) fn authorized(&self, epoch: u64) -> Result<BTreeMap<String, String>> {
         let s = self.session.lock().unwrap();
         if s.epoch != epoch || !s.online {
-            return Err("数据授权已变化".into());
+            return Err("error.sourceAuthChanged".into());
         }
         let mut tables = BTreeMap::new();
         let yahoo_on = !s.config.disabled.contains("yahoo");
@@ -745,7 +753,7 @@ impl Sources {
     pub fn access(&self, epoch: u64) -> Result<bool> {
         let s = self.session.lock().unwrap();
         if s.epoch != epoch {
-            Err("公开数据权限已变化，请重试".into())
+            Err("error.sourceAuthChanged".into())
         } else {
             Ok(s.online)
         }
@@ -767,7 +775,7 @@ impl Sources {
         let cell = {
             let mut s = self.session.lock().unwrap();
             if s.epoch != epoch || !s.online {
-                return Err("行情未授权".into());
+                return Err("error.sourceQuotesUnauthorized".into());
             }
             s.prices
                 .retain(|_, entry| entry.0.elapsed() < Duration::from_secs(1800));
@@ -792,6 +800,61 @@ impl Sources {
             }
         }
         value
+    }
+
+    /// Loads daily closes for portfolio risk calculations. When online, refreshes via
+    /// `history` (which honors `_sync` freshness stamps and skips HTTP when cached bars are
+    /// already fresh) and falls back to cached local bars if synchronization fails.
+    pub(crate) async fn closes_for_risk(
+        &self,
+        symbols: &[String],
+        epoch: u64,
+    ) -> BTreeMap<String, BTreeMap<String, f64>> {
+        let online = self.access(epoch).unwrap_or(false);
+        let since = Utc::now().date_naive() - chrono::Months::new(16);
+        let mut out = BTreeMap::new();
+        let mut unique = Vec::new();
+        for raw in symbols {
+            if let Ok(sym) = Self::validated_symbol(raw.clone()) {
+                if !unique.contains(&sym) {
+                    unique.push(sym);
+                }
+            }
+        }
+        for chunk in unique.chunks(4) {
+            let futs = chunk
+                .iter()
+                .map(|sym| {
+                    let sym = sym.clone();
+                    Box::pin(async move {
+                        let hist = if online {
+                            match self.history(&sym, epoch).await {
+                                Ok(h) => self
+                                    .local_bars(&sym, since)
+                                    .ok()
+                                    .filter(|bars| !bars.is_empty())
+                                    .or(Some(h)),
+                                Err(_) => self.local_bars(&sym, since).ok(),
+                            }
+                        } else {
+                            self.local_bars(&sym, since).ok()
+                        };
+                        (sym, hist)
+                    })
+                        as crate::warehouse::transport::BoxFuture<'_, (String, Option<History>)>
+                })
+                .collect();
+            for (sym, hist) in crate::warehouse::transport::join_all(futs).await {
+                if let Some(h) = hist {
+                    let series: BTreeMap<String, f64> =
+                        h.into_iter().map(|(d, b)| (d, b.close)).collect();
+                    if !series.is_empty() {
+                        out.insert(sym, series);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub async fn journal_quotes(
@@ -873,7 +936,10 @@ impl Sources {
 }
 fn price_window(symbol: &str, history: &History, limit: Option<usize>) -> Result<Value> {
     if history.len() < 2 {
-        return Err(format!("{symbol} 缺少足够的已收盘日线"));
+        return Err(i18n_err(
+            "error.sourceInsufficientBars",
+            json!({"symbol": symbol}),
+        ));
     }
     let series: Vec<_> = history.iter().collect();
     let first = series.len().saturating_sub(limit.unwrap_or(series.len()));
@@ -930,7 +996,7 @@ fn comparison(symbols: &[String], histories: &[History], n: usize) -> Result<Val
         .filter(|d| histories.iter().all(|h| h.contains_key(*d)))
         .collect();
     if dates.len() < n + 4 {
-        return Err("共同交易日不足，无法计算完整五日均线".into());
+        return Err("error.sourceInsufficientCommonDays".into());
     }
     let first = dates.len() - n;
     let mut rows = vec![];
@@ -950,7 +1016,10 @@ fn parse_yahoo(symbol: &str, data: &Value, now: chrono::DateTime<Utc>) -> Result
     let chart = &data["chart"]["result"][0];
     let meta = &chart["meta"];
     if meta["symbol"] != symbol {
-        return Err(format!("Yahoo Finance 未返回 {symbol} 的匹配行情"));
+        return Err(i18n_err(
+            "error.sourceYahooMismatch",
+            json!({"symbol": symbol}),
+        ));
     }
     let is_index = prices::is_yahoo_index(symbol);
     let valid_type = if is_index {
@@ -963,11 +1032,18 @@ fn parse_yahoo(symbol: &str, data: &Value, now: chrono::DateTime<Utc>) -> Result
             && matches!(meta["instrumentType"].as_str(), Some("EQUITY" | "ETF"))
     };
     if !valid_type {
-        return Err(format!("{symbol} 不是受支持的美元股票、ETF 或市场指数"));
+        return Err(i18n_err(
+            "error.sourceUnsupportedSymbol",
+            json!({"symbol": symbol}),
+        ));
     }
-    let timestamps = chart["timestamp"].as_array().ok_or("缺少行情日期")?;
+    let timestamps = chart["timestamp"]
+        .as_array()
+        .ok_or("error.sourceMissingTimestamps")?;
     let quote = &chart["indicators"]["quote"][0];
-    let closes = quote["close"].as_array().ok_or("缺少收盘价")?;
+    let closes = quote["close"]
+        .as_array()
+        .ok_or("error.sourceMissingCloses")?;
     let opens = quote["open"].as_array();
     let highs = quote["high"].as_array();
     let lows = quote["low"].as_array();

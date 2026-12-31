@@ -20,6 +20,10 @@ pub enum Caller {
 }
 pub const SHARED: &[Caller] = &[Caller::Agent, Caller::Dashboard];
 
+pub fn i18n_err(key: &str, params: Value) -> String {
+    json!({"key": key, "params": params}).to_string()
+}
+
 /// Unified typed descriptor for any tool exposed to an LLM or MCP bridge.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolSpec {

@@ -29,13 +29,7 @@ import { runtimeCopy } from "../features/settings/runtime"
 import type { BrokerSyncRequest } from "../features/settings/brokerages"
 import { cardsOf, type CardInfo } from "../features/boards/layout"
 import { JournalPage } from "../features/journal/JournalPage"
-import {
-  entryFromNewsStory,
-  freshEntry,
-  groupJournalTickers,
-  proposalToEntry,
-  todayIso,
-} from "../features/journal"
+import { entryFromNewsStory, groupJournalTickers, proposalToEntry } from "../features/journal"
 import { useJournal } from "../features/journal/useJournal"
 import { useMethods, reviewDraft } from "../features/methods/methods"
 import { MethodsPage } from "../features/methods/MethodsPage"
@@ -193,11 +187,7 @@ export function App({ setup }: { setup: Setup }) {
   }
   function openQuickJournal() {
     navigate("journal")
-    journal.backToMatrix()
-    journal.setEntryEditor({
-      value: freshEntry(journal.selectedCell?.symbol ?? "", todayIso()),
-      isNew: true,
-    })
+    focus()
   }
   function addStoryToJournal(story: NewsStory) {
     const draft = entryFromNewsStory(story, journal.bundle, journal.quotes, (publisher, link) =>

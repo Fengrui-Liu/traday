@@ -7,6 +7,7 @@ import { Modal } from "../../components/Modal"
 import { Select } from "../../components/Controls"
 import { tagsOf } from "../../lib/tags"
 import {
+  addDaysIso,
   convictionLabel,
   evidenceLabel,
   formatSignedPct,
@@ -18,7 +19,6 @@ import {
   type JournalCatalyst,
   type JournalDay,
   type JournalEntry,
-  type JournalTicker,
   type MacroJudgment,
   type SharedEvent,
   type Stance,
@@ -70,6 +70,35 @@ export function JournalEntryModal({
   )
   const [tagsStr, setTagsStr] = useState(state.value.tags.join(getResolvedLocale() === "en" ? ", " : "、"))
   const [error, setError] = useState("")
+
+  const horizonPreset =
+    item.targetHorizonDays === 30 ||
+    item.targetHorizonDays === 90 ||
+    item.targetHorizonDays === 180 ||
+    item.targetHorizonDays === 365
+      ? String(item.targetHorizonDays)
+      : ""
+
+  function onSessionDateChange(nextDate: string) {
+    setItem((old) => ({
+      ...old,
+      sessionDate: nextDate,
+      targetDate: old.targetHorizonDays ? addDaysIso(nextDate, old.targetHorizonDays) : old.targetDate,
+    }))
+  }
+
+  function onHorizonPresetChange(raw: string) {
+    if (!raw) {
+      setItem((old) => ({ ...old, targetHorizonDays: null }))
+      return
+    }
+    const days = Number(raw)
+    setItem((old) => ({
+      ...old,
+      targetHorizonDays: days,
+      targetDate: addDaysIso(old.sessionDate, days),
+    }))
+  }
 
   const close = () => {
     if (!journal.busy) journal.setEntryEditor(null)
@@ -182,7 +211,7 @@ export function JournalEntryModal({
             <Input
               type="date"
               value={item.sessionDate}
-              onChange={(e) => setItem({ ...item, sessionDate: e.target.value })}
+              onChange={(e) => onSessionDateChange(e.target.value)}
             />
           </label>
           <label>
@@ -293,6 +322,32 @@ export function JournalEntryModal({
                 placeholder={t("journal.modal.optional")}
                 value={bullStr}
                 onChange={(e) => setBullStr(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="jf-grid-2 jf-horizon-row">
+            <label>
+              {t("journal.modal.targetHorizon")}
+              <Select
+                size="md"
+                fullWidth
+                value={horizonPreset}
+                onChange={(e) => onHorizonPresetChange(e.target.value)}
+              >
+                <option value="">{t("journal.modal.horizonNone")}</option>
+                <option value="30">{t("journal.modal.horizonDays", { days: 30 })}</option>
+                <option value="90">{t("journal.modal.horizonDays", { days: 90 })}</option>
+                <option value="180">{t("journal.modal.horizonDays", { days: 180 })}</option>
+                <option value="365">{t("journal.modal.horizon1Y")}</option>
+              </Select>
+            </label>
+            <label>
+              {t("journal.modal.targetDate")}
+              <Input
+                type="date"
+                min={item.sessionDate || undefined}
+                value={item.targetDate}
+                onChange={(e) => setItem({ ...item, targetDate: e.target.value, targetHorizonDays: null })}
               />
             </label>
           </div>
@@ -411,152 +466,6 @@ export function JournalEntryModal({
             {state.isNew
               ? t("journal.modal.saveNewEntry")
               : t("journal.modal.saveRevision", { next: item.revision + 1 })}
-          </Button>
-        </div>
-      </div>
-    </Modal>
-  )
-}
-
-export function JournalTickerModal({
-  state,
-  journal,
-  notify,
-}: {
-  state: { value: JournalTicker; isNew: boolean }
-  journal: JournalStore
-  notify: (msg: string) => void
-}) {
-  const { t } = useTranslation()
-  const [ticker, setTicker] = useState(state.value)
-  const [peStr, setPeStr] = useState(
-    state.value.pe !== null && state.value.pe !== undefined ? String(state.value.pe) : "",
-  )
-  const [fwdStr, setFwdStr] = useState(
-    state.value.forwardPe !== null && state.value.forwardPe !== undefined
-      ? String(state.value.forwardPe)
-      : "",
-  )
-  const [weightStr, setWeightStr] = useState(
-    state.value.weightPct !== null && state.value.weightPct !== undefined
-      ? String(state.value.weightPct)
-      : "",
-  )
-  const [error, setError] = useState("")
-
-  const close = () => {
-    if (!journal.busy) journal.setTickerEditor(null)
-  }
-
-  async function submit() {
-    setError("")
-    try {
-      const saved = await journal.persistTicker(
-        {
-          ...ticker,
-          symbol: ticker.symbol.trim().toUpperCase(),
-          pe: numOrNull(peStr),
-          forwardPe: numOrNull(fwdStr),
-          weightPct: numOrNull(weightStr),
-        },
-        false,
-      )
-      if (!saved) return
-      journal.setTickerEditor(null)
-      notify(t("journal.modal.tickerSaved", { symbol: saved.symbol }))
-    } catch (e) {
-      setError(String(e))
-    }
-  }
-
-  return (
-    <Modal
-      title={
-        state.isNew
-          ? t("journal.modal.tickerNewTitle")
-          : t("journal.modal.tickerEditTitle", { symbol: ticker.symbol })
-      }
-      close={close}
-    >
-      <div className="jf-form">
-        <div className="jf-grid-2">
-          <label>
-            {t("journal.modal.symbol")}
-            <Input
-              autoFocus={state.isNew}
-              disabled={!state.isNew}
-              placeholder={t("journal.modal.symbolPlaceholder")}
-              maxLength={15}
-              value={ticker.symbol}
-              onChange={(e) => setTicker({ ...ticker, symbol: e.target.value.toUpperCase() })}
-            />
-          </label>
-          <label>
-            {t("journal.modal.company")}
-            <Input
-              placeholder={t("journal.modal.optional")}
-              maxLength={80}
-              value={ticker.companyName}
-              onChange={(e) => setTicker({ ...ticker, companyName: e.target.value })}
-            />
-          </label>
-        </div>
-
-        <div className="jf-grid-3">
-          <label>
-            PE (TTM)
-            <Input
-              type="number"
-              step="0.1"
-              placeholder={t("journal.modal.optional")}
-              value={peStr}
-              onChange={(e) => setPeStr(e.target.value)}
-            />
-          </label>
-          <label>
-            Fwd PE
-            <Input
-              type="number"
-              step="0.1"
-              placeholder={t("journal.modal.optional")}
-              value={fwdStr}
-              onChange={(e) => setFwdStr(e.target.value)}
-            />
-          </label>
-          <label>
-            {t("journal.modal.weightLabel")}
-            <Input
-              type="number"
-              step="0.5"
-              placeholder={t("journal.modal.optional")}
-              value={weightStr}
-              onChange={(e) => setWeightStr(e.target.value)}
-            />
-          </label>
-        </div>
-
-        <label>
-          {t("journal.modal.nextCatalyst")}
-          <Input
-            maxLength={100}
-            placeholder={t("journal.modal.nextCatalystPlaceholder")}
-            value={ticker.nextCatalyst}
-            onChange={(e) => setTicker({ ...ticker, nextCatalyst: e.target.value })}
-          />
-        </label>
-
-        {error && (
-          <p className="danger" role="alert">
-            {error}
-          </p>
-        )}
-
-        <div className="actions">
-          <Button size="small" variant="tertiary" onClick={close}>
-            {t("common.cancel")}
-          </Button>
-          <Button size="small" disabled={journal.busy || !ticker.symbol.trim()} onClick={() => void submit()}>
-            {t("common.save")}
           </Button>
         </div>
       </div>

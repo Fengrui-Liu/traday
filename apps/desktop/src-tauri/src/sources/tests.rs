@@ -689,3 +689,79 @@ async fn journal_quotes_cached_only_never_hits_network() {
         0
     );
 }
+
+#[tokio::test]
+async fn closes_for_risk_checks_freshness_even_with_130_cached_bars_and_falls_back() {
+    let wh = Warehouse::temporary();
+    let dir = wh.test_directory().to_owned();
+    let today = Utc::now().date_naive();
+    // Seed 135 OHLCV bars up to today + a stale _sync cursor (next_check=0).
+    // Even though 135 >= 130, closes_for_risk must still enter history() to verify freshness;
+    // because the latest bar is already today, sync_yahoo_history refreshes next_check locally
+    // without performing an HTTP call.
+    wh.with(|c| {
+        let mut stmt = c.prepare(
+            "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+             VALUES('NVDA',?1,120.0,'2026-10-01T00:00:00Z',119.0,121.0,118.0,1000,'yahoo')",
+        )?;
+        for offset in (0..135u64).rev() {
+            let d = (today - chrono::Days::new(offset)).to_string();
+            stmt.execute([d])?;
+        }
+        c.execute(
+            "INSERT INTO _sync(resource,observed,next_check) VALUES('yahoo/NVDA','2026-10-01T00:00:00Z',0)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let online = Sources::with_warehouse(true, Config::default(), wh, &dir).unwrap();
+    let closes = online.closes_for_risk(&["NVDA".into()], 0).await;
+    assert_eq!(closes["NVDA"].len(), 135);
+    let updated_next_check: i64 = online
+        .warehouse
+        .with(|c| {
+            c.query_row(
+                "SELECT next_check FROM _sync WHERE resource='yahoo/NVDA'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(
+        updated_next_check > 0,
+        "stale _sync cursor must be revalidated even when >=130 cached bars exist"
+    );
+
+    // When sync fails (providers disabled), closes_for_risk retains cached local bars as fallback.
+    let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+    online
+        .set_source(&db, 0, "yahoo".into(), Some(false))
+        .unwrap();
+    online
+        .set_source(&db, 1, "stooq".into(), Some(false))
+        .unwrap();
+    online.session.lock().unwrap().prices.clear();
+    let fallback = online.closes_for_risk(&["NVDA".into()], 2).await;
+    assert_eq!(fallback["NVDA"].len(), 135);
+
+    // Every accepted symbol (> 40) must be loaded rather than silently truncated at 40.
+    let many_syms: Vec<String> = (1..=45).map(|i| format!("SYM{i:02}")).collect();
+    online
+        .warehouse
+        .with(|c| {
+            let mut stmt = c.prepare(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source)
+                 VALUES(?1,?2,100.0,'2026-10-01T00:00:00Z','yahoo')",
+            )?;
+            let day = today.to_string();
+            for sym in &many_syms {
+                stmt.execute(rusqlite::params![sym, day])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let all_closes = online.closes_for_risk(&many_syms, 2).await;
+    assert_eq!(all_closes.len(), 45);
+}

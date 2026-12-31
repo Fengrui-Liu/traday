@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from "vitest"
 import { ToolExecutionError } from "@openuidev/server"
 import { createDashboardInterpreter, dashboardInterpreter } from "../src/openui/dataTools"
 import { dataTools, describeSource, type Tool } from "../src/openui/opendashboards"
+import { syncAppLocale } from "../src/lib/i18n"
 import type { Catalog } from "../src/lib/workspace"
 import type { RowSet } from "../src/lib/ipc"
 
@@ -163,6 +164,7 @@ describe("OpenDashboards adapter and OpenUI interpreter", () => {
         { id: "finnhub", name: "Finnhub", type: "finnhub", external: true },
         { id: "financials", name: "财报与指引库", type: "financials", external: true },
         { id: "portfolio", name: "持仓组合", type: "portfolio", external: true },
+        { id: "journal", name: "投资日记", type: "journal", external: true },
         { id: "sec", name: "SEC EDGAR", type: "filings", external: true },
       ],
       tools: [
@@ -173,6 +175,9 @@ describe("OpenDashboards adapter and OpenUI interpreter", () => {
         { ...tool, name: "company_financials", connection: "financials" },
         { ...tool, name: "portfolio_holdings", connection: "portfolio" },
         { ...tool, name: "portfolio_snapshots", connection: "portfolio" },
+        { ...tool, name: "portfolio_risk", connection: "portfolio" },
+        { ...tool, name: "portfolio_rebalance_check", connection: "portfolio" },
+        { ...tool, name: "journal_entries", connection: "journal" },
         { ...tool, name: "sec_insider_trades", connection: "sec" },
       ],
     }
@@ -190,6 +195,21 @@ describe("OpenDashboards adapter and OpenUI interpreter", () => {
     expect(describeSource(expandedCatalog, "portfolio_snapshots", { broker: "ibkr" })?.table).toBe(
       "持仓净值快照",
     )
+    expect(describeSource(expandedCatalog, "portfolio_risk", {})?.table).toBe("组合 EWMA 风险")
+    expect(describeSource(expandedCatalog, "portfolio_rebalance_check", {})?.table).toBe("调仓与约束核验")
+    expect(describeSource(expandedCatalog, "journal_entries", {})?.table).toBe("投资日记追踪")
+    try {
+      syncAppLocale("en")
+      expect(describeSource(expandedCatalog, "portfolio_risk", {})?.table).toBe("Portfolio EWMA Risk")
+      expect(describeSource(expandedCatalog, "portfolio_rebalance_check", {})?.table).toBe(
+        "Rebalance & Constraints Check",
+      )
+      expect(describeSource(expandedCatalog, "journal_entries", {})?.table).toBe(
+        "Investment Journal Tracking",
+      )
+    } finally {
+      syncAppLocale("zh-CN")
+    }
     expect(describeSource(expandedCatalog, "sec_insider_trades", { symbol: "NVDA" })?.table).toBe(
       "SEC Form 4 内部人交易",
     )

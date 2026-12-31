@@ -1,7 +1,7 @@
 import type { Method } from "../methods/methods"
 import { DailyLayeredView } from "./DailyLayeredView"
 import { JournalMatrix } from "./JournalMatrix"
-import { JournalDayModal, JournalEntryModal, JournalTickerModal } from "./JournalModals"
+import { JournalDayModal, JournalEntryModal } from "./JournalModals"
 import { StockDetailView } from "./StockDetailView"
 import type { JournalStore } from "./useJournal"
 
@@ -44,14 +44,11 @@ export function JournalPage({
           askAssistant={askAssistant}
         />
       ) : (
-        <JournalMatrix journal={journal} />
+        <JournalMatrix journal={journal} askAssistant={askAssistant} />
       )}
 
       {journal.entryEditor && (
         <JournalEntryModal state={journal.entryEditor} journal={journal} notify={notify} />
-      )}
-      {journal.tickerEditor && (
-        <JournalTickerModal state={journal.tickerEditor} journal={journal} notify={notify} />
       )}
       {journal.dayEditor && <JournalDayModal initial={journal.dayEditor} journal={journal} notify={notify} />}
     </>

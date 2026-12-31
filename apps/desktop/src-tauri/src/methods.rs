@@ -1,6 +1,6 @@
 use crate::{
     store::Store,
-    tools::{parse_validated, ToolSpec},
+    tools::{i18n_err, parse_validated, ToolSpec},
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -19,8 +19,97 @@ pub enum Kind {
     Experience,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ConstraintMode {
+    #[default]
+    None,
+    Guidance,
+    Strict,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, ts_rs::TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PortfolioConstraints {
+    #[serde(default)]
+    pub mode: ConstraintMode,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub min_position_weight_pct: Option<f64>,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub max_position_weight_pct: Option<f64>,
+    #[serde(default)]
+    #[schemars(range(max = 500))]
+    pub max_holdings: Option<u32>,
+    #[serde(default)]
+    #[schemars(range(max = 500))]
+    pub max_new_positions: Option<u32>,
+    #[serde(default)]
+    #[schemars(range(max = 500))]
+    pub max_adjusted_positions: Option<u32>,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub max_one_way_turnover_pct: Option<f64>,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub max_weight_change_pct_points: Option<f64>,
+}
+
+impl PortfolioConstraints {
+    pub fn has_any_limit(&self) -> bool {
+        self.min_position_weight_pct.is_some()
+            || self.max_position_weight_pct.is_some()
+            || self.max_holdings.is_some()
+            || self.max_new_positions.is_some()
+            || self.max_adjusted_positions.is_some()
+            || self.max_one_way_turnover_pct.is_some()
+            || self.max_weight_change_pct_points.is_some()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for v in [
+            self.min_position_weight_pct,
+            self.max_position_weight_pct,
+            self.max_one_way_turnover_pct,
+            self.max_weight_change_pct_points,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+                return Err("error.methodConstraintPctRange".into());
+            }
+        }
+        for v in [
+            self.max_holdings,
+            self.max_new_positions,
+            self.max_adjusted_positions,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if v > 500 {
+                return Err("error.methodConstraintCountRange".into());
+            }
+        }
+        if let (Some(min_w), Some(max_w)) =
+            (self.min_position_weight_pct, self.max_position_weight_pct)
+        {
+            if min_w > max_w {
+                return Err("error.methodConstraintMinMax".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Debug, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
 pub struct Method {
     id: String,
     revision: i64,
@@ -32,25 +121,25 @@ pub struct Method {
     scope: String,
     quote: String,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    constraints: Option<PortfolioConstraints>,
     updated_at: String,
 }
 
 fn check(text: &str, limit: usize, required: bool) -> Result<()> {
     if (required && text.trim().is_empty()) || text.chars().count() > limit || text.contains('\0') {
-        return Err(format!(
-            "请检查研究方法内容，必填项不能为空，当前字段最多 {limit} 字"
-        ));
+        return Err(i18n_err("error.methodTextInvalid", json!({"limit": limit})));
     }
     Ok(())
 }
 
 fn db(_: rusqlite::Error) -> String {
-    "无法读写本机研究方法，请重试".into()
+    "error.methodDb".into()
 }
 fn decode(document: String) -> Result<Method> {
-    serde_json::from_str(&document).map_err(|_| "研究方法记录无法读取".into())
+    serde_json::from_str(&document).map_err(|_| "error.methodCorrupt".into())
 }
-const CHANGED: &str = "研究方法已经变化，请重新打开后再试";
+const CHANGED: &str = "error.methodChanged";
 
 fn current(conn: &Connection, id: &str) -> Result<Option<Method>> {
     conn.query_row(
@@ -83,8 +172,17 @@ impl Store {
         rows.map(|row| decode(row.map_err(db)?)).collect()
     }
 
+    pub fn profile_constraints(&self) -> Result<Option<PortfolioConstraints>> {
+        for m in self.methods(None)? {
+            if m.kind == Kind::Profile && m.enabled {
+                return Ok(m.constraints);
+            }
+        }
+        Ok(None)
+    }
+
     pub fn change_method(&self, mut item: Method, remove: bool) -> Result<Option<Method>> {
-        Uuid::parse_str(&item.id).map_err(|_| "无效的方法标识")?;
+        Uuid::parse_str(&item.id).map_err(|_| "error.methodInvalidId")?;
         let mut conn = self.conn()?;
         let tx = conn.transaction().map_err(db)?;
         let old = current(&tx, &item.id)?;
@@ -115,8 +213,16 @@ impl Store {
                     .query_row(exists, [], |r| r.get::<_, bool>(0))
                     .map_err(db)?
             {
-                return Err("已有投资画像，请在原画像上编辑".into());
+                return Err("error.methodProfileExists".into());
             }
+            if let Some(ref c) = item.constraints {
+                c.validate()?;
+                if c.mode == ConstraintMode::None && !c.has_any_limit() {
+                    item.constraints = None;
+                }
+            }
+        } else {
+            item.constraints = None;
         }
         check(&item.title, 80, true)?;
         check(&item.body, 6000, true)?;
@@ -124,7 +230,7 @@ impl Store {
         check(&item.scope, 180, false)?;
         check(&item.quote, 800, false)?;
         if item.tags.len() > 12 {
-            return Err("最多 12 个标签".into());
+            return Err("error.methodTooManyTags".into());
         }
         for tag in &item.tags {
             check(tag, 24, true)?;
@@ -136,7 +242,7 @@ impl Store {
             params![
                 item.id,
                 item.revision,
-                serde_json::to_string(&item).map_err(|_| "无法保存方法")?
+                serde_json::to_string(&item).map_err(|_| "error.methodSerialize")?
             ],
         )
         .map_err(db)?;
@@ -207,7 +313,10 @@ impl Research {
         }
         for m in store.methods(None)? {
             // Never send source quotes, unrelated versions or disabled items through a tool.
-            let view = json!({"kind":m.kind,"title":m.title,"body":m.body,"scope":m.scope,"group":m.group,"tags":m.tags,"revision":m.revision});
+            let mut view = json!({"kind":m.kind,"title":m.title,"body":m.body,"scope":m.scope,"group":m.group,"tags":m.tags,"revision":m.revision});
+            if let Some(ref c) = m.constraints {
+                view["constraints"] = json!(c);
+            }
             if self
                 .reference
                 .as_ref()
@@ -252,7 +361,7 @@ impl Research {
     pub fn read(&self, args: Value) -> Result<Value> {
         let Page { offset } = parse_validated(args)?;
         if offset >= self.available.len() {
-            return Err("没有可读取的研究方法".into());
+            return Err("error.methodNoMore".into());
         }
         let mut end = offset;
         let mut size = 0;
@@ -269,12 +378,12 @@ impl Research {
     }
     pub fn proposal(&self, args: Value, question: &str) -> Result<Suggestion> {
         if !self.suggest {
-            return Err("对话建议已关闭".into());
+            return Err("error.methodSuggestDisabled".into());
         }
         let mut draft: Suggestion = parse_validated(args)?;
         draft.check()?;
         if !question.contains(&draft.quote) {
-            return Err("请逐字引用本轮用户说过的原话，不能引用助手的回答".into());
+            return Err("error.methodQuoteMismatch".into());
         }
         if draft.kind == Kind::Profile {
             draft.title = "投资画像".into();
@@ -301,6 +410,7 @@ mod tests {
             group: String::new(),
             tags: vec![],
             quote: "未授权发送的原话".into(),
+            constraints: None,
             updated_at: String::new(),
         }
     }
@@ -401,5 +511,40 @@ mod tests {
         let mut forged = args;
         forged["enabled"] = json!(true);
         assert!(allowed.proposal(forged, question).is_err());
+    }
+
+    #[test]
+    fn profile_constraints_validate_and_expose_only_on_enabled_profile() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+        let mut profile = item(Kind::Profile);
+        profile.enabled = true;
+        profile.constraints = Some(PortfolioConstraints {
+            mode: ConstraintMode::Strict,
+            min_position_weight_pct: Some(5.0),
+            max_position_weight_pct: Some(25.0),
+            max_holdings: Some(12),
+            max_new_positions: Some(2),
+            max_adjusted_positions: Some(4),
+            max_one_way_turnover_pct: Some(20.0),
+            max_weight_change_pct_points: Some(10.0),
+        });
+        let saved = save(&db, profile);
+        assert_eq!(db.profile_constraints().unwrap(), saved.constraints);
+
+        // Min > Max is rejected.
+        let mut invalid = saved.clone();
+        invalid.constraints = Some(PortfolioConstraints {
+            mode: ConstraintMode::Strict,
+            min_position_weight_pct: Some(30.0),
+            max_position_weight_pct: Some(20.0),
+            ..Default::default()
+        });
+        assert!(db.change_method(invalid, false).is_err());
+
+        // Non-profile methods strip constraints cleanly.
+        let mut rule = item(Kind::Rule);
+        rule.constraints = saved.constraints.clone();
+        let saved_rule = save(&db, rule);
+        assert!(saved_rule.constraints.is_none());
     }
 }

@@ -1,4 +1,4 @@
-import type { Stance, JournalEntry, JournalTicker, JournalDay, JournalBundle } from "./types"
+import type { Stance, JournalEntry, JournalHolding, JournalTicker, JournalDay, JournalBundle } from "./types"
 import { todayIso, hasPendingReview, stanceOrder, stanceLabel } from "./format"
 export type MatrixFilters = {
   query: string
@@ -6,11 +6,13 @@ export type MatrixFilters = {
   toDate: string
   sort: "stance" | "symbol" | "recent"
   onlyReview: boolean
+  onlyHeld?: boolean
 }
 
 export type MatrixColumn = {
   symbol: string
   ticker: JournalTicker
+  holding?: JournalHolding
   latest?: JournalEntry
   stance: Stance
   hasReview: boolean
@@ -24,6 +26,8 @@ export type MatrixModel = {
   totalDates: number
   totalSymbols: number
   dueCount: number
+  heldCount: number
+  hasSyncedPortfolio: boolean
 }
 
 export const cellKey = (symbol: string, sessionDate: string) => `${symbol}::${sessionDate}`
@@ -34,6 +38,8 @@ export function buildMatrixModel(
   today = todayIso(),
 ): MatrixModel {
   const q = filters.query.trim().toLowerCase()
+  const holdingsList = bundle.holdings ?? []
+  const holdingMap = new Map<string, JournalHolding>(holdingsList.map((h) => [h.symbol, h]))
   const tickerMap = new Map<string, JournalTicker>()
   for (const t of bundle.tickers) {
     tickerMap.set(t.symbol, t)
@@ -80,6 +86,7 @@ export function buildMatrixModel(
     if (filters.fromDate && e.sessionDate < filters.fromDate) return false
     if (filters.toDate && e.sessionDate > filters.toDate) return false
     if (filters.onlyReview && !hasPendingReview(e, today)) return false
+    if (filters.onlyHeld && !holdingMap.has(e.symbol)) return false
     if (!q) return true
     const ticker = tickerMap.get(e.symbol)
     const haystack = [
@@ -107,7 +114,7 @@ export function buildMatrixModel(
     activeSymbols.add(e.symbol)
   }
 
-  if (!q && !filters.onlyReview) {
+  if (!q && !filters.onlyReview && !filters.onlyHeld) {
     for (const d of bundle.days) {
       if (filters.fromDate && d.sessionDate < filters.fromDate) continue
       if (filters.toDate && d.sessionDate > filters.toDate) continue
@@ -116,12 +123,22 @@ export function buildMatrixModel(
     for (const sym of tickerMap.keys()) {
       activeSymbols.add(sym)
     }
+  } else if (filters.onlyHeld && !q && !filters.onlyReview) {
+    for (const sym of tickerMap.keys()) {
+      if (holdingMap.has(sym)) activeSymbols.add(sym)
+    }
   } else if (q && !filters.onlyReview) {
     for (const [sym, t] of tickerMap) {
+      if (filters.onlyHeld && !holdingMap.has(sym)) continue
       if ((sym + " " + t.companyName + " " + t.nextCatalyst).toLowerCase().includes(q)) {
         activeSymbols.add(sym)
       }
     }
+  }
+
+  let heldCount = 0
+  for (const sym of tickerMap.keys()) {
+    if (holdingMap.has(sym)) heldCount += 1
   }
 
   const columns: MatrixColumn[] = Array.from(activeSymbols).map((sym) => {
@@ -131,6 +148,7 @@ export function buildMatrixModel(
     return {
       symbol: sym,
       ticker,
+      holding: holdingMap.get(sym),
       latest,
       stance,
       hasReview: latest ? hasPendingReview(latest, today) : false,
@@ -160,5 +178,7 @@ export function buildMatrixModel(
     totalDates: allDatesSet.size,
     totalSymbols: tickerMap.size,
     dueCount,
+    heldCount,
+    hasSyncedPortfolio: holdingsList.length > 0,
   }
 }

@@ -108,10 +108,30 @@ export function daysUntil(iso: string, today = todayIso()) {
   return Math.round((b - a) / 86_400_000)
 }
 
+export function addDaysIso(baseIso: string, days: number) {
+  if (!baseIso || baseIso.length < 10 || !Number.isFinite(days)) return ""
+  const ms = Date.parse(`${baseIso.slice(0, 10)}T00:00:00Z`)
+  if (!Number.isFinite(ms)) return ""
+  return new Date(ms + Math.trunc(days) * 86_400_000).toISOString().slice(0, 10)
+}
+
+export function isCarriedJudgment(entry: JournalEntry) {
+  const stanceChanged =
+    entry.previousStance !== null &&
+    entry.previousStance !== undefined &&
+    entry.previousStance !== entry.stance
+  return !stanceChanged && entry.reviewVerdict === "keep"
+}
+
 export function hasPendingReview(entry: JournalEntry, today = todayIso()) {
-  if (!entry.reviewDate) return false
-  const diff = daysUntil(entry.reviewDate, today)
-  return diff !== null && diff <= 30
+  if (entry.reviewDate) {
+    const diff = daysUntil(entry.reviewDate, today)
+    if (diff !== null && diff <= 30) return true
+  }
+  if (entry.targetDate && entry.targetDate <= today && !entry.reviewVerdict) {
+    return true
+  }
+  return false
 }
 
 /**

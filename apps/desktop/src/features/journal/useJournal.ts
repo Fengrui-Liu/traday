@@ -4,7 +4,6 @@ import {
   listJournal,
   saveJournalDay,
   saveJournalEntry,
-  saveJournalTicker,
 } from "../../lib/ipc/journal"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
@@ -14,7 +13,6 @@ import {
   type JournalEntry,
   type JournalFocus,
   type JournalQuote,
-  type JournalTicker,
   type MatrixFilters,
 } from "./index"
 
@@ -32,7 +30,13 @@ export type JournalEntryEditorState = {
 const JOURNAL_LIVE_REFRESH_MS = 5 * 60 * 1000
 
 export function useJournal(epoch: number, active = true) {
-  const [bundle, setBundle] = useState<JournalBundle>({ entries: [], days: [], tickers: [] })
+  const [bundle, setBundle] = useState<JournalBundle>({
+    entries: [],
+    days: [],
+    tickers: [],
+    holdings: [],
+    realizations: {},
+  })
   const [quotes, setQuotes] = useState<Record<string, JournalQuote>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
@@ -46,15 +50,16 @@ export function useJournal(epoch: number, active = true) {
     toDate: "",
     sort: "stance",
     onlyReview: false,
+    onlyHeld: false,
   })
   const [entryEditor, setEntryEditor] = useState<JournalEntryEditorState | null>(null)
-  const [tickerEditor, setTickerEditor] = useState<{ value: JournalTicker; isNew: boolean } | null>(null)
   const [dayEditor, setDayEditor] = useState<JournalDay | null>(null)
   const quoteRun = useRef(0)
   const lastLiveFetch = useRef<{ key: string; at: number } | null>(null)
+  const mounted = useRef(false)
 
-  const refresh = useCallback(async () => {
-    setLoading(true)
+  const refresh = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true)
     try {
       const next = await listJournal()
       setBundle(next)
@@ -62,13 +67,21 @@ export function useJournal(epoch: number, active = true) {
     } catch (e) {
       setError(String(e))
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  useEffect(() => {
+    if (!mounted.current) {
+      mounted.current = true
+      return
+    }
+    if (active) void refresh(true)
+  }, [active, refresh])
 
   const symbolsKey = useMemo(() => {
     const syms = new Set<string>()
@@ -93,12 +106,14 @@ export function useJournal(epoch: number, active = true) {
     if (shouldFetchLive) lastLiveFetch.current = { key: liveKey, at: Date.now() }
     void fetchJournalQuotes(symbols, epoch, !shouldFetchLive)
       .then((next) => {
-        if (quoteRun.current === run) setQuotes(next)
+        if (quoteRun.current !== run) return
+        setQuotes(next)
+        if (shouldFetchLive && Object.keys(next).length > 0) void refresh(true)
       })
       .catch(() => {
         if (shouldFetchLive && lastLiveFetch.current?.key === liveKey) lastLiveFetch.current = null
       })
-  }, [symbolsKey, epoch, active])
+  }, [symbolsKey, epoch, active, refresh])
 
   const matrix = useMemo(() => buildMatrixModel(bundle, filters), [bundle, filters])
 
@@ -172,24 +187,6 @@ export function useJournal(epoch: number, active = true) {
     }
   }
 
-  async function persistTicker(ticker: JournalTicker, remove = false) {
-    setBusy(true)
-    try {
-      const saved = await saveJournalTicker(ticker, remove)
-      setBundle((old) => ({
-        ...old,
-        tickers: saved
-          ? [saved, ...old.tickers.filter((t) => t.symbol !== saved.symbol)].sort((a, b) =>
-              a.symbol.localeCompare(b.symbol),
-            )
-          : old.tickers.filter((t) => t.symbol !== ticker.symbol),
-      }))
-      return saved
-    } finally {
-      setBusy(false)
-    }
-  }
-
   function openDetail(entry: JournalEntry) {
     setSelectedCell({ symbol: entry.symbol, sessionDate: entry.sessionDate })
     setView({
@@ -226,13 +223,10 @@ export function useJournal(epoch: number, active = true) {
     setFilters,
     entryEditor,
     setEntryEditor,
-    tickerEditor,
-    setTickerEditor,
     dayEditor,
     setDayEditor,
     persistEntry,
     persistDay,
-    persistTicker,
     journalEntryHistory,
     openDetail,
     openDay,

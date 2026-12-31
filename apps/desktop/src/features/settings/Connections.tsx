@@ -30,6 +30,7 @@ const SOURCE_DESCRIPTION_KEYS: Record<string, TranslationKey> = {
   yahoo: "conn.yahoo",
   financials: "conn.financials",
   portfolio: "conn.portfolio",
+  journal: "conn.journal",
   fred: "conn.fred",
   treasury: "conn.treasury",
   finnhub: "conn.finnhub",
@@ -433,7 +434,9 @@ export function ConnectionsPanel({
             ? t("conn.name.financials")
             : c.id === "portfolio"
               ? t("conn.name.portfolio")
-              : c.name
+              : c.id === "journal"
+                ? t("conn.name.journal")
+                : c.name
         return (
           <section key={c.id}>
             <div className="connection-row">

@@ -96,6 +96,33 @@
   font-size: 11px;
   color: var(--muted);
 }
+.jm-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+.jm-icon-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.jm-icon-btn.is-active {
+  background: var(--tint);
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--hair));
+  color: var(--accent);
+}
 
 /* Edge-to-Edge High-Density Matrix (flush under .wp-bar, zero outer box) */
 .jm-matrix-shell {
@@ -197,6 +224,11 @@
   align-items: flex-start;
   gap: 4px;
 }
+.jm-th-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
 .jm-th-title-row {
   display: flex;
   align-items: baseline;
@@ -214,24 +246,6 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.jm-th-edit {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  padding: 2px;
-  border-radius: 5px;
-  cursor: pointer;
-  opacity: 0.55;
-  display: inline-flex;
-  align-items: center;
-}
-.jm-th-ticker:hover .jm-th-edit {
-  opacity: 1;
-}
-.jm-th-edit:hover {
-  background: var(--hover);
-  color: var(--ink);
 }
 .jm-th-price-col {
   text-align: right;
@@ -468,25 +482,16 @@
 .jm-td-cell.is-empty {
   cursor: default;
 }
-.jm-empty-cell-btn {
+.jm-empty-cell {
   width: 100%;
   height: 158px;
-  border: 0;
-  background: transparent;
   color: var(--muted);
-  font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  opacity: 0.4;
-  cursor: pointer;
-}
-.jm-empty-cell-btn:hover {
-  opacity: 1;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 4%, transparent);
+  opacity: 0.28;
+  user-select: none;
 }
 
 .jm-cell {
@@ -1497,9 +1502,54 @@
   margin: 4px 0;
 }
 
+.jf-horizon-row {
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+}
+.jd-realization-strip {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.jd-real-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.jd-real-col + .jd-real-col {
+  padding-left: 12px;
+  border-left: 1px solid var(--hair);
+}
+.jd-real-k {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.jd-real-v {
+  font-size: 12px;
+  color: var(--ink);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
 @container (max-width: 780px) {
   .jd-dpad-hints {
     display: none;
+  }
+  .jd-realization-strip {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .jd-real-col + .jd-real-col {
+    padding-left: 0;
+    padding-top: 8px;
+    border-left: 0;
+    border-top: 1px solid var(--hair);
   }
   .jd-context-grid,
   .jday-events-grid,

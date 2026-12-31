@@ -16,6 +16,8 @@ import {
 } from "lucide-react"
 import { LoadingPanel } from "../../components/Controls"
 import { getResolvedLocale } from "../../lib/i18n"
+import { formatPortfolioQty } from "../assistant/portfolioSync"
+import { brokerDisplayName } from "../settings/brokerages"
 import type { Method } from "../methods/methods"
 import {
   daysUntil,
@@ -58,6 +60,9 @@ export function StockDetailView({
   const [confirmDelete, setConfirmDelete] = useState(false)
 
   const ticker = journal.bundle.tickers.find((t) => t.symbol === entry.symbol)
+  const holding = (journal.bundle.holdings ?? []).find((h) => h.symbol === entry.symbol)
+  const hasSyncedPortfolio = (journal.bundle.holdings ?? []).length > 0
+  const realization = journal.bundle.realizations?.[entry.id]
   const quote = journal.quotes[entry.symbol]
   const livePrice = quote?.close ?? entry.anchorPrice ?? null
   const today = useMemo(() => todayIso(), [])
@@ -126,7 +131,6 @@ export function StockDetailView({
         e.ctrlKey ||
         e.altKey ||
         journal.entryEditor ||
-        journal.tickerEditor ||
         journal.dayEditor ||
         document.querySelector('[role="dialog"]')
       ) {
@@ -410,6 +414,77 @@ export function StockDetailView({
                 livePrice={livePrice}
                 onSelectEntry={journal.openDetail}
               />
+
+              {(realization || holding || hasSyncedPortfolio) && (
+                <div className="jd-realization-strip">
+                  <div className="jd-real-col">
+                    <span className="jd-real-k">{t("journal.detail.realizationPrice")}</span>
+                    <span className="jd-real-v">
+                      {realization?.status === "matured" && realization.realizedDate
+                        ? realization.realizedReturnPct !== null &&
+                          realization.realizedReturnPct !== undefined
+                          ? t("journal.detail.realizationMatured", {
+                              date: realization.realizedDate,
+                              price: formatPrice(realization.realizedPrice),
+                              ret: formatSignedPct(realization.realizedReturnPct, 1),
+                              tier: realization.nearestTier
+                                ? t(`journal.tier.${realization.nearestTier}`)
+                                : "—",
+                            })
+                          : t("journal.detail.realizationMaturedNoRet", {
+                              date: realization.realizedDate,
+                              price: formatPrice(realization.realizedPrice),
+                              tier: realization.nearestTier
+                                ? t(`journal.tier.${realization.nearestTier}`)
+                                : "—",
+                            })
+                        : realization?.status === "missing_price"
+                          ? t("journal.detail.realizationMissing", { date: realization.targetDate })
+                          : realization?.status === "pending"
+                            ? t("journal.detail.realizationPending", {
+                                date: realization.targetDate,
+                                days: Math.max(0, realization.daysRemaining ?? 0),
+                              })
+                            : t("journal.detail.realizationNoHorizon", { price: formatPrice(livePrice) })}
+                    </span>
+                  </div>
+
+                  <div className="jd-real-col">
+                    <span className="jd-real-k">{t("journal.detail.realizationPremise")}</span>
+                    <span className="jd-real-v">
+                      {entry.reviewVerdict
+                        ? t(`journal.verdict.${entry.reviewVerdict}`)
+                        : t("journal.detail.premisePending")}
+                      {entry.invalidation ? ` · ${entry.invalidation}` : ""}
+                    </span>
+                  </div>
+
+                  <div className="jd-real-col">
+                    <span className="jd-real-k">{t("journal.detail.realizationPosition")}</span>
+                    <span className="jd-real-v">
+                      {holding
+                        ? journal.hideWeight
+                          ? t("journal.detail.positionSyncedHidden", {
+                              broker: brokerDisplayName(holding.broker),
+                              date: holding.asOf,
+                            })
+                          : t("journal.detail.positionSynced", {
+                              qty: formatPortfolioQty(holding.quantity),
+                              weight:
+                                holding.weightPct !== null && holding.weightPct !== undefined
+                                  ? `${holding.weightPct.toFixed(1)}%`
+                                  : "—",
+                              pnl: formatSignedPct(holding.unrealizedPnlPct, 1),
+                              broker: brokerDisplayName(holding.broker),
+                              date: holding.asOf,
+                            })
+                        : hasSyncedPortfolio
+                          ? t("journal.detail.positionZero")
+                          : t("journal.detail.positionUnsynced")}
+                    </span>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* Group 2 (Core Reading Sheet): Thesis + Borderless History/Invalidation Split */}

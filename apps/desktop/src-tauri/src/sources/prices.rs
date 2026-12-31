@@ -232,6 +232,9 @@ impl Sources {
     pub(crate) fn validated_symbol(symbol: String) -> Result<String> {
         classify_market_symbol(&symbol).map(|(sym, _)| sym)
     }
+    pub(crate) fn canonical_symbol(raw: &str) -> String {
+        Self::validated_symbol(raw.to_owned()).unwrap_or_else(|_| raw.trim().to_ascii_uppercase())
+    }
     pub(crate) fn validated_equity_symbol(symbol: String) -> Result<String> {
         let (sym, route) = classify_market_symbol(&symbol)?;
         if route != MarketRoute::Yahoo || is_yahoo_index(&sym) {

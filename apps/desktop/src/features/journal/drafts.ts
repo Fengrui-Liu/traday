@@ -27,6 +27,8 @@ export function freshEntry(
     targetBear: previous?.targetBear ?? null,
     targetBase: previous?.targetBase ?? null,
     targetBull: previous?.targetBull ?? null,
+    targetHorizonDays: previous?.targetHorizonDays ?? null,
+    targetDate: "",
     summary: "",
     analysis: "",
     invalidation: previous?.invalidation ?? "",
@@ -47,18 +49,6 @@ export function freshDay(sessionDate = todayIso()): JournalDay {
     marketNote: "",
     sharedEvents: [],
     macroJudgments: [],
-    updatedAt: "",
-  }
-}
-
-export function freshTicker(symbol = ""): JournalTicker {
-  return {
-    symbol: symbol.toUpperCase(),
-    companyName: "",
-    pe: null,
-    forwardPe: null,
-    weightPct: null,
-    nextCatalyst: "",
     updatedAt: "",
   }
 }
@@ -88,6 +78,8 @@ export function proposalToEntry(
       targetBear: proposal.targetBear ?? existing.targetBear ?? null,
       targetBase: proposal.targetBase ?? existing.targetBase ?? null,
       targetBull: proposal.targetBull ?? existing.targetBull ?? null,
+      targetHorizonDays: proposal.targetHorizonDays ?? existing.targetHorizonDays ?? null,
+      targetDate: proposal.targetDate || existing.targetDate || "",
       summary: proposal.summary || existing.summary,
       analysis: proposal.analysis || existing.analysis,
       invalidation: proposal.invalidation ?? existing.invalidation,
@@ -108,6 +100,8 @@ export function proposalToEntry(
     targetBear: proposal.targetBear ?? prev?.targetBear ?? null,
     targetBase: proposal.targetBase ?? prev?.targetBase ?? null,
     targetBull: proposal.targetBull ?? prev?.targetBull ?? null,
+    targetHorizonDays: proposal.targetHorizonDays ?? prev?.targetHorizonDays ?? null,
+    targetDate: proposal.targetDate || "",
     summary: proposal.summary,
     analysis: proposal.analysis || proposal.summary,
     invalidation: proposal.invalidation || prev?.invalidation || "",
