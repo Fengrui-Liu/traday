@@ -569,11 +569,18 @@ fn trim_opt(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn i18n_err(key: &str, params: Value) -> String {
+    json!({"key": key, "params": params}).to_string()
+}
+
 fn finite_opt(v: Option<f64>, field: &str) -> Result<Option<f64>> {
     match v {
         None => Ok(None),
         Some(n) if n.is_finite() => Ok(Some(n)),
-        Some(_) => Err(format!("字段 {field} 包含非有限数值")),
+        Some(_) => Err(i18n_err(
+            "error.portfolioInvalidNumber",
+            json!({"field": field}),
+        )),
     }
 }
 
@@ -604,7 +611,7 @@ fn normalize_account_id(raw: &str) -> Result<String> {
         return Ok("default".into());
     }
     if trimmed.chars().any(char::is_control) || trimmed.to_ascii_lowercase().contains("bearer ") {
-        return Err("accountId 格式无效：请提供脱敏或展示用账户编号".into());
+        return Err("error.portfolioInvalidAccountId".into());
     }
     Ok(trimmed.to_owned())
 }
@@ -615,10 +622,17 @@ fn normalize_date(raw: Option<&str>, field: &str) -> Result<String> {
         return Ok(today.to_string());
     };
     let prefix = s.get(..10).unwrap_or(s);
-    let parsed = NaiveDate::parse_from_str(prefix, "%Y-%m-%d")
-        .map_err(|_| format!("{field} 日期格式应为 YYYY-MM-DD（收到：{s}）"))?;
+    let parsed = NaiveDate::parse_from_str(prefix, "%Y-%m-%d").map_err(|_| {
+        i18n_err(
+            "error.portfolioInvalidDate",
+            json!({"field": field, "value": s}),
+        )
+    })?;
     if parsed > today + chrono::Days::new(2) {
-        return Err(format!("{field} ({parsed}) 不能晚于当前日期"));
+        return Err(i18n_err(
+            "error.portfolioFutureDate",
+            json!({"field": field, "date": parsed.to_string()}),
+        ));
     }
     Ok(parsed.to_string())
 }
@@ -630,7 +644,10 @@ fn normalize_symbol(raw: &str) -> Result<String> {
         .join(" ")
         .to_ascii_uppercase();
     if sym.is_empty() || sym.chars().any(char::is_control) {
-        return Err(format!("无效的持仓代码 symbol：{raw}"));
+        return Err(i18n_err(
+            "error.portfolioInvalidSymbol",
+            json!({"value": raw}),
+        ));
     }
     Ok(sym)
 }
@@ -692,7 +709,10 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
     for entry in input.cash_balances {
         let currency = entry.currency.to_ascii_uppercase();
         if !entry.amount.is_finite() {
-            return Err(format!("现金余额 {currency} 包含非有限数值"));
+            return Err(i18n_err(
+                "error.portfolioInvalidCash",
+                json!({"currency": currency}),
+            ));
         }
         let base_equivalent = finite_opt(entry.base_equivalent, "cashBalances.baseEquivalent")?
             .or_else(|| (currency == base_currency).then_some(entry.amount));
@@ -740,7 +760,10 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
     let mut seen_keys = BTreeSet::new();
     for pos in input.positions {
         if !pos.quantity.is_finite() {
-            return Err(format!("{} 的持仓数量 quantity 非法", pos.symbol));
+            return Err(i18n_err(
+                "error.portfolioInvalidQuantity",
+                json!({"symbol": pos.symbol}),
+            ));
         }
         if pos.quantity.abs() < QTY_EPSILON {
             continue;
@@ -759,8 +782,9 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
         let expiry = match trim_opt(pos.expiry.as_deref()) {
             Some(e) => {
                 let prefix = e.get(..10).unwrap_or(e);
-                let parsed = NaiveDate::parse_from_str(prefix, "%Y-%m-%d")
-                    .map_err(|_| format!("{symbol} 的期权到期日 expiry 应为 YYYY-MM-DD"))?;
+                let parsed = NaiveDate::parse_from_str(prefix, "%Y-%m-%d").map_err(|_| {
+                    i18n_err("error.portfolioInvalidExpiry", json!({"symbol": symbol}))
+                })?;
                 Some(parsed.to_string())
             }
             None => None,
@@ -769,8 +793,9 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
         if pos.asset_class != AssetClass::Option
             && (expiry.is_some() || strike.is_some() || pos.put_call.is_some())
         {
-            return Err(format!(
-                "{symbol} 提供了期权字段（expiry/strike/putCall），请将 assetClass 设为 option"
+            return Err(i18n_err(
+                "error.portfolioOptionClassRequired",
+                json!({"symbol": symbol}),
             ));
         }
 
@@ -782,7 +807,10 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
             pos.put_call,
         );
         if !seen_keys.insert(position_key.clone()) {
-            return Err(format!("同批次包含重复持仓记录：{symbol} ({position_key})"));
+            return Err(i18n_err(
+                "error.portfolioDuplicatePosition",
+                json!({"symbol": symbol, "key": position_key}),
+            ));
         }
 
         let avg_cost = finite_opt(pos.avg_cost, "positions.avgCost")?;
@@ -1095,7 +1123,12 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
             })
             .collect(),
     };
-    serde_json::to_value(receipt).map_err(|e| format!("Failed to serialize portfolio receipt: {e}"))
+    serde_json::to_value(receipt).map_err(|e| {
+        i18n_err(
+            "error.portfolioSerializeFailed",
+            json!({"detail": e.to_string()}),
+        )
+    })
 }
 
 pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
@@ -1768,6 +1801,26 @@ mod tests {
         let required = schema["required"].as_array().unwrap();
         assert!(required.iter().any(|v| v == "broker"));
         assert!(required.iter().any(|v| v == "positions"));
+
+        // Validation errors emit localized keys/payloads rather than raw language-specific text.
+        let bad_date = sync_batch(
+            &w,
+            json!({"broker": "ibkr", "asOf": "2026-02-30", "positions": []}),
+            "codex",
+        )
+        .unwrap_err();
+        let bad_date_json: Value = serde_json::from_str(&bad_date).unwrap();
+        assert_eq!(bad_date_json["key"], "error.portfolioInvalidDate");
+        assert_eq!(bad_date_json["params"]["field"], "asOf");
+        assert_eq!(bad_date_json["params"]["value"], "2026-02-30");
+
+        let bad_account = sync_batch(
+            &w,
+            json!({"broker": "ibkr", "accountId": "Bearer secret", "positions": []}),
+            "codex",
+        )
+        .unwrap_err();
+        assert_eq!(bad_account, "error.portfolioInvalidAccountId");
     }
 
     #[test]

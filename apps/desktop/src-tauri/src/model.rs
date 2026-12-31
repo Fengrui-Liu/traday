@@ -97,22 +97,26 @@ pub struct ImageAttachment {
     pub name: Option<String>,
 }
 
+fn i18n_err(key: &str, params: Value) -> String {
+    json!({"key": key, "params": params}).to_string()
+}
+
 /// Validates standard RFC 4648 base64 (no whitespace) and returns decoded bytes
 /// bounded to `MAX_IMAGE_BYTES`.
 fn decode_base64_image(raw: &str) -> Result<Vec<u8>> {
     if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err("Invalid base64 image payload".into());
+        return Err("error.imageInvalidBase64".into());
     }
     let max_encoded = MAX_IMAGE_BYTES.div_ceil(3) * 4;
     if raw.len() > max_encoded {
-        return Err("Each image must be 5 MB or smaller".into());
+        return Err("error.imageTooLarge".into());
     }
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let decoded = STANDARD
         .decode(raw)
-        .map_err(|_| "Invalid base64 image payload".to_owned())?;
+        .map_err(|_| "error.imageInvalidBase64".to_owned())?;
     if decoded.is_empty() || decoded.len() > MAX_IMAGE_BYTES {
-        return Err("Each image must be 5 MB or smaller".into());
+        return Err("error.imageTooLarge".into());
     }
     Ok(decoded)
 }
@@ -141,8 +145,9 @@ pub(crate) fn preview_ready_reply(locale: &str) -> &'static str {
 
 pub(crate) fn validate_images(images: &[ImageAttachment]) -> Result<()> {
     if images.len() > MAX_IMAGE_ATTACHMENTS {
-        return Err(format!(
-            "Up to {MAX_IMAGE_ATTACHMENTS} images allowed per turn"
+        return Err(i18n_err(
+            "error.imageTooMany",
+            json!({"max": MAX_IMAGE_ATTACHMENTS}),
         ));
     }
     let mut total_bytes: usize = 0;
@@ -151,15 +156,15 @@ pub(crate) fn validate_images(images: &[ImageAttachment]) -> Result<()> {
             img.mime_type.as_str(),
             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
         ) {
-            return Err("Only PNG, JPEG, WebP, or GIF images are supported".into());
+            return Err("error.imageUnsupportedType".into());
         }
         let decoded = decode_base64_image(&img.data)?;
         if !image_magic_matches(&img.mime_type, &decoded) {
-            return Err("Image MIME type does not match file header".into());
+            return Err("error.imageMimeMismatch".into());
         }
         total_bytes = total_bytes.saturating_add(decoded.len());
         if total_bytes > MAX_TOTAL_IMAGE_BYTES {
-            return Err("Total attached image size cannot exceed 12 MB".into());
+            return Err("error.imageTotalTooLarge".into());
         }
     }
     Ok(())
@@ -348,20 +353,25 @@ fn input(req: &Request) -> String {
 
 pub async fn test_cli(provider: Provider) -> Result<Value> {
     let (label, exe) = match provider {
-        Provider::Codex => (
-            provider.cli_label().unwrap(),
-            codex::executable().ok_or("Codex CLI not found. Install it and try again.")?,
-        ),
-        Provider::Claude => (
-            provider.cli_label().unwrap(),
-            claude::executable().ok_or("Claude Code CLI not found. Install it and try again.")?,
-        ),
-        Provider::Antigravity => (
-            provider.cli_label().unwrap(),
-            antigravity::executable()
-                .ok_or("Antigravity CLI (agy) not found. Install it and try again.")?,
-        ),
-        Provider::Http => return Err("Unsupported CLI provider".into()),
+        Provider::Codex => {
+            let label = provider.cli_label().unwrap();
+            let exe = codex::executable()
+                .ok_or_else(|| i18n_err("error.cliNotFound", json!({"cli": label})))?;
+            (label, exe)
+        }
+        Provider::Claude => {
+            let label = provider.cli_label().unwrap();
+            let exe = claude::executable()
+                .ok_or_else(|| i18n_err("error.cliNotFound", json!({"cli": label})))?;
+            (label, exe)
+        }
+        Provider::Antigravity => {
+            let label = provider.cli_label().unwrap();
+            let exe = antigravity::executable()
+                .ok_or_else(|| i18n_err("error.cliNotFound", json!({"cli": label})))?;
+            (label, exe)
+        }
+        Provider::Http => return Err("error.unsupportedCliProvider".into()),
     };
     let mut command = Command::new(&exe);
     cli::remove_app_credentials(&mut command);
@@ -376,12 +386,10 @@ pub async fn test_cli(provider: Provider) -> Result<Value> {
             .output(),
     )
     .await
-    .map_err(|_| format!("Timed out probing {label}; verify it runs cleanly in a terminal."))?
-    .map_err(|_| format!("Failed to start {label}; check installation and permissions."))?;
+    .map_err(|_| i18n_err("error.cliProbeTimeout", json!({"cli": label})))?
+    .map_err(|_| i18n_err("error.cliProbeFailed", json!({"cli": label})))?;
     if !output.status.success() {
-        return Err(format!(
-            "{label} was found, but its version check failed. Update or inspect it in a terminal."
-        ));
+        return Err(i18n_err("error.cliVersionFailed", json!({"cli": label})));
     }
     let version = String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -573,7 +581,7 @@ pub async fn reply(
             .as_ref()
             .is_some_and(|v| v.to_string().len() > 80_000)
     {
-        return Err("Turn payload is too large; narrow the quoted scope and try again".into());
+        return Err("error.turnPayloadTooLarge".into());
     }
     validate_images(&req.images)?;
     let mut tools = AgentTools::new(sources, req)?;
@@ -589,7 +597,7 @@ pub async fn reply(
             let codex_chat = match chat {
                 Some(ChatSession::Codex(c)) => Some(c),
                 None => None,
-                Some(ChatSession::Cli(_)) => return Err("Session type mismatch".into()),
+                Some(ChatSession::Cli(_)) => return Err("error.sessionMismatch".into()),
             };
             codex::reply(
                 public_data,
@@ -607,7 +615,7 @@ pub async fn reply(
             let claude_chat = match chat {
                 Some(ChatSession::Cli(c)) if c.provider() == Provider::Claude => Some(c),
                 None => None,
-                Some(_) => return Err("Session type mismatch".into()),
+                Some(_) => return Err("error.sessionMismatch".into()),
             };
             claude::reply(
                 &system,
@@ -624,7 +632,7 @@ pub async fn reply(
             let agy_chat = match chat {
                 Some(ChatSession::Cli(c)) if c.provider() == Provider::Antigravity => Some(c),
                 None => None,
-                Some(_) => return Err("Session type mismatch".into()),
+                Some(_) => return Err("error.sessionMismatch".into()),
             };
             antigravity::reply(
                 &system,
@@ -643,7 +651,7 @@ pub async fn reply(
             // so long active analyses or multi-tool turns are never cut off by a wall-clock cap.
             tokio::select! {
                 _=stop.changed()=>return Err("Stopped".into()),
-                r=async {req.endpoint.as_ref().ok_or("Re-verify your compatible API in Settings")?.complete(&system,&prompt,&mut tools).await}=>r?
+                r=async {req.endpoint.as_ref().ok_or("error.changed")?.complete(&system,&prompt,&mut tools).await}=>r?
             }
         }
     };
@@ -653,7 +661,7 @@ pub async fn reply(
     response["text"] = json!(text);
     tools.check()?;
     if !response.is_object() {
-        return Err("Model did not return a valid response object".into());
+        return Err("error.modelInvalidResponse".into());
     }
     let plan = tools.builder.plan.unwrap_or(Value::Null);
     response["plan"] = plan.clone();
@@ -673,7 +681,7 @@ pub async fn reply(
         || plan["op"] == "edit"
             && (response["action"] != "patch" || response["library"] != "dashboard")
     {
-        return Err("Model response does not match the pending dashboard plan".into());
+        return Err("error.modelPlanMismatch".into());
     }
     // UI checks the final OpenUI AST against actual tool use, never a model-supplied list.
     response["method"] = json!(tools.method);

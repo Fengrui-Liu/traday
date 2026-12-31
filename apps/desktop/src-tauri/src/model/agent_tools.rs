@@ -353,7 +353,7 @@ impl<'a> AgentTools<'a> {
             "read_news" => self.request.news.read(args),
             "save_company_financials" => {
                 if !self.table_enabled("company_financials") {
-                    Err("Company financials warehouse is disabled".into())
+                    Err("error.financialsDisabled".into())
                 } else {
                     crate::financials::save_batch(
                         &self.sources.warehouse,
@@ -368,7 +368,7 @@ impl<'a> AgentTools<'a> {
             }
             "sync_portfolio" => {
                 if !self.table_enabled("portfolio_holdings") {
-                    Err("Portfolio warehouse is disabled".into())
+                    Err("error.portfolioDisabled".into())
                 } else {
                     crate::portfolio::sync_batch(
                         &self.sources.warehouse,
