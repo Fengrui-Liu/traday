@@ -139,12 +139,23 @@ describe("bilingual i18n dictionary and locale switching", () => {
         ],
       },
     })
+    const presentValidationPayload = JSON.stringify({
+      key: "error.presentValidationFailed",
+      params: { detail: "Unknown component HtmlView" },
+    })
     syncAppLocale("en")
     expect(localizeIpcMessage(multiWarn)).toBe(
       "Finnhub rate limit reached; kept already-fetched items; Yahoo macro news feed is temporarily unavailable (feed response exceeds the 2 MB limit)",
     )
     expect(localizeIpcMessage(toolValidationPayload)).toBe(
       "Invalid tool arguments: missing required field positions; /positions/0/market is not an allowed value; arguments has an invalid type",
+    )
+    expect(localizeIpcMessage("error.toolResultTooLarge")).toBe("Result too large; narrow the query scope.")
+    expect(localizeIpcMessage("error.toolPendingAction")).toBe(
+      "Another pending action is already awaiting confirmation in this turn.",
+    )
+    expect(localizeIpcMessage(presentValidationPayload)).toBe(
+      "OpenUI validation failed: Unknown component HtmlView",
     )
     syncAppLocale("zh-CN")
     expect(localizeIpcMessage(multiWarn)).toBe(
@@ -153,5 +164,8 @@ describe("bilingual i18n dictionary and locale switching", () => {
     expect(localizeIpcMessage(toolValidationPayload)).toBe(
       "工具参数校验失败：缺少必填字段 positions；/positions/0/market 不在允许的枚举值范围内；请求参数 字段类型无效",
     )
+    expect(localizeIpcMessage("error.toolResultTooLarge")).toBe("返回结果过大，请缩小查询范围")
+    expect(localizeIpcMessage("error.toolPendingAction")).toBe("本轮已有待确认的操作，请先完成确认后再继续")
+    expect(localizeIpcMessage(presentValidationPayload)).toBe("OpenUI 校验失败：Unknown component HtmlView")
   })
 })

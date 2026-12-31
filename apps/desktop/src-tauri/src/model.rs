@@ -79,7 +79,10 @@ impl std::str::FromStr for Provider {
             "claude" => Ok(Self::Claude),
             "antigravity" => Ok(Self::Antigravity),
             "http" => Ok(Self::Http),
-            other => Err(format!("Unsupported provider: {other}")),
+            other => Err(i18n_err(
+                "error.unsupportedProvider",
+                json!({"provider": other}),
+            )),
         }
     }
 }

@@ -324,11 +324,11 @@ impl<'a> AgentTools<'a> {
                 "title": args["title"]
             });
             self.emit_tool_start(&tool_id, name, &summary);
-            let outcome = self.validate_presentation(&args)?;
+            let (outcome, ui_error_receipt) = self.validate_presentation(&args)?;
             let receipt = if outcome.success {
                 json!({"title": args["title"], "pending": true})
             } else {
-                outcome.data.clone()
+                ui_error_receipt.unwrap_or_else(|| outcome.data.clone())
             };
             self.emit_tool_result(&tool_id, &receipt, !outcome.success);
             return Ok(outcome);
@@ -416,10 +416,7 @@ impl<'a> AgentTools<'a> {
                 }),
             "request_connection" if self.sources.access(self.request.epoch)? => {
                 if self.builder.plan.is_some() {
-                    Err(
-                        "Another pending action is already awaiting confirmation in this turn"
-                            .into(),
-                    )
+                    Err("error.toolPendingAction".into())
                 } else {
                     crate::sources::Endpoint::proposal(args, &self.request.question).map(|plan| {
                         self.builder.plan = Some(plan);
@@ -472,7 +469,7 @@ impl<'a> AgentTools<'a> {
             failure => {
                 let raw = failure
                     .err()
-                    .unwrap_or_else(|| "Result too large; narrow the query scope".into());
+                    .unwrap_or_else(|| "error.toolResultTooLarge".into());
                 let (model_error, receipt) = self.format_tool_error(&raw);
                 (
                     Outcome {
@@ -535,14 +532,17 @@ impl<'a> AgentTools<'a> {
         (model_error, receipt)
     }
 
-    fn validate_presentation(&mut self, args: &Value) -> Result<Outcome> {
+    fn validate_presentation(&mut self, args: &Value) -> Result<(Outcome, Option<Value>)> {
         let parsed: PresentArgs = match crate::tools::parse_validated(args.clone()) {
             Ok(v) => v,
             Err(error) => {
-                return Ok(Outcome {
-                    success: false,
-                    data: json!({"error": error}),
-                });
+                return Ok((
+                    Outcome {
+                        success: false,
+                        data: json!({"error": error}),
+                    },
+                    Some(json!({"error": error})),
+                ));
             }
         };
         let action = parsed.action.as_str();
@@ -550,32 +550,44 @@ impl<'a> AgentTools<'a> {
         let title = parsed.title.trim();
         let source = parsed.source.trim();
         if title.is_empty() || source.is_empty() {
-            return Ok(Outcome {
-                success: false,
-                data: json!({"error":"`title` and `source` cannot be blank"}),
-            });
+            return Ok((
+                Outcome {
+                    success: false,
+                    data: json!({"error":"`title` and `source` cannot be blank"}),
+                },
+                Some(json!({"error": "error.presentBlankFields"})),
+            ));
         }
         if let Some(plan) = &self.builder.plan {
             match plan["op"].as_str() {
                 Some("create") if action != "preview" || library != "dashboard" => {
-                    return Ok(Outcome {
-                        success: false,
-                        data: json!({"error":"After calling `create_dashboard`, call `traday_present` with action='preview' and library='dashboard'"}),
-                    });
+                    return Ok((
+                        Outcome {
+                            success: false,
+                            data: json!({"error":"After calling `create_dashboard`, call `traday_present` with action='preview' and library='dashboard'"}),
+                        },
+                        Some(json!({"error": "error.presentNeedPreview"})),
+                    ));
                 }
                 Some("edit") if action != "patch" || library != "dashboard" => {
-                    return Ok(Outcome {
-                        success: false,
-                        data: json!({"error":"After calling `edit_dashboard`, call `traday_present` with action='patch' and library='dashboard'"}),
-                    });
+                    return Ok((
+                        Outcome {
+                            success: false,
+                            data: json!({"error":"After calling `edit_dashboard`, call `traday_present` with action='patch' and library='dashboard'"}),
+                        },
+                        Some(json!({"error": "error.presentNeedPatch"})),
+                    ));
                 }
                 _ => {}
             }
         } else if action == "patch" {
-            return Ok(Outcome {
-                success: false,
-                data: json!({"error":"Call `read_dashboard` and `edit_dashboard` before using action='patch'"}),
-            });
+            return Ok((
+                Outcome {
+                    success: false,
+                    data: json!({"error":"Call `read_dashboard` and `edit_dashboard` before using action='patch'"}),
+                },
+                Some(json!({"error": "error.presentNeedReadAndEdit"})),
+            ));
         }
 
         let mut base: Option<&str> = None;
@@ -648,24 +660,40 @@ impl<'a> AgentTools<'a> {
         let queries = match validation {
             Ok(qs) => qs,
             Err(diag) => {
-                return Ok(Outcome {
-                    success: false,
-                    data: json!({
-                        "error": format!("OpenUI validation failed; fix source and call `traday_present` again: {diag}")
-                    }),
-                });
+                let ui_err = json!({
+                    "key": "error.presentValidationFailed",
+                    "params": {"detail": diag}
+                })
+                .to_string();
+                return Ok((
+                    Outcome {
+                        success: false,
+                        data: json!({
+                            "error": format!("OpenUI validation failed; fix source and call `traday_present` again: {diag}")
+                        }),
+                    },
+                    Some(json!({"error": ui_err})),
+                ));
             }
         };
         if let Some(unqueried) = queries
             .iter()
             .find(|q| !self.queried.contains(*q) && !existing_queries.contains(*q))
         {
-            return Ok(Outcome {
-                success: false,
-                data: json!({
-                    "error": format!("OpenUI references data tool `{unqueried}` that has not been queried in this turn; call `{unqueried}` first then call `traday_present` again")
-                }),
-            });
+            let ui_err = json!({
+                "key": "error.presentUnqueriedTool",
+                "params": {"tool": unqueried}
+            })
+            .to_string();
+            return Ok((
+                Outcome {
+                    success: false,
+                    data: json!({
+                        "error": format!("OpenUI references data tool `{unqueried}` that has not been queried in this turn; call `{unqueried}` first then call `traday_present` again")
+                    }),
+                },
+                Some(json!({"error": ui_err})),
+            ));
         }
         self.presentation = Some(json!({
             "action": action,
@@ -673,10 +701,13 @@ impl<'a> AgentTools<'a> {
             "title": title,
             "source": source
         }));
-        Ok(Outcome {
-            success: true,
-            data: json!({"pending": true, "saved": false}),
-        })
+        Ok((
+            Outcome {
+                success: true,
+                data: json!({"pending": true, "saved": false}),
+            },
+            None,
+        ))
     }
 }
 
@@ -850,5 +881,57 @@ mod tests {
             assert!(fh_model.contains("Do not retry Finnhub tools"));
             assert_eq!(fh_receipt, json!({"error": "finnhub.missingKey"}));
         }
+    }
+
+    #[tokio::test]
+    async fn host_tool_errors_and_present_failures_emit_localized_receipt_keys() {
+        let sources = Sources::new(true);
+        let req = sample_request();
+        let emitted = Mutex::new(Vec::<Value>::new());
+        let emit_fn = |event: Value| {
+            emitted.lock().unwrap().push(event);
+        };
+        let mut tools = AgentTools::new(&sources, &req).unwrap();
+        tools.emit = &emit_fn;
+        tools.builder.plan = Some(json!({"op": "create"}));
+
+        let pending = tools
+            .call(
+                "call-req-1",
+                "request_connection",
+                json!({"url": "https://example.org/data.json", "name": "Demo"}),
+            )
+            .await
+            .unwrap();
+        assert!(!pending.success);
+        assert_eq!(pending.data["error"], "error.toolPendingAction");
+
+        let present = tools
+            .call(
+                "call-present-1",
+                "traday_present",
+                json!({
+                    "action": "preview",
+                    "library": "intelligent-ui",
+                    "title": "Draft",
+                    "source": "root = Col([Text(\"hi\")])"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!present.success);
+        assert!(present.data["error"]
+            .as_str()
+            .unwrap()
+            .contains("create_dashboard"));
+
+        let events = emitted.lock().unwrap();
+        let results: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["type"] == "TOOL_CALL_RESULT")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["error"], "error.toolPendingAction");
+        assert_eq!(results[1]["error"], "error.presentNeedPreview");
     }
 }

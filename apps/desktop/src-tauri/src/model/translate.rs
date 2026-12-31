@@ -100,9 +100,9 @@ impl Translator {
                 prompt: &prompt,
                 schema: output_schema,
                 timeout: Duration::from_secs(90),
-                timeout_msg: "AI news translation timed out",
-                invalid_msg: "AI returned an invalid translation payload",
-                missing_endpoint_msg: "Re-verify your compatible API in Settings",
+                timeout_msg: "error.translateTimeout",
+                invalid_msg: "error.translateInvalid",
+                missing_endpoint_msg: "error.reverifyApiSettings",
             },
             || Ok(()),
         )
