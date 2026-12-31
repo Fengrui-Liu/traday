@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import { Button, Card, CardHeader } from "@openuidev/react-ui"
 import { ChatContext, type PortfolioPlanReview } from "../chatContext"
 import { formatSignedPct, type JournalDayReview } from "../../journal"
+import { localizeIpcMessage } from "../../../lib/ipc/invoke"
 
 export function JournalDayProposalResult({ value }: { value: JournalDayReview }) {
   const { t } = useTranslation()
@@ -89,7 +90,7 @@ export function PortfolioPlanProposalResult({ value }: { value: PortfolioPlanRev
         finish(t("artifact.planSavedVersion", { rev: saved.revision }))
       })
     } catch (e) {
-      setError(String(e))
+      setError(typeof e === "string" ? localizeIpcMessage(e) : String(e))
     } finally {
       setSaving(false)
     }
@@ -191,7 +192,7 @@ export function PortfolioPlanProposalResult({ value }: { value: PortfolioPlanRev
 
       {value.policyViolations.length > 0 && (
         <div className="pp-violations" role="status">
-          {value.policyViolations.join(" · ")}
+          {value.policyViolations.map(localizeIpcMessage).join(" · ")}
         </div>
       )}
 

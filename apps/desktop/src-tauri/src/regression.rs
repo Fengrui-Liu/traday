@@ -735,8 +735,9 @@ async fn live_composable_primitives_suite() {
                     ),
                 );
             }
-            let saved_plan =
-                portfolio::save_portfolio_plan(&sources.warehouse, &db, plan_prop.clone()).unwrap();
+            let saved_plan = portfolio::save_portfolio_plan(&sources, &db, plan_prop.clone())
+                .await
+                .unwrap();
             let diff = sources
                 .run(
                     Caller::Dashboard,
@@ -959,8 +960,9 @@ async fn live_composable_primitives_suite() {
             let mut mutated = profile.clone();
             mutated.constraints.as_mut().unwrap().min_cash_weight_pct = Some(15.0);
             db.change_method(mutated, false).unwrap();
-            let err =
-                portfolio::save_portfolio_plan(&sources.warehouse, &db, old_prop).unwrap_err();
+            let err = portfolio::save_portfolio_plan(&sources, &db, old_prop)
+                .await
+                .unwrap_err();
             stale_blocked = err == "error.portfolioContextStale";
             stale_msg = err;
         }

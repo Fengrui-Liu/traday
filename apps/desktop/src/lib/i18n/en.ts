@@ -301,6 +301,27 @@ export const en: Record<keyof TranslationDict, string> = {
   "error.portfolioPlanMissingHoldings":
     "Portfolio plan must cover every active holding (set exits explicitly to 0%); missing: {{symbols}}.",
   "error.portfolioStrictPolicyViolation": "Strict policy violation(s) cannot be waived: {{violations}}.",
+  "error.policyViolation.minCash": "Target cash weight {{actual}}% is below minimum {{min}}%",
+  "error.policyViolation.minPositionWeight": "{{symbol}} target weight {{actual}}% is below minimum {{min}}%",
+  "error.policyViolation.maxPositionWeight": "{{symbol}} target weight {{actual}}% exceeds maximum {{max}}%",
+  "error.policyViolation.maxHoldings": "Holdings count {{actual}} exceeds maximum {{max}}",
+  "error.policyViolation.maxNewPositions": "New positions {{actual}} exceeds maximum {{max}}",
+  "error.policyViolation.maxAdjustedPositions":
+    "Adjusted existing positions (including exits) {{actual}} exceeds maximum {{max}}",
+  "error.policyViolation.maxTurnover": "One-way turnover {{actual}}% exceeds maximum {{max}}%",
+  "error.policyViolation.maxWeightDelta":
+    "Largest single-stock weight change {{actual}}pp exceeds maximum {{max}}pp",
+  "error.policyViolation.groupWeight":
+    "[{{label}}] {{filterKey}}={{filterValue}} weight {{actual}}% violates {{bound}}",
+  "error.policyViolation.groupCount":
+    "[{{label}}] {{filterKey}}={{filterValue}} count {{actual}} violates {{bound}}",
+  "error.policyViolation.groupMetadataMissing":
+    "[{{label}}] cannot verify {{filterKey}}={{filterValue}} because {{filterKey}} metadata is unavailable for: {{symbols}}",
+  "error.policyViolation.portfolioMetric": "[{{label}}] {{metric}} {{actual}}% violates {{bound}}",
+  "error.policyViolation.portfolioMetricUnavailable":
+    "[{{label}}] {{metric}} is unavailable (insufficient EWMA data to verify {{bound}})",
+  "error.policyViolation.researchClaimMissing":
+    "[{{label}}] {{symbol}} is missing required research claim ({{claimKind}})",
   "error.portfolioSerialize": "Could not serialize portfolio plan.",
   "error.journalChanged": "This journal record changed. Refresh and try again.",
   "error.journalDb": "Could not access local investment journal. Please retry.",

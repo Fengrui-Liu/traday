@@ -179,39 +179,153 @@ pub(crate) fn validate_rebalance_current(current: &CurrentWeights) -> Result<()>
     Ok(())
 }
 
-fn holding_attributes(
+fn merge_holding_attr(entry: &mut BTreeMap<String, String>, key: &str, value: String) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let replace = match entry.get(key) {
+        None => true,
+        Some(existing) if existing.trim().is_empty() => true,
+        Some(existing) if key == "market" && existing.eq_ignore_ascii_case("OTHER") => {
+            !trimmed.eq_ignore_ascii_case("OTHER")
+        }
+        _ => false,
+    };
+    if replace {
+        entry.insert(key.into(), trimmed.to_owned());
+    }
+}
+
+fn resolve_symbol_attributes<'a>(
     warehouse: &Warehouse,
     broker: Option<Broker>,
     account_id: Option<&str>,
+    target_symbols: impl IntoIterator<Item = &'a str>,
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
     let broker_filter = broker.map(enum_str);
     let account_filter = trim_opt(account_id).map(str::to_owned);
-    warehouse.with(|db| {
-        let mut stmt = db.prepare(
-            "SELECT symbol, market, asset_class, currency
-             FROM _portfolio_holdings
-             WHERE (?1 IS NULL OR broker = ?1)
-               AND (?2 IS NULL OR account_id = ?2)",
-        )?;
-        let rows = stmt.query_map(params![broker_filter, account_filter], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
+    let targets: BTreeSet<String> = target_symbols
+        .into_iter()
+        .map(crate::sources::Sources::canonical_symbol)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = warehouse.with(|db| {
         let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        for row in rows {
-            let (sym, market, asset_class, currency) = row?;
-            let canonical = crate::sources::Sources::canonical_symbol(&sym);
-            let entry = out.entry(canonical).or_default();
-            entry.insert("market".into(), market);
-            entry.insert("asset_class".into(), asset_class);
-            entry.insert("currency".into(), currency);
+        let mut load =
+            |b: Option<&str>, a: Option<&str>, only_targets: bool| -> rusqlite::Result<()> {
+                let mut stmt = db.prepare(
+                    "SELECT symbol, market, asset_class, currency
+                 FROM _portfolio_holdings
+                 WHERE (?1 IS NULL OR broker = ?1)
+                   AND (?2 IS NULL OR account_id = ?2)
+                 ORDER BY as_of DESC",
+                )?;
+                let rows = stmt.query_map(params![b, a], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (sym, market, asset_class, currency) = row?;
+                    let canonical = crate::sources::Sources::canonical_symbol(&sym);
+                    if only_targets && !targets.contains(&canonical) {
+                        continue;
+                    }
+                    let entry = out.entry(canonical).or_default();
+                    merge_holding_attr(entry, "market", market);
+                    merge_holding_attr(entry, "asset_class", asset_class);
+                    merge_holding_attr(entry, "currency", currency);
+                }
+                Ok(())
+            };
+        load(broker_filter.as_deref(), account_filter.as_deref(), false)?;
+        if broker_filter.is_some() || account_filter.is_some() {
+            load(None, None, true)?;
         }
         Ok(out)
-    })
+    })?;
+
+    for sym in targets {
+        let entry = out.entry(sym.clone()).or_default();
+        if let Some(inferred_market) = crate::sources::infer_symbol_market(&sym) {
+            merge_holding_attr(entry, "market", inferred_market.to_owned());
+        }
+        if let Some(inferred_currency) = crate::sources::infer_symbol_currency(&sym) {
+            merge_holding_attr(entry, "currency", inferred_currency.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn strict_violation_err(violations: &[String]) -> String {
+    let items: Vec<Value> = violations
+        .iter()
+        .map(|v| serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone())))
+        .collect();
+    i18n_err(
+        "error.portfolioStrictPolicyViolation",
+        json!({"violations": items}),
+    )
+}
+
+fn normalize_and_validate_allocations(
+    allocations: Vec<PlanAllocation>,
+    current: &CurrentWeights,
+) -> Result<Vec<PlanAllocation>> {
+    if allocations.len() > 100 {
+        return Err("error.portfolioConstraintInvalidWeights".into());
+    }
+    let mut normalized_allocs = Vec::with_capacity(allocations.len());
+    let mut target_syms = BTreeSet::new();
+    for mut alloc in allocations {
+        alloc.symbol = crate::sources::Sources::canonical_symbol(&alloc.symbol);
+        if alloc.symbol.is_empty()
+            || alloc.symbol.len() > 36
+            || !alloc.target_weight_pct.is_finite()
+            || !(0.0..=100.0).contains(&alloc.target_weight_pct)
+        {
+            return Err("error.portfolioConstraintInvalidWeights".into());
+        }
+        alloc.rationale = alloc.rationale.trim().to_owned();
+        if alloc.rationale.chars().count() > 600 {
+            return Err("error.portfolioConstraintInvalidWeights".into());
+        }
+        alloc.entry_id = alloc
+            .entry_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if alloc.entry_id.as_ref().is_some_and(|id| id.len() > 64)
+            || alloc.entry_revision.is_some_and(|rev| rev < 1)
+        {
+            return Err("error.portfolioConstraintInvalidWeights".into());
+        }
+        if !target_syms.insert(alloc.symbol.clone()) {
+            return Err(i18n_err(
+                "error.portfolioConstraintDuplicateSymbol",
+                json!({"symbol": alloc.symbol}),
+            ));
+        }
+        normalized_allocs.push(alloc);
+    }
+    let missing_held: Vec<String> = current
+        .weights
+        .iter()
+        .map(|p| crate::sources::Sources::canonical_symbol(&p.symbol))
+        .filter(|sym| !target_syms.contains(sym))
+        .collect();
+    if !missing_held.is_empty() {
+        return Err(i18n_err(
+            "error.portfolioPlanMissingHoldings",
+            json!({"symbols": missing_held.join(", ")}),
+        ));
+    }
+    Ok(normalized_allocs)
 }
 
 fn latest_journal_by_symbol(store: Option<&crate::store::Store>) -> BTreeMap<String, JournalEntry> {
@@ -251,6 +365,7 @@ pub(crate) struct TargetEvaluationOutcome {
 pub(crate) async fn evaluate_target_portfolio(
     sources: &crate::sources::Sources,
     epoch: u64,
+    store: Option<&crate::store::Store>,
     broker: Option<Broker>,
     account_id: Option<&str>,
     current_weights: &[PositionWeight],
@@ -258,12 +373,13 @@ pub(crate) async fn evaluate_target_portfolio(
     cash_target_weight_pct: f64,
     override_constraints: Option<PortfolioConstraints>,
 ) -> Result<TargetEvaluationOutcome> {
-    let policy_bundle = if let Some(store) = sources.store.as_ref() {
+    let active_store = store.or(sources.store.as_ref());
+    let policy_bundle = if let Some(store) = active_store {
         store.enabled_policy_bundle()?
     } else {
         Default::default()
     };
-    let saved_constraints = if let Some(store) = sources.store.as_ref() {
+    let saved_constraints = if let Some(store) = active_store {
         store.profile_constraints()?
     } else {
         None
@@ -325,9 +441,14 @@ pub(crate) async fn evaluate_target_portfolio(
         (!current_weights.is_empty()).then_some(current_weights),
         None,
     );
-    let symbol_attrs =
-        holding_attributes(&sources.warehouse, broker, account_id).unwrap_or_default();
-    let latest_journal = latest_journal_by_symbol(sources.store.as_ref());
+    let symbol_attrs = resolve_symbol_attributes(
+        &sources.warehouse,
+        broker,
+        account_id,
+        eval.rows.iter().map(|r| r.symbol.as_str()),
+    )
+    .unwrap_or_default();
+    let latest_journal = latest_journal_by_symbol(active_store);
     evaluate_policy_clauses(
         &policy_bundle.clauses,
         &mut eval,
@@ -690,34 +811,8 @@ pub async fn build_portfolio_plan_proposal(
     }
 
     // Hard invariant 2: Full coverage of all active non-zero holdings (exits must be explicit 0%)
-    let mut normalized_allocs = Vec::with_capacity(parsed.target_allocations.len());
-    let mut target_syms = BTreeSet::new();
-    for mut alloc in parsed.target_allocations {
-        alloc.symbol = crate::sources::Sources::canonical_symbol(&alloc.symbol);
-        if alloc.symbol.is_empty() {
-            return Err("error.portfolioConstraintInvalidWeights".into());
-        }
-        alloc.rationale = alloc.rationale.trim().to_owned();
-        if !target_syms.insert(alloc.symbol.clone()) {
-            return Err(i18n_err(
-                "error.portfolioConstraintDuplicateSymbol",
-                json!({"symbol": alloc.symbol}),
-            ));
-        }
-        normalized_allocs.push(alloc);
-    }
-    let missing_held: Vec<String> = current
-        .weights
-        .iter()
-        .map(|p| crate::sources::Sources::canonical_symbol(&p.symbol))
-        .filter(|sym| !target_syms.contains(sym))
-        .collect();
-    if !missing_held.is_empty() {
-        return Err(i18n_err(
-            "error.portfolioPlanMissingHoldings",
-            json!({"symbols": missing_held.join(", ")}),
-        ));
-    }
+    let normalized_allocs =
+        normalize_and_validate_allocations(parsed.target_allocations, &current)?;
 
     // Hard invariant 3: Evaluate all enabled profile constraints + PolicyClauses + EWMA risk
     let targets_tuples: Vec<(String, f64, String)> = normalized_allocs
@@ -727,6 +822,7 @@ pub async fn build_portfolio_plan_proposal(
     let outcome = evaluate_target_portfolio(
         sources,
         epoch,
+        sources.store.as_ref(),
         parsed.broker,
         parsed.account_id.as_deref(),
         &current.weights,
@@ -737,10 +833,7 @@ pub async fn build_portfolio_plan_proposal(
     .await?;
 
     if outcome.eval.mode == ConstraintMode::Strict && !outcome.eval.passed {
-        return Err(i18n_err(
-            "error.portfolioStrictPolicyViolation",
-            json!({"violations": outcome.eval.violations.join("; ")}),
-        ));
+        return Err(strict_violation_err(&outcome.eval.violations));
     }
 
     let scope = account_scope_key(parsed.broker, parsed.account_id.as_deref());
@@ -780,19 +873,37 @@ pub async fn build_portfolio_plan_proposal(
 }
 
 /// Persists a user-confirmed `PortfolioPlanProposal` as an immutable append-only revision in
-/// `_portfolio_plans` after re-verifying context freshness and non-waivable strict policies.
-pub fn save_portfolio_plan(
-    warehouse: &Warehouse,
+/// `_portfolio_plans` after re-validating every portfolio invariant from trusted host state:
+/// context fingerprint, weight closure (100%), active-holding coverage, and all enabled strict
+/// constraints and declarative `PolicyClause` rules. Caller-supplied policy/risk summaries are ignored.
+pub async fn save_portfolio_plan(
+    sources: &crate::sources::Sources,
     store: &crate::store::Store,
     proposal: PortfolioPlanProposal,
 ) -> Result<PortfolioPlan> {
     let title = proposal.title.trim().to_owned();
     let rationale = proposal.rationale.trim().to_owned();
-    if title.is_empty() || rationale.is_empty() {
+    if title.is_empty()
+        || rationale.is_empty()
+        || title.chars().count() > 80
+        || rationale.chars().count() > 1600
+    {
         return Err("error.portfolioPlanBlankFields".into());
     }
+    if !proposal.cash_target_weight_pct.is_finite()
+        || !(0.0..=100.0).contains(&proposal.cash_target_weight_pct)
+    {
+        return Err("error.portfolioConstraintInvalidWeights".into());
+    }
+    let current = current_position_weights(
+        &sources.warehouse,
+        proposal.broker,
+        proposal.account_id.as_deref(),
+    )?;
+    validate_rebalance_current(&current)?;
+
     let live_fp = portfolio_context_fingerprint(
-        warehouse,
+        &sources.warehouse,
         Some(store),
         proposal.broker,
         proposal.account_id.as_deref(),
@@ -800,32 +911,56 @@ pub fn save_portfolio_plan(
     if proposal.context_fingerprint.trim() != live_fp {
         return Err("error.portfolioContextStale".into());
     }
-    if proposal.policy_mode == ConstraintMode::Strict && !proposal.policy_passed {
-        return Err(i18n_err(
-            "error.portfolioStrictPolicyViolation",
-            json!({"violations": proposal.policy_violations.join("; ")}),
-        ));
+
+    let normalized_allocs = normalize_and_validate_allocations(proposal.allocations, &current)?;
+    let targets_tuples: Vec<(String, f64, String)> = normalized_allocs
+        .iter()
+        .map(|a| (a.symbol.clone(), a.target_weight_pct, a.rationale.clone()))
+        .collect();
+    let outcome = evaluate_target_portfolio(
+        sources,
+        sources.current_epoch(),
+        Some(store),
+        proposal.broker,
+        proposal.account_id.as_deref(),
+        &current.weights,
+        &targets_tuples,
+        proposal.cash_target_weight_pct,
+        None,
+    )
+    .await?;
+    if outcome.eval.mode == ConstraintMode::Strict && !outcome.eval.passed {
+        return Err(strict_violation_err(&outcome.eval.violations));
     }
 
     let scope = account_scope_key(proposal.broker, proposal.account_id.as_deref());
+    let base_as_of = current.latest_as_of.unwrap_or(outcome.as_of);
     let created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let cash_target = round2(proposal.cash_target_weight_pct);
+    let current_vol = outcome.risk.previous_annualized_volatility_pct;
+    let proposed_vol = outcome.risk.annualized_volatility_pct;
+    let vol_delta = outcome.risk.allocation_effect_pct_point;
+    let policy_mode = outcome.eval.mode;
+    let policy_passed = outcome.eval.passed;
+    let policy_violations = outcome.eval.violations;
+
     let alloc_json =
-        serde_json::to_string(&proposal.allocations).map_err(|_| "error.portfolioSerialize")?;
+        serde_json::to_string(&normalized_allocs).map_err(|_| "error.portfolioSerialize")?;
     let risk_json = serde_json::to_string(&json!({
-        "currentVolatilityPct": proposal.current_volatility_pct,
-        "proposedVolatilityPct": proposal.proposed_volatility_pct,
-        "volatilityDeltaPp": proposal.volatility_delta_pp,
-        "issues": proposal.risk_issues,
+        "currentVolatilityPct": current_vol,
+        "proposedVolatilityPct": proposed_vol,
+        "volatilityDeltaPp": vol_delta,
+        "issues": outcome.risk.issues,
     }))
     .map_err(|_| "error.portfolioSerialize")?;
     let eval_json = serde_json::to_string(&json!({
-        "mode": proposal.policy_mode,
-        "passed": proposal.policy_passed,
-        "violations": proposal.policy_violations,
+        "mode": policy_mode,
+        "passed": policy_passed,
+        "violations": policy_violations,
     }))
     .map_err(|_| "error.portfolioSerialize")?;
 
-    let (id, revision) = warehouse.with(|db| {
+    let (id, revision) = sources.warehouse.with(|db| {
         let tx = db.transaction()?;
         let latest: Option<(String, i64)> = tx
             .query_row(
@@ -851,9 +986,9 @@ pub fn save_portfolio_plan(
                 next_rev,
                 &scope,
                 &title,
-                &proposal.base_as_of,
+                &base_as_of,
                 &live_fp,
-                round2(proposal.cash_target_weight_pct),
+                cash_target,
                 &alloc_json,
                 &rationale,
                 &risk_json,
@@ -866,7 +1001,7 @@ pub fn save_portfolio_plan(
     })?;
 
     // Record provenance edges from the persisted plan to any cited journal entries.
-    for alloc in &proposal.allocations {
+    for alloc in &normalized_allocs {
         if let (Some(entry_id), Some(entry_rev)) = (alloc.entry_id.as_deref(), alloc.entry_revision)
         {
             let _ = store.create_entity_link(CreateEntityLinkInput {
@@ -887,17 +1022,17 @@ pub fn save_portfolio_plan(
         revision,
         account_scope: scope,
         title,
-        base_as_of: proposal.base_as_of,
+        base_as_of,
         context_fingerprint: live_fp,
-        cash_target_weight_pct: round2(proposal.cash_target_weight_pct),
-        allocations: proposal.allocations,
+        cash_target_weight_pct: cash_target,
+        allocations: normalized_allocs,
         rationale,
-        current_volatility_pct: proposal.current_volatility_pct,
-        proposed_volatility_pct: proposal.proposed_volatility_pct,
-        volatility_delta_pp: proposal.volatility_delta_pp,
-        policy_mode: proposal.policy_mode,
-        policy_passed: proposal.policy_passed,
-        policy_violations: proposal.policy_violations,
+        current_volatility_pct: current_vol,
+        proposed_volatility_pct: proposed_vol,
+        volatility_delta_pp: vol_delta,
+        policy_mode,
+        policy_passed,
+        policy_violations,
         status: "active".into(),
         created_at,
     })

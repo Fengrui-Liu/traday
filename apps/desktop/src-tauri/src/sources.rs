@@ -11,7 +11,7 @@ use crate::warehouse::Warehouse;
 use chrono::Utc;
 pub use feed::Endpoint;
 pub use mcp::McpInput;
-pub(crate) use prices::classify_market_symbol;
+pub(crate) use prices::{classify_market_symbol, infer_symbol_currency, infer_symbol_market};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -232,6 +232,9 @@ impl Sources {
     pub fn with_store(mut self, store: crate::store::Store) -> Self {
         self.store = Some(store);
         self
+    }
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.session.lock().unwrap().epoch
     }
     pub(crate) fn finnhub_configured(&self) -> bool {
         self.news

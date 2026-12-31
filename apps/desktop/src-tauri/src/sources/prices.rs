@@ -116,6 +116,136 @@ pub(crate) fn classify_market_symbol(raw: &str) -> Result<(String, MarketRoute)>
     Err("请提供有效的股票、指数或商品代码（示例：NVDA、^VIX、^GSPC、0700.HK、7203.JP、XAUUSD、CL.F）".into())
 }
 
+pub(crate) fn infer_symbol_market(symbol: &str) -> Option<&'static str> {
+    let s = symbol.trim().to_ascii_uppercase();
+    if s.is_empty() || s.len() > 20 || s.contains("..") {
+        return None;
+    }
+    if s == "^SPX" || is_yahoo_index(&s) {
+        return Some("US");
+    }
+    if STOOQ_INDICES.contains(&s.as_str()) {
+        return match s.as_str() {
+            "^HSI" => Some("HK"),
+            "^NKX" => Some("JP"),
+            "^SHC" => Some("CN"),
+            "^DAX" | "^UKX" | "^CAC" | "^SMI" | "^STOXX50E" => Some("EU"),
+            "^KOSPI" | "^TWSE" => Some("GLOBAL"),
+            _ => None,
+        };
+    }
+    if STOOQ_SPOT.contains(&s.as_str()) {
+        return Some("GLOBAL");
+    }
+    if let Some((base, suffix)) = s.split_once('.') {
+        if base.is_empty() || suffix.is_empty() || suffix.contains('.') {
+            return None;
+        }
+        if suffix == "US" && is_plain_us_ticker(base) {
+            return Some("US");
+        }
+        if matches!(suffix, "A" | "B" | "C" | "D")
+            && (1..=5).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return Some("US");
+        }
+        if suffix == "F"
+            && (1..=4).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return Some("GLOBAL");
+        }
+        let valid_ext_base = (1..=10).contains(&base.len())
+            && base.as_bytes()[0].is_ascii_alphanumeric()
+            && base.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            });
+        if !valid_ext_base {
+            return None;
+        }
+        return match suffix {
+            "HK" => Some("HK"),
+            "CN" | "SS" | "SZ" => Some("CN"),
+            "SG" => Some("SG"),
+            "JP" => Some("JP"),
+            "UK" | "DE" | "FR" | "NL" | "IT" | "ES" | "CH" | "SE" | "PL" | "HU" => Some("EU"),
+            "CA" | "AU" | "KR" | "TW" => Some("GLOBAL"),
+            _ => None,
+        };
+    }
+    is_plain_us_ticker(&s).then_some("US")
+}
+
+pub(crate) fn infer_symbol_currency(symbol: &str) -> Option<&'static str> {
+    let s = symbol.trim().to_ascii_uppercase();
+    if s.is_empty() || s.len() > 20 || s.contains("..") || s.starts_with('^') || s == "DX-Y.NYB" {
+        return None;
+    }
+    if STOOQ_SPOT.contains(&s.as_str()) {
+        return Some(match s.as_str() {
+            "USDJPY" | "EURJPY" => "JPY",
+            "USDCNY" => "CNY",
+            "USDCHF" => "CHF",
+            "USDCAD" => "CAD",
+            "EURGBP" => "GBP",
+            _ => "USD",
+        });
+    }
+    if let Some((base, suffix)) = s.split_once('.') {
+        if base.is_empty() || suffix.is_empty() || suffix.contains('.') {
+            return None;
+        }
+        if suffix == "US" && is_plain_us_ticker(base) {
+            return Some("USD");
+        }
+        if matches!(suffix, "A" | "B" | "C" | "D")
+            && (1..=5).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return Some("USD");
+        }
+        if suffix == "F"
+            && (1..=4).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return Some("USD");
+        }
+        let valid_ext_base = (1..=10).contains(&base.len())
+            && base.as_bytes()[0].is_ascii_alphanumeric()
+            && base.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            });
+        if !valid_ext_base {
+            return None;
+        }
+        return match suffix {
+            "HK" => Some("HKD"),
+            "CN" | "SS" | "SZ" => Some("CNY"),
+            "JP" => Some("JPY"),
+            "UK" => Some("GBP"),
+            "DE" | "FR" | "NL" | "IT" | "ES" => Some("EUR"),
+            "CH" => Some("CHF"),
+            "SE" => Some("SEK"),
+            "PL" => Some("PLN"),
+            "HU" => Some("HUF"),
+            "CA" => Some("CAD"),
+            "AU" => Some("AUD"),
+            "SG" => Some("SGD"),
+            "KR" => Some("KRW"),
+            "TW" => Some("TWD"),
+            _ => None,
+        };
+    }
+    is_plain_us_ticker(&s).then_some("USD")
+}
+
 pub(crate) fn symbol_currency(symbol: &str) -> &'static str {
     if symbol.starts_with('^') || symbol == "DX-Y.NYB" {
         return "";

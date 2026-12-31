@@ -1220,7 +1220,7 @@ async fn portfolio_plan_enforces_fingerprint_coverage_strict_policy_and_three_wa
     )
     .await
     .unwrap();
-    let plan1 = save_portfolio_plan(&sources.warehouse, &store, prop1).unwrap();
+    let plan1 = save_portfolio_plan(&sources, &store, prop1).await.unwrap();
     assert_eq!(plan1.revision, 1);
 
     // Revision 2 trims NVDA target from 30% back to 20% (same as current actual 20% -> target_delta=-10, allocation_gap=0!)
@@ -1248,9 +1248,41 @@ async fn portfolio_plan_enforces_fingerprint_coverage_strict_policy_and_three_wa
     assert_eq!(nvda_row.target_weight_pct, 20.0);
     assert_eq!(nvda_row.target_delta_pp, Some(-10.0));
     assert_eq!(nvda_row.allocation_gap_pp, 0.0);
-    let plan2 = save_portfolio_plan(&sources.warehouse, &store, prop2).unwrap();
+    let plan2 = save_portfolio_plan(&sources, &store, prop2.clone())
+        .await
+        .unwrap();
     assert_eq!(plan2.revision, 2);
     assert_eq!(plan2.id, plan1.id);
+
+    // Tampered persistence payloads (valid fingerprint, spoofed policy_mode/policy_passed)
+    // must be revalidated from trusted host state and rejected.
+    let mut tampered_strict = prop2.clone();
+    tampered_strict.cash_target_weight_pct = 5.0;
+    tampered_strict.allocations[0].target_weight_pct = 55.0;
+    tampered_strict.allocations[1].target_weight_pct = 40.0;
+    tampered_strict.policy_mode = ConstraintMode::None;
+    tampered_strict.policy_passed = true;
+    tampered_strict.policy_violations.clear();
+    let tampered_err = save_portfolio_plan(&sources, &store, tampered_strict)
+        .await
+        .unwrap_err();
+    assert!(tampered_err.contains("error.portfolioStrictPolicyViolation"));
+    assert!(tampered_err.contains("error.policyViolation.minCash"));
+
+    let mut tampered_sum = prop2.clone();
+    tampered_sum.cash_target_weight_pct = 15.0;
+    let sum_err = save_portfolio_plan(&sources, &store, tampered_sum)
+        .await
+        .unwrap_err();
+    assert!(sum_err.contains("error.portfolioConstraintSumNot100"));
+
+    let mut tampered_missing = prop2;
+    tampered_missing.allocations.retain(|a| a.symbol != "NVDA");
+    tampered_missing.cash_target_weight_pct = 60.0;
+    let missing_err = save_portfolio_plan(&sources, &store, tampered_missing)
+        .await
+        .unwrap_err();
+    assert!(missing_err.contains("error.portfolioPlanMissingHoldings"));
 
     // Dashboard tool portfolio_plan_diff returns the live 3-way diff (both explicit scope and default scope fallback)
     let diff_out = sources
@@ -1278,4 +1310,158 @@ async fn portfolio_plan_enforces_fingerprint_coverage_strict_policy_and_three_wa
     assert_eq!(default_diff["hasPlan"], true);
     assert_eq!(default_diff["accountScope"], "ibkr:U99");
     assert_eq!(default_diff["rows"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn group_caps_classify_unheld_symbols_and_fail_closed_when_unclassifiable() {
+    let wh = Warehouse::temporary();
+    let dir = wh.test_directory().to_owned();
+    let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U77",
+            "asOf": "2026-04-06",
+            "baseCurrency": "USD",
+            "netLiquidation": 100000.0,
+            "totalCash": 50000.0,
+            "positions": [
+                {"symbol": "NVDA", "market": "US", "assetClass": "equity", "currency": "USD", "quantity": 500.0, "marketValue": 50000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    // Add strict HK market cap <= 30%.
+    store
+        .change_method(
+            crate::methods::Method {
+                id: uuid::Uuid::new_v4().to_string(),
+                revision: 0,
+                kind: crate::methods::Kind::Profile,
+                title: "市场风控".into(),
+                body: "严格限制港股敞口".into(),
+                group: String::new(),
+                tags: vec![],
+                scope: String::new(),
+                quote: String::new(),
+                enabled: true,
+                constraints: None,
+                clauses: vec![crate::methods::PolicyClause {
+                    id: "hk-cap".into(),
+                    label: "HK market cap".into(),
+                    enforcement: ConstraintMode::Strict,
+                    scope: crate::methods::PolicyScope::Group,
+                    metric: crate::methods::PolicyMetric::GroupWeightPct,
+                    op: crate::methods::PolicyOp::Lte,
+                    threshold: Some(30.0),
+                    threshold_max: None,
+                    filter_key: Some(crate::methods::GroupFilterKey::Market),
+                    filter_value: Some("HK".into()),
+                    required_claim_kind: None,
+                }],
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+
+    let sources = Sources::with_warehouse(false, crate::sources::Config::default(), wh, &dir)
+        .unwrap()
+        .with_store(store.clone());
+    let fp = portfolio_context_fingerprint(
+        &sources.warehouse,
+        Some(&store),
+        Some(Broker::Ibkr),
+        Some("U77"),
+    )
+    .unwrap();
+
+    // Newly introduced unheld 0700.HK at 35% must be inferred as market=HK and rejected by the strict 30% cap.
+    let hk_err = build_portfolio_plan_proposal(
+        &sources,
+        0,
+        json!({
+            "title": "Add Tencent",
+            "broker": "ibkr",
+            "accountId": "U77",
+            "contextFingerprint": fp,
+            "cashTargetWeightPct": 15.0,
+            "targetAllocations": [
+                {"symbol": "NVDA", "targetWeightPct": 50.0, "rationale": "hold"},
+                {"symbol": "0700.HK", "targetWeightPct": 35.0, "rationale": "new hk"}
+            ],
+            "rationale": "Initiate Tencent above HK cap"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(hk_err.contains("error.portfolioStrictPolicyViolation"));
+    assert!(hk_err.contains("error.policyViolation.groupWeight"));
+
+    // Adding an asset_class cap on a newly proposed unheld symbol (QQQ) must fail closed because
+    // asset_class cannot be inferred safely without holding metadata.
+    store
+        .change_method(
+            crate::methods::Method {
+                id: uuid::Uuid::new_v4().to_string(),
+                revision: 0,
+                kind: crate::methods::Kind::Rule,
+                title: "ETF 上限".into(),
+                body: "严格限制 ETF 仓位".into(),
+                group: String::new(),
+                tags: vec![],
+                scope: String::new(),
+                quote: String::new(),
+                enabled: true,
+                constraints: None,
+                clauses: vec![crate::methods::PolicyClause {
+                    id: "etf-cap".into(),
+                    label: "ETF cap".into(),
+                    enforcement: ConstraintMode::Strict,
+                    scope: crate::methods::PolicyScope::Group,
+                    metric: crate::methods::PolicyMetric::GroupWeightPct,
+                    op: crate::methods::PolicyOp::Lte,
+                    threshold: Some(20.0),
+                    threshold_max: None,
+                    filter_key: Some(crate::methods::GroupFilterKey::AssetClass),
+                    filter_value: Some("etf".into()),
+                    required_claim_kind: None,
+                }],
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+    let fp2 = portfolio_context_fingerprint(
+        &sources.warehouse,
+        Some(&store),
+        Some(Broker::Ibkr),
+        Some("U77"),
+    )
+    .unwrap();
+    let missing_meta_err = build_portfolio_plan_proposal(
+        &sources,
+        0,
+        json!({
+            "title": "Add QQQ",
+            "broker": "ibkr",
+            "accountId": "U77",
+            "contextFingerprint": fp2,
+            "cashTargetWeightPct": 25.0,
+            "targetAllocations": [
+                {"symbol": "NVDA", "targetWeightPct": 50.0, "rationale": "hold"},
+                {"symbol": "QQQ", "targetWeightPct": 25.0, "rationale": "new etf"}
+            ],
+            "rationale": "Initiate unheld QQQ"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(missing_meta_err.contains("error.portfolioStrictPolicyViolation"));
+    assert!(missing_meta_err.contains("error.policyViolation.groupMetadataMissing"));
+    assert!(missing_meta_err.contains("QQQ"));
 }

@@ -284,6 +284,24 @@ export const zhCN = {
   "error.portfolioPlanMissingHoldings":
     "组合方案必须覆盖当前全部持仓（清仓请显式设为 0%），缺少：{{symbols}}。",
   "error.portfolioStrictPolicyViolation": "触发了严格限制策略，无法自动豁免或保存：{{violations}}。",
+  "error.policyViolation.minCash": "目标现金仓位 {{actual}}% 低于下限 {{min}}%",
+  "error.policyViolation.minPositionWeight": "{{symbol}} 目标仓位 {{actual}}% 低于下限 {{min}}%",
+  "error.policyViolation.maxPositionWeight": "{{symbol}} 目标仓位 {{actual}}% 超过上限 {{max}}%",
+  "error.policyViolation.maxHoldings": "持仓标的数量 {{actual}} 超过上限 {{max}}",
+  "error.policyViolation.maxNewPositions": "新建仓位数 {{actual}} 超过上限 {{max}}",
+  "error.policyViolation.maxAdjustedPositions": "调整现有持仓数（含清仓）{{actual}} 超过上限 {{max}}",
+  "error.policyViolation.maxTurnover": "单边换手率 {{actual}}% 超过上限 {{max}}%",
+  "error.policyViolation.maxWeightDelta": "最大单股权重变动 {{actual}}pp 超过上限 {{max}}pp",
+  "error.policyViolation.groupWeight":
+    "[{{label}}] {{filterKey}}={{filterValue}} 合计仓位 {{actual}}% 违反约束 {{bound}}",
+  "error.policyViolation.groupCount":
+    "[{{label}}] {{filterKey}}={{filterValue}} 标的数量 {{actual}} 违反约束 {{bound}}",
+  "error.policyViolation.groupMetadataMissing":
+    "[{{label}}] 无法校验 {{filterKey}}={{filterValue}}，以下标的缺少{{filterKey}}属性：{{symbols}}",
+  "error.policyViolation.portfolioMetric": "[{{label}}] {{metric}} {{actual}}% 违反约束 {{bound}}",
+  "error.policyViolation.portfolioMetricUnavailable":
+    "[{{label}}] {{metric}} 暂不可用（EWMA 历史数据不足，无法校验 {{bound}}）",
+  "error.policyViolation.researchClaimMissing": "[{{label}}] {{symbol}} 缺少必备研究断言（{{claimKind}}）",
   "error.portfolioSerialize": "无法序列化组合调仓方案。",
   "error.journalChanged": "日记记录已经变化，请刷新后再试。",
   "error.journalDb": "无法读写本机投资日记，请重试。",

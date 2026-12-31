@@ -339,6 +339,7 @@ pub(crate) fn source() -> ConnectionSource {
                         let outcome = evaluate_target_portfolio(
                             ctx.sources,
                             ctx.epoch,
+                            ctx.sources.store.as_ref(),
                             args.broker,
                             args.account_id.as_deref(),
                             &current.weights,
