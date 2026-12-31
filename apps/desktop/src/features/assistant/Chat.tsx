@@ -31,7 +31,7 @@ import { ChatContext, artifactRenderers, assistantComponents, type ChatProps } f
 import { ComposerTools, type StagedImage } from "./ComposerTools"
 import { LiveStreamPortal, ThreadUsageBadge, TradayToolCallTimeline } from "./LiveStreamView"
 import { createChatLLM, type Run } from "./llm"
-import { SaveMessages, sessionChatStorage } from "./ChatStorage"
+import { SaveMessages, createRetryAttachmentStore, sessionChatStorage } from "./ChatStorage"
 import { DataContext } from "../boards/Surface"
 
 const markStyle = { "--assistant-mark": `url("${brandMark}")` } as CSSProperties
@@ -104,6 +104,7 @@ export function Chat(props: ChatProps) {
   const httpId = provider === "http" ? props.config.providers.http?.id : undefined
   const scope = [provider, httpId, data.catalog.epoch, data.date, prefs.useMethods].join("-")
   const resolved = useMemo(() => new Map<string, string>(), [scope])
+  const retryAttachments = useMemo(() => createRetryAttachmentStore(), [scope])
   const [attachments, setAttachments] = useState<StagedImage[]>([])
   const attachmentsRef = useRef<StagedImage[]>(attachments)
   attachmentsRef.current = attachments
@@ -116,17 +117,33 @@ export function Chat(props: ChatProps) {
   const handleRemoveAttachment = useCallback((id: string) => {
     setAttachments((prev) => prev.filter((item) => item.id !== id))
   }, [])
-  const consumeAttachments = useCallback(() => {
-    const currentImages = attachmentsRef.current
-    if (currentImages.length === 0) return []
-    attachmentsRef.current = []
-    setAttachments([])
-    return currentImages.map(({ mimeType, data: payload, name }) => ({
-      mimeType,
-      data: payload,
-      name,
-    }))
-  }, [])
+  const consumeAttachments = useCallback(
+    (threadKey: string, prompt: string) =>
+      retryAttachments.consumeForSend(threadKey, prompt, () => {
+        const currentImages = attachmentsRef.current
+        if (currentImages.length === 0) return []
+        attachmentsRef.current = []
+        setAttachments([])
+        return currentImages.map(({ mimeType, data: payload, name }) => ({
+          mimeType,
+          data: payload,
+          name,
+        }))
+      }),
+    [retryAttachments],
+  )
+  const onTurnFinished = useCallback(
+    (threadKey: string) => {
+      retryAttachments.clearThread(threadKey)
+    },
+    [retryAttachments],
+  )
+  const prepareRetryAttachments = useCallback(
+    (threadKey: string, prompt: string) => {
+      retryAttachments.armRetry(threadKey, prompt)
+    },
+    [retryAttachments],
+  )
   const store = useMemo(
     () =>
       sessionChatStorage(
@@ -335,6 +352,7 @@ export function Chat(props: ChatProps) {
     journalFocus: props.journalFocus,
     quotedNews: props.quotedNews,
     consumeAttachments,
+    onTurnFinished,
     workspace: props.workspace,
     savedWorkspace: props.savedWorkspace,
     draft: props.draft,
@@ -438,6 +456,8 @@ export function Chat(props: ChatProps) {
                 startThread={props.startThread}
                 queuedPrompt={props.queuedPrompt}
                 consumeQueuedPrompt={props.consumeQueuedPrompt}
+                prepareRetryAttachments={prepareRetryAttachments}
+                clearRetryAttachments={onTurnFinished}
               />
               <AgentInterface.Composer
                 placeholder={

@@ -296,7 +296,11 @@ fn claude_approval_draft(args: &Value) -> (ApprovalDraft, Value) {
                 PROVIDER,
                 Some(raw_name.to_owned()),
                 path,
-                format!("File action · {raw_name}"),
+                json!({
+                    "key": "artifact.approval.fallback.fileAction",
+                    "params": {"action": raw_name}
+                })
+                .to_string(),
                 None,
                 raw_name.to_owned(),
                 &input,

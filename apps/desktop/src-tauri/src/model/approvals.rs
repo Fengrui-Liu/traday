@@ -88,7 +88,7 @@ impl ApprovalDraft {
         let title = cmd
             .clone()
             .or(fallback_title)
-            .unwrap_or_else(|| "Run local command".into());
+            .unwrap_or_else(|| "artifact.approval.fallback.command".into());
         Self {
             provider,
             kind: "command",

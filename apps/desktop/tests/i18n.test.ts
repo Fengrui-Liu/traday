@@ -143,6 +143,10 @@ describe("bilingual i18n dictionary and locale switching", () => {
       key: "error.presentValidationFailed",
       params: { detail: "Unknown component HtmlView" },
     })
+    const fileActionApprovalPayload = JSON.stringify({
+      key: "artifact.approval.fallback.fileAction",
+      params: { action: "Edit" },
+    })
     syncAppLocale("en")
     expect(localizeIpcMessage(multiWarn)).toBe(
       "Finnhub rate limit reached; kept already-fetched items; Yahoo macro news feed is temporarily unavailable (feed response exceeds the 2 MB limit)",
@@ -157,6 +161,12 @@ describe("bilingual i18n dictionary and locale switching", () => {
     expect(localizeIpcMessage(presentValidationPayload)).toBe(
       "OpenUI validation failed: Unknown component HtmlView",
     )
+    expect(localizeIpcMessage("artifact.approval.fallback.permissions")).toBe(
+      "Request additional permissions",
+    )
+    expect(localizeIpcMessage("artifact.approval.fallback.mcp")).toBe("MCP service confirmation")
+    expect(localizeIpcMessage(fileActionApprovalPayload)).toBe("File action · Edit")
+    expect(localizeIpcMessage("Allow reading ~/.config/traday")).toBe("Allow reading ~/.config/traday")
     syncAppLocale("zh-CN")
     expect(localizeIpcMessage(multiWarn)).toBe(
       "Finnhub 触发限流，已保留已获取部分；Yahoo 宏观资讯源暂不可用（资讯源响应超过 2 MB 限制）",
@@ -167,5 +177,9 @@ describe("bilingual i18n dictionary and locale switching", () => {
     expect(localizeIpcMessage("error.toolResultTooLarge")).toBe("返回结果过大，请缩小查询范围")
     expect(localizeIpcMessage("error.toolPendingAction")).toBe("本轮已有待确认的操作，请先完成确认后再继续")
     expect(localizeIpcMessage(presentValidationPayload)).toBe("OpenUI 校验失败：Unknown component HtmlView")
+    expect(localizeIpcMessage("artifact.approval.fallback.permissions")).toBe("请求额外权限")
+    expect(localizeIpcMessage("artifact.approval.fallback.mcp")).toBe("MCP 服务确认")
+    expect(localizeIpcMessage(fileActionApprovalPayload)).toBe("文件操作 · Edit")
+    expect(localizeIpcMessage("Allow reading ~/.config/traday")).toBe("Allow reading ~/.config/traday")
   })
 })

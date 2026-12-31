@@ -15,6 +15,7 @@ import type { remoteHistory, Transcript } from "../../lib/ipc/assistant"
 import type { Filters } from "../boards/board"
 import type { Preview } from "../boards/dashboardPlan"
 import { tr } from "../../lib/i18n"
+import type { ImageAttachmentPayload } from "./llm"
 
 const MAX_THREADS = 50
 
@@ -86,6 +87,65 @@ export function extractRetryableTurn(
     return { prompt: m.content as string, priorMessages: messages.slice(0, i) }
   }
   return null
+}
+
+const MAX_RETRY_ATTACHMENT_THREADS = 5
+
+// Preserves image payloads from a failed turn in memory so "Retry turn" can
+// re-send them (including repeated retries or image-only turns) without
+// mutating newly staged composer attachments or persisting base64 in storage.
+export function createRetryAttachmentStore() {
+  const saved = new Map<string, { prompt: string; images: ImageAttachmentPayload[] }>()
+  let armed: { threadKey: string; prompt: string; images: ImageAttachmentPayload[] } | null = null
+
+  return {
+    consumeForSend(
+      threadKey: string,
+      prompt: string,
+      takeStaged: () => ImageAttachmentPayload[],
+    ): ImageAttachmentPayload[] {
+      if (
+        armed &&
+        armed.prompt === prompt &&
+        (armed.threadKey === threadKey || armed.threadKey === "__pending__")
+      ) {
+        const images = armed.images
+        armed = null
+        saved.set(threadKey, { prompt, images })
+        return images
+      }
+      armed = null
+      const staged = takeStaged()
+      if (staged.length > 0) {
+        saved.delete(threadKey)
+        saved.set(threadKey, { prompt, images: staged })
+        if (saved.size > MAX_RETRY_ATTACHMENT_THREADS) {
+          const oldest = saved.keys().next().value
+          if (oldest !== undefined && oldest !== threadKey) saved.delete(oldest)
+        }
+      } else {
+        saved.delete(threadKey)
+      }
+      return staged
+    },
+    armRetry(threadKey: string, prompt: string): boolean {
+      const entry = saved.get(threadKey)
+      if (!entry || entry.prompt !== prompt || entry.images.length === 0) {
+        armed = null
+        return false
+      }
+      armed = { threadKey, prompt, images: entry.images }
+      return true
+    },
+    clearThread(threadKey: string) {
+      saved.delete(threadKey)
+      if (armed?.threadKey === threadKey) armed = null
+    },
+    clearAll() {
+      saved.clear()
+      armed = null
+    },
+  }
 }
 
 export function mergeHistory(history: Transcript, local: Message[]): Message[] {
@@ -269,6 +329,8 @@ export function SaveMessages({
   startThread,
   queuedPrompt,
   consumeQueuedPrompt,
+  prepareRetryAttachments,
+  clearRetryAttachments,
 }: {
   save: ReturnType<typeof sessionChatStorage>["save"]
   refresh?: ReturnType<typeof sessionChatStorage>["refresh"]
@@ -276,6 +338,8 @@ export function SaveMessages({
   startThread: Ref<() => void>
   queuedPrompt?: { id: string; text: string } | null
   consumeQueuedPrompt?: (id: string) => void
+  prepareRetryAttachments?: (threadKey: string, prompt: string) => void
+  clearRetryAttachments?: (threadKey: string) => void
 }) {
   const { t } = useTranslation()
   const messages = useThread((s) => s.messages)
@@ -384,8 +448,10 @@ export function SaveMessages({
     try {
       const next = await targetRefresh(targetThread)
       if (!isCurrent()) return
-      if (next.length) setMessages(next)
-      else setSyncNotice(t("chat.syncSessionEmpty"))
+      if (next.length) {
+        clearRetryAttachments?.(targetThread)
+        setMessages(next)
+      } else setSyncNotice(t("chat.syncSessionEmpty"))
     } catch (e) {
       if (isCurrent()) setSyncNotice(String(e))
     } finally {
@@ -398,6 +464,7 @@ export function SaveMessages({
     syncGuard.current?.invalidate()
     setSyncing(false)
     setSyncNotice("")
+    prepareRetryAttachments?.(threadId || "__pending__", retryTurn.prompt)
     setMessages(retryTurn.priorMessages)
     void processMessage({ role: "user", content: retryTurn.prompt })
   }

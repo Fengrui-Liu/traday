@@ -23,6 +23,7 @@ import {
   Trash2,
 } from "lucide-react"
 import { openExternalUrl, type PortfolioReceipt } from "../../lib/ipc"
+import { localizeIpcMessage } from "../../lib/ipc/invoke"
 import { resolveApproval, type ApprovalChoice } from "../../lib/ipc/assistant"
 import { parseClientApproval, type ClientApprovalValue } from "./approval"
 import { parsePortfolioReceipt } from "./portfolioSync"
@@ -437,7 +438,7 @@ function ClientApprovalCard({ value }: { value: ClientApprovalValue }) {
       className={`client-approval${pending ? " is-pending" : isAllowed ? " is-allowed" : " is-denied"}`}
     >
       <CardHeader
-        title={request.title}
+        title={localizeIpcMessage(request.title)}
         subtitle={`${providerLabel} · ${kindLabel} · ${resolvedState ?? t("artifact.approval.pending")}`}
       />
       {request.detail && <p className="prose client-approval-detail">{request.detail}</p>}

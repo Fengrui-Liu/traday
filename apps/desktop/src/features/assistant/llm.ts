@@ -49,7 +49,8 @@ export type Run = {
   viewingBoard: boolean
   journalFocus?: JournalFocus
   quotedNews?: NewsStory[]
-  consumeAttachments?: () => ImageAttachmentPayload[]
+  consumeAttachments?: (threadKey: string, prompt: string) => ImageAttachmentPayload[]
+  onTurnFinished?: (threadKey: string) => void
   data: ContextType<typeof DataContext>
 }
 
@@ -94,13 +95,17 @@ export function createChatLLM(getRun: () => Run): ChatLLM {
         journalFocus,
         quotedNews,
         consumeAttachments,
+        onTurnFinished,
         data: { catalog, date, filters },
       } = getRun()
-      const images = consumeAttachments ? consumeAttachments() : []
       const lastUser = messages.filter((m) => m.role === "user").at(-1)
       const persistent = provider === "codex" || provider === "claude" || provider === "antigravity"
       const runId = persistent && lastUser?.id ? codexRunId(lastUser.id) : uid()
       const question = lastUser?.content
+      const reasoningKey = threadId || "__pending__"
+      const images = consumeAttachments
+        ? consumeAttachments(reasoningKey, typeof question === "string" ? question : "")
+        : []
       const history = messages
         .filter((m) => m.role === "user" || m.role === "assistant")
         .slice(-7, -1)
@@ -151,7 +156,6 @@ export function createChatLLM(getRun: () => Run): ChatLLM {
       }
       const events = new Channel<StreamEvent>()
       const encoder = new TextEncoder()
-      const reasoningKey = threadId || "__pending__"
       let done = false
       const cancel = () => cancelTurn(runId).catch(() => {})
       const body = new ReadableStream<Uint8Array>({
@@ -227,7 +231,10 @@ export function createChatLLM(getRun: () => Run): ChatLLM {
               }
               return event
             },
-            onTerminal: () => finish(),
+            onTerminal: (event) => {
+              if (event.type === "RUN_FINISHED") onTurnFinished?.(reasoningKey)
+              finish()
+            },
           })
           events.onmessage = (event) => {
             if (done || signal.aborted) return

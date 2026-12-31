@@ -843,7 +843,9 @@ pub(super) fn approval_draft_from_permission(
             provider,
             name.map(str::to_owned),
             path,
-            tc_title.unwrap_or("Modify local file").to_owned(),
+            tc_title
+                .unwrap_or("artifact.approval.fallback.file")
+                .to_owned(),
             detail,
             name.unwrap_or("edit").to_owned(),
             raw,
@@ -877,7 +879,7 @@ pub(super) fn approval_draft_from_elicitation(
             let title = reqwest::Url::parse(url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| "External web authorization".into());
+                .unwrap_or_else(|| "artifact.approval.fallback.webAuth".into());
             Some(ApprovalDraft {
                 provider,
                 kind: "elicitation",
@@ -900,7 +902,7 @@ pub(super) fn approval_draft_from_elicitation(
                 kind: "elicitation",
                 server_name: None,
                 tool_name: None,
-                title: "External service confirmation".into(),
+                title: "artifact.approval.fallback.externalService".into(),
                 detail,
                 arguments: approvals::format_arguments(&schema_val),
                 url: None,

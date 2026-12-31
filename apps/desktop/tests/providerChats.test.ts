@@ -1,6 +1,7 @@
 import { expect, test, vi } from "vitest"
 import type { Message } from "@openuidev/react-headless"
 import {
+  createRetryAttachmentStore,
   createTranscriptSyncGuard,
   extractRetryableTurn,
   mergeHistory,
@@ -154,4 +155,40 @@ test("createTranscriptSyncGuard 在重试、新建空对话、切线程、换模
   g1.dispose()
   expect(token6?.()).toBe(false)
   expect(g1.begin()).toBeNull()
+})
+test("createRetryAttachmentStore 在失败轮次重试时保留图片附件，并在成功或新消息发送后清理", () => {
+  const store = createRetryAttachmentStore()
+  const imgA = { mimeType: "image/png", data: "AAAA", name: "holdings.png" }
+  const imgB = { mimeType: "image/jpeg", data: "BBBB", name: "chart.jpg" }
+
+  // 1. Initial image-only send consumes staged images and retains them for retry.
+  let staged = [imgA]
+  const takeStaged = () => {
+    const out = staged
+    staged = []
+    return out
+  }
+  expect(store.consumeForSend("t1", "请分析这张图片", takeStaged)).toEqual([imgA])
+  expect(staged).toEqual([])
+
+  // 2. First attempt fails; user stages an unrelated draft image in composer and clicks Retry.
+  staged = [imgB]
+  expect(store.armRetry("t1", "请分析这张图片")).toBe(true)
+  expect(store.consumeForSend("t1", "请分析这张图片", takeStaged)).toEqual([imgA])
+  // Newly staged draft image stays untouched in composer during retry.
+  expect(staged).toEqual([imgB])
+
+  // 3. Second attempt also fails; switching to another thread and sending text doesn't wipe t1.
+  expect(store.consumeForSend("t2", "看看大盘", () => [])).toEqual([])
+  expect(store.armRetry("t1", "请分析这张图片")).toBe(true)
+  expect(store.consumeForSend("t1", "请分析这张图片", takeStaged)).toEqual([imgA])
+
+  // 4. Once the retried turn succeeds, stored payloads are released.
+  store.clearThread("t1")
+  expect(store.armRetry("t1", "请分析这张图片")).toBe(false)
+
+  // 5. Sending a new text-only message without arming retry clears stale failed images.
+  expect(store.consumeForSend("t1", "分析截图", () => [imgA])).toEqual([imgA])
+  expect(store.consumeForSend("t1", "换成纯文字问法", () => [])).toEqual([])
+  expect(store.armRetry("t1", "分析截图")).toBe(false)
 })
