@@ -132,12 +132,12 @@ pub(crate) async fn translate_news(
         match input.provider {
             Some(model::Provider::Http) => {
                 let endpoint = connections.select(&dir, input.http_id.as_deref())?;
-                Some(model::Translator {
+                Some(crate::translate::Translator {
                     provider: model::Provider::Http,
                     endpoint: Some(endpoint),
                 })
             }
-            Some(provider) => Some(model::Translator {
+            Some(provider) => Some(crate::translate::Translator {
                 provider,
                 endpoint: None,
             }),

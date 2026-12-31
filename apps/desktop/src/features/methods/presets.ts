@@ -56,7 +56,7 @@ export function getStylePresets(): StylePreset[] {
           thresholdMax: null,
           filterKey: null,
           filterValue: null,
-          requiredClaimKind: "condition",
+          requiredClaimKind: "condition_invalidation",
         },
       ],
     },

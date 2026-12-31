@@ -2,56 +2,17 @@ use super::{dashboards, Provider, Request, Result};
 use crate::{
     scripts,
     sources::Sources,
-    tools::{Caller, ToolSpec},
+    tools::{
+        agent::{
+            openui_create_script_spec, request_connection_spec, traday_present_spec, PresentArgs,
+        },
+        financials::save_company_financials_spec,
+        portfolio::{propose_portfolio_plan_spec, sync_portfolio_spec},
+        Caller, ToolSpec,
+    },
 };
-use schemars::JsonSchema;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum PresentAction {
-    Preview,
-    Patch,
-}
-
-impl PresentAction {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Preview => "preview",
-            Self::Patch => "patch",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
-enum PresentLibrary {
-    #[serde(rename = "intelligent-ui")]
-    IntelligentUi,
-    #[serde(rename = "dashboard")]
-    Dashboard,
-}
-
-impl PresentLibrary {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::IntelligentUi => "intelligent-ui",
-            Self::Dashboard => "dashboard",
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PresentArgs {
-    action: PresentAction,
-    library: PresentLibrary,
-    #[schemars(length(min = 1, max = 80))]
-    title: String,
-    #[schemars(length(min = 1, max = 262144))]
-    source: String,
-}
 
 pub(super) const MAX_HTTP_CALLS: usize = 12;
 pub(super) const MAX_RESULT_BYTES: usize = 320 * 1024;
@@ -128,7 +89,7 @@ impl<'a> AgentTools<'a> {
             definitions.retain(|t| t.connection.as_deref() != Some("finnhub"));
         }
         if definitions.iter().any(|t| t.has_caller(Caller::Dashboard)) {
-            definitions.push(scripts::definition());
+            definitions.push(openui_create_script_spec());
         }
         definitions.extend(dashboards::definitions());
         definitions.extend(request.research.tools());
@@ -139,37 +100,23 @@ impl<'a> AgentTools<'a> {
             .as_ref()
             .is_some_and(|t| t.contains_key("company_financials"))
         {
-            definitions.push(crate::financials::save_tool_definition());
+            definitions.push(save_company_financials_spec());
         }
         if authorized
             .as_ref()
             .is_some_and(|t| t.contains_key("portfolio_holdings"))
         {
-            definitions.push(crate::portfolio::save_tool_definition());
-            definitions.push(crate::portfolio::propose_plan_tool_definition());
+            definitions.push(sync_portfolio_spec());
+            definitions.push(propose_portfolio_plan_spec());
         }
         let en = super::is_english_locale(&request.locale);
         // All providers submit OpenUI previews & patches via traday_present so the host
         // validates syntax/AST/tool-authorization immediately and returns autofix feedback.
-        definitions.push(ToolSpec::agent::<PresentArgs>(
-            "traday_present",
-            if en {
-                "Submit an OpenUI chart or dashboard draft for this Traday window. The host validates it immediately; after it succeeds, reply briefly in plain language. Never auto-saves."
-            } else {
-                "仅用于本轮 Traday 窗口的图表或看板草稿。提交 OpenUI 供宿主即时校验；通过后再用自然语言简短回复。不会自动保存。"
-            },
-        ));
+        definitions.push(traday_present_spec(en));
         if sources.access(request.epoch)?
             && (request.provider.is_cli() || request.question.contains("https://"))
         {
-            definitions.push(ToolSpec::agent::<crate::sources::Endpoint>(
-                "request_connection",
-                if en {
-                    "Use when the user provides a full public HTTPS JSON table URL and asks to connect it. Pass the exact `url`, `name`, and JSON Pointer `path` (empty string for a top-level array). Creates a pending connection request only without fetching."
-                } else {
-                    "用户给出了完整公开 HTTPS JSON 表地址并要求接入时使用。按用户原文提供 url 和名称 name，数组路径 path 用 JSON Pointer，根数组用空字符串。仅创建连接申请，不发送网络请求。"
-                },
-            ));
+            definitions.push(request_connection_spec(en));
         }
         Ok(Self {
             definitions,

@@ -565,7 +565,7 @@ pub(super) struct BatchSnapshot {
 
 #[derive(Deserialize, JsonSchema, Default, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum PeriodFilter {
+pub(crate) enum PeriodFilter {
     #[default]
     Quarterly,
     Annual,
@@ -581,7 +581,7 @@ fn default_true() -> bool {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct QueryFinancialsArgs {
+pub(crate) struct QueryFinancialsArgs {
     #[schemars(length(min = 1, max = 6))]
     pub symbols: Vec<String>,
     #[serde(default)]

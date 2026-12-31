@@ -1,10 +1,14 @@
-//! Reuse the selected model runtime (Codex / Claude / Antigravity CLI or HTTP API)
-//! in a fresh, isolated context with zero workspace/data/web tool access to batch-translate
-//! financial news titles and summaries into the app's display language.
-use super::*;
+//! News translation subsystem: native macOS Translation framework (`translate::macos`)
+//! plus isolated LLM fallback via the selected model runtime (`Translator`).
+pub(crate) mod macos;
+
+use crate::model::{
+    is_english_locale, run_structured_tool, Endpoint, Provider, Result, StructuredToolSpec,
+};
 use schemars::JsonSchema;
-use serde::Serialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{collections::HashMap, time::Duration};
 
 const TRANSLATE_TOOL: &str = "submit_news_translations";
 const TRANSLATE_TOOL_DESC: &str =
@@ -126,6 +130,7 @@ impl Translator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn translation_schema_marks_every_property_required_and_accepts_null_summary() {

@@ -2,16 +2,14 @@ mod acp;
 mod agent_tools;
 pub mod antigravity;
 pub mod approvals;
-pub mod brokerages;
 pub mod chat_links;
 pub mod claude;
 pub(crate) mod cli;
 pub mod codex;
-mod dashboards;
+pub(crate) mod dashboards;
 mod design;
 mod http;
 mod mcp_bridge;
-mod translate;
 use crate::{sources::Sources, tools::i18n_err};
 #[cfg(test)]
 pub use acp::{ProviderCapabilities, SlashCommand};
@@ -24,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
 use tokio::{process::Command, sync::watch};
-pub use translate::Translator;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -451,16 +448,16 @@ pub(super) fn normalize_tool_args(args: Value) -> Value {
     }
 }
 
-struct StructuredToolSpec<'a> {
-    tool_name: &'a str,
-    tool_desc: &'a str,
-    system: &'a str,
-    prompt: &'a str,
-    schema: Value,
-    timeout: Duration,
-    timeout_msg: &'a str,
-    invalid_msg: &'a str,
-    missing_endpoint_msg: &'a str,
+pub(crate) struct StructuredToolSpec<'a> {
+    pub(crate) tool_name: &'a str,
+    pub(crate) tool_desc: &'a str,
+    pub(crate) system: &'a str,
+    pub(crate) prompt: &'a str,
+    pub(crate) schema: Value,
+    pub(crate) timeout: Duration,
+    pub(crate) timeout_msg: &'a str,
+    pub(crate) invalid_msg: &'a str,
+    pub(crate) missing_endpoint_msg: &'a str,
 }
 
 fn accept_structured_call<T: serde::de::DeserializeOwned>(
@@ -490,7 +487,7 @@ fn accept_structured_call<T: serde::de::DeserializeOwned>(
     }
 }
 
-async fn run_structured_tool<T: serde::de::DeserializeOwned>(
+pub(crate) async fn run_structured_tool<T: serde::de::DeserializeOwned>(
     provider: Provider,
     endpoint: Option<&Endpoint>,
     spec: StructuredToolSpec<'_>,

@@ -1,6 +1,9 @@
 use crate::{
     store::Store,
-    tools::{i18n_err, parse_validated, ToolSpec},
+    tools::{
+        context::{propose_method_spec, read_research_methods_spec, ReadMethodsArgs},
+        i18n_err, parse_validated, ToolSpec,
+    },
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -33,7 +36,6 @@ pub enum ConstraintMode {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyScope {
-    Position,
     Group,
     Portfolio,
     Research,
@@ -48,26 +50,79 @@ pub enum PolicyOp {
     Require,
 }
 
-pub const POSITION_POLICY_METRICS: &[&str] = &["position.weight_pct", "position.weight_delta_pp"];
-pub const GROUP_POLICY_METRICS: &[&str] = &["group.weight_pct"];
-pub const GROUP_FILTER_KEYS: &[&str] = &["market", "asset_class", "currency", "symbol"];
-pub const PORTFOLIO_POLICY_METRICS: &[&str] = &[
-    "portfolio.cash_weight_pct",
-    "portfolio.holdings_count",
-    "portfolio.new_positions",
-    "portfolio.adjusted_positions",
-    "portfolio.one_way_turnover_pct",
-    "portfolio.largest_weight_delta_pp",
-    "portfolio.ewma_volatility_pct",
-];
-pub const RESEARCH_CLAIM_KINDS: &[&str] = &[
-    "distribution",
-    "distribution:prob_100",
-    "condition:invalidation",
-    "condition:entry_limit",
-    "argument:bull",
-    "argument:bear",
-];
+/// Strongly-typed metric for declarative `PolicyClause` rules, kept strictly orthogonal to
+/// `PortfolioConstraints` (position weight bounds, holdings/new/adjusted counts, turnover, cash).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+pub enum PolicyMetric {
+    #[serde(rename = "group.weight_pct")]
+    GroupWeightPct,
+    #[serde(rename = "group.count")]
+    GroupCount,
+    #[serde(rename = "portfolio.ewma_volatility_pct")]
+    PortfolioEwmaVolatilityPct,
+    #[serde(rename = "research.require_claim")]
+    ResearchRequireClaim,
+}
+
+impl PolicyMetric {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GroupWeightPct => "group.weight_pct",
+            Self::GroupCount => "group.count",
+            Self::PortfolioEwmaVolatilityPct => "portfolio.ewma_volatility_pct",
+            Self::ResearchRequireClaim => "research.require_claim",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupFilterKey {
+    Market,
+    AssetClass,
+    Currency,
+    Symbol,
+}
+
+impl GroupFilterKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::AssetClass => "asset_class",
+            Self::Currency => "currency",
+            Self::Symbol => "symbol",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RequiredClaimKind {
+    Distribution,
+    #[serde(rename = "distribution_prob_100", alias = "distribution:prob_100")]
+    DistributionProb100,
+    #[serde(alias = "condition:invalidation")]
+    ConditionInvalidation,
+    #[serde(alias = "condition:entry_limit")]
+    ConditionEntryLimit,
+    #[serde(alias = "argument:bull")]
+    ArgumentBull,
+    #[serde(alias = "argument:bear")]
+    ArgumentBear,
+}
+
+impl RequiredClaimKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Distribution => "distribution",
+            Self::DistributionProb100 => "distribution_prob_100",
+            Self::ConditionInvalidation => "condition_invalidation",
+            Self::ConditionEntryLimit => "condition_entry_limit",
+            Self::ArgumentBull => "argument_bull",
+            Self::ArgumentBear => "argument_bear",
+        }
+    }
+}
 
 /// Composable declarative policy rule evaluated deterministically in Rust.
 /// Saved `strict` clauses can never be waived or loosened by agent arguments.
@@ -82,43 +137,27 @@ pub struct PolicyClause {
     #[serde(default)]
     pub enforcement: ConstraintMode,
     pub scope: PolicyScope,
-    #[schemars(length(min = 1, max = 64))]
-    pub metric: String,
+    pub metric: PolicyMetric,
     pub op: PolicyOp,
     #[serde(default)]
     pub threshold: Option<f64>,
     #[serde(default)]
     pub threshold_max: Option<f64>,
     #[serde(default)]
-    #[schemars(length(max = 32))]
-    pub filter_key: Option<String>,
+    pub filter_key: Option<GroupFilterKey>,
     #[serde(default)]
     #[schemars(length(max = 64))]
     pub filter_value: Option<String>,
     #[serde(default)]
-    #[schemars(length(max = 64))]
-    pub required_claim_kind: Option<String>,
+    pub required_claim_kind: Option<RequiredClaimKind>,
 }
 
 impl PolicyClause {
     pub fn normalize_and_validate(&mut self) -> Result<()> {
         self.id = self.id.trim().to_owned();
         self.label = self.label.trim().to_owned();
-        self.metric = self.metric.trim().to_owned();
-        self.filter_key = self
-            .filter_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
         self.filter_value = self
             .filter_value
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        self.required_claim_kind = self
-            .required_claim_kind
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -127,58 +166,58 @@ impl PolicyClause {
         check(&self.id, 64, true)?;
         check(&self.label, 120, true)?;
 
-        let metric_ok = match self.scope {
-            PolicyScope::Position => POSITION_POLICY_METRICS.contains(&self.metric.as_str()),
-            PolicyScope::Group => GROUP_POLICY_METRICS.contains(&self.metric.as_str()),
-            PolicyScope::Portfolio => PORTFOLIO_POLICY_METRICS.contains(&self.metric.as_str()),
-            PolicyScope::Research => self.metric == "research.require_claim",
-        };
+        let metric_ok = matches!(
+            (self.scope, self.metric),
+            (
+                PolicyScope::Group,
+                PolicyMetric::GroupWeightPct | PolicyMetric::GroupCount
+            ) | (
+                PolicyScope::Portfolio,
+                PolicyMetric::PortfolioEwmaVolatilityPct
+            ) | (PolicyScope::Research, PolicyMetric::ResearchRequireClaim)
+        );
         if !metric_ok {
             return Err(i18n_err(
                 "error.policyInvalidMetric",
-                json!({"metric": self.metric}),
+                json!({"metric": self.metric.as_str()}),
             ));
         }
 
-        if self.scope == PolicyScope::Group {
-            let fk = self
-                .filter_key
-                .as_deref()
-                .ok_or("error.policyGroupFilterRequired")?;
-            if !GROUP_FILTER_KEYS.contains(&fk) || self.filter_value.is_none() {
-                return Err("error.policyGroupFilterRequired".into());
+        match self.scope {
+            PolicyScope::Group => {
+                if self.filter_key.is_none() || self.filter_value.is_none() {
+                    return Err("error.policyGroupFilterRequired".into());
+                }
+                self.required_claim_kind = None;
             }
-        }
-
-        if self.scope == PolicyScope::Research {
-            if self.op != PolicyOp::Require {
-                return Err("error.policyResearchOpInvalid".into());
+            PolicyScope::Portfolio => {
+                self.filter_key = None;
+                self.filter_value = None;
+                self.required_claim_kind = None;
             }
-            let kind = self
-                .required_claim_kind
-                .as_deref()
-                .ok_or("error.policyResearchClaimRequired")?;
-            if !RESEARCH_CLAIM_KINDS.contains(&kind) {
-                return Err("error.policyResearchClaimRequired".into());
+            PolicyScope::Research => {
+                if self.op != PolicyOp::Require {
+                    return Err("error.policyResearchOpInvalid".into());
+                }
+                if self.required_claim_kind.is_none() {
+                    return Err("error.policyResearchClaimRequired".into());
+                }
+                self.threshold = None;
+                self.threshold_max = None;
+                self.filter_key = None;
+                self.filter_value = None;
+                return Ok(());
             }
-            self.threshold = None;
-            self.threshold_max = None;
-            return Ok(());
         }
 
         if self.op == PolicyOp::Require {
             return Err("error.policyNumericOpRequired".into());
         }
-        let is_count = matches!(
-            self.metric.as_str(),
-            "portfolio.holdings_count" | "portfolio.new_positions" | "portfolio.adjusted_positions"
-        );
-        let max_bound = if is_count {
-            500.0
-        } else if self.metric == "portfolio.ewma_volatility_pct" {
-            300.0
-        } else {
-            100.0
+        let is_count = self.metric == PolicyMetric::GroupCount;
+        let max_bound = match self.metric {
+            PolicyMetric::GroupCount => 500.0,
+            PolicyMetric::PortfolioEwmaVolatilityPct => 300.0,
+            PolicyMetric::GroupWeightPct | PolicyMetric::ResearchRequireClaim => 100.0,
         };
         let lo = self.threshold.ok_or("error.policyThresholdRequired")?;
         if !lo.is_finite() || !(0.0..=max_bound).contains(&lo) {
@@ -513,13 +552,6 @@ pub struct Reference {
     revision: i64,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    #[serde(default)]
-    offset: usize,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Research {
@@ -582,21 +614,15 @@ impl Research {
     fn definitions(&self, register: bool) -> Vec<ToolSpec> {
         let mut tools = vec![];
         if self.suggest || register {
-            tools.push(ToolSpec::agent::<Suggestion>(
-                "propose_method",
-                "当用户在本轮明确表达自己的投资经验、规则、长期偏好或要求修改上一份方法草稿时，提议可编辑的研究方法。kind 分别为 experience、rule、profile。quote 必须逐字摘录本轮用户原话，限 800 字。title 限 80 字，body 为完整自然语言内容，scope 为适用范围，未知填空字符串。仅供确认，不能保存或启用。",
-            ));
+            tools.push(propose_method_spec());
         }
         if !self.available.is_empty() || register && self.enabled {
-            tools.push(ToolSpec::agent::<Page>(
-                "read_research_methods",
-                "分析投资问题前读取已启用的研究方法，按范围选择适用的画像、规则与经验。offset 从 0 开始，按 nextOffset 翻页。",
-            ));
+            tools.push(read_research_methods_spec());
         }
         tools
     }
     pub fn read(&self, args: Value) -> Result<Value> {
-        let Page { offset } = parse_validated(args)?;
+        let ReadMethodsArgs { offset } = parse_validated(args)?;
         if offset >= self.available.len() {
             return Err("error.methodNoMore".into());
         }
@@ -692,35 +718,63 @@ mod tests {
         change.tags = vec!["foo".into(); 13];
         assert!(db.change_method(change, false).is_err());
 
-        // Valid PolicyClause on a Rule persists and appears in enabled_policy_bundle
+        // Valid PolicyClauses (Portfolio + Group + Research) persist and appear in enabled_policy_bundle
         let mut rule = item(Kind::Rule);
         rule.enabled = true;
-        rule.clauses = vec![PolicyClause {
-            id: "max-vol".into(),
-            label: "组合年化波动率不超过 25%".into(),
-            enforcement: ConstraintMode::Strict,
-            scope: PolicyScope::Portfolio,
-            metric: "portfolio.ewma_volatility_pct".into(),
-            op: PolicyOp::Lte,
-            threshold: Some(25.0),
-            threshold_max: None,
-            filter_key: None,
-            filter_value: None,
-            required_claim_kind: None,
-        }];
+        rule.clauses = vec![
+            PolicyClause {
+                id: "max-vol".into(),
+                label: "组合年化波动率不超过 25%".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Portfolio,
+                metric: PolicyMetric::PortfolioEwmaVolatilityPct,
+                op: PolicyOp::Lte,
+                threshold: Some(25.0),
+                threshold_max: None,
+                filter_key: None,
+                filter_value: None,
+                required_claim_kind: None,
+            },
+            PolicyClause {
+                id: "hk-count".into(),
+                label: "港股持仓数量不超过 5 只".into(),
+                enforcement: ConstraintMode::Guidance,
+                scope: PolicyScope::Group,
+                metric: PolicyMetric::GroupCount,
+                op: PolicyOp::Lte,
+                threshold: Some(5.0),
+                threshold_max: None,
+                filter_key: Some(GroupFilterKey::Market),
+                filter_value: Some("HK".into()),
+                required_claim_kind: None,
+            },
+            PolicyClause {
+                id: "req-invalidation".into(),
+                label: "每只持仓必须记录证伪条件".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Research,
+                metric: PolicyMetric::ResearchRequireClaim,
+                op: PolicyOp::Require,
+                threshold: None,
+                threshold_max: None,
+                filter_key: None,
+                filter_value: None,
+                required_claim_kind: Some(RequiredClaimKind::ConditionInvalidation),
+            },
+        ];
         let saved_rule = save(&db, rule);
-        assert_eq!(saved_rule.clauses.len(), 1);
+        assert_eq!(saved_rule.clauses.len(), 3);
         let bundle = db.enabled_policy_bundle().unwrap();
-        assert_eq!(bundle.clauses.len(), 1);
+        assert_eq!(bundle.clauses.len(), 3);
 
-        // Invalid metric on PolicyClause rejected
+        // Scope/metric mismatch on PolicyClause rejected
         let mut bad_rule = item(Kind::Rule);
         bad_rule.clauses = vec![PolicyClause {
             id: "bad".into(),
             label: "bad".into(),
             enforcement: ConstraintMode::Strict,
             scope: PolicyScope::Portfolio,
-            metric: "portfolio.nonexistent_metric".into(),
+            metric: PolicyMetric::GroupWeightPct,
             op: PolicyOp::Lte,
             threshold: Some(10.0),
             threshold_max: None,

@@ -1,12 +1,15 @@
 import { listMethods, changeMethod } from "../../lib/ipc/methods"
 import type {
   ConstraintMode,
+  GroupFilterKey,
   Kind,
   Method,
   PolicyClause,
+  PolicyMetric,
   PolicyOp,
   PolicyScope,
   PortfolioConstraints,
+  RequiredClaimKind,
   Suggestion,
 } from "../../lib/ipc/generated"
 import { useEffect, useState } from "react"
@@ -14,12 +17,15 @@ import { tr } from "../../lib/i18n"
 
 export type {
   ConstraintMode,
+  GroupFilterKey,
   Kind,
   Method,
   PolicyClause,
+  PolicyMetric,
   PolicyOp,
   PolicyScope,
   PortfolioConstraints,
+  RequiredClaimKind,
   Suggestion,
 }
 export const kindTitle: Record<Kind, string> = {

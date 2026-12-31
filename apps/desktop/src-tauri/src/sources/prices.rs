@@ -463,7 +463,7 @@ impl Sources {
         self.local_bars_for_source(symbol, since, Some("yahoo"))
     }
 
-    pub(super) fn provider_for_symbol(&self, symbol: &str) -> &'static str {
+    pub(crate) fn provider_for_symbol(&self, symbol: &str) -> &'static str {
         let stored: Option<String> = self
             .warehouse
             .with(|c| {

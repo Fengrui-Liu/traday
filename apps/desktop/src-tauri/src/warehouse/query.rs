@@ -8,59 +8,18 @@ use super::{
 };
 use crate::{
     sources::Sources,
-    tools::{Caller, ConnectionSource, Context, NoArgs, SourceTool, SHARED},
+    tools::{sql::SqlQueryArgs, Caller, Context},
 };
 use rusqlite::{
     hooks::{AuthAction, AuthContext, Authorization},
     limits::Limit,
     params_from_iter, OpenFlags,
 };
-use schemars::JsonSchema;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Query {
-    #[schemars(length(min = 1, max = 8192))]
-    sql: String,
-    #[serde(default)]
-    #[schemars(length(max = 64))]
-    params: Vec<Value>,
-    #[serde(default)]
-    #[schemars(length(max = 6))]
-    symbols: Vec<String>,
-}
-pub fn source() -> ConnectionSource {
-    ConnectionSource {
-        id: "warehouse".into(),
-        name: "本地数据仓库".into(),
-        kind: "sqlite",
-        external: true,
-        summary: "已授权的数据集",
-        probe: Value::Null,
-        tools: vec![
-            SourceTool::new(
-                "sqlite_tables",
-                "列出已授权的本地表、列名、类型、主键和来源。仅供助手探索，业务数据用 sqlite_query。",
-                &[Caller::Agent],
-                json!({"rows":[{"schema":"string","table":"string","columns":"string","primaryKey":"string","provider":"string"}]}),
-                |ctx, _:NoArgs| Box::pin(async move { describe(ctx) }),
-            ),
-            SourceTool::new(
-                "sqlite_query",
-                "查询本地数据仓库。仅一条 SQLite SELECT (含非递归 WITH)，仅限 sqlite_tables 列出的表。筛选值使用 ? 占位符和同序 params，计算列用 AS 取名。查询 stock_daily 或 sec_filings 时通过 symbols 指定要同步的代码（最多 6 个），留空仅读取已入仓记录。stock_daily 统一存储美股、指数、全球股票与商品日线 OHLCV（source 标明 yahoo 或 stooq）。sec_filings、sec_submissions、sec_insiders、company_financials、company_financial_metrics 均按披露日隔离未来信息；portfolio_holdings、portfolio_cash、portfolio_snapshots 存储用户同步的券商持仓、多币种现金和历史净值快照。先聚合，再返回展示需要的行。",
-                SHARED,
-                json!({"rows":[],"columns":[],"truncated":false,"asOf":"查询时刻"}),
-                |ctx, q:Query| Box::pin(execute(ctx,q)),
-            ),
-        ],
-    }
-}
 
 pub(super) struct PitView {
     pub(super) public: &'static str,
@@ -169,7 +128,7 @@ fn pit_view(table: &str) -> Option<&'static PitView> {
     PIT_VIEWS.iter().find(|v| v.public == table)
 }
 
-fn describe(ctx: Context<'_>) -> Result<Value> {
+pub(crate) fn describe(ctx: Context<'_>) -> Result<Value> {
     let allowed = ctx.sources.authorized(ctx.epoch)?;
     ctx.sources.warehouse.with(|db| {
         let mut rows = vec![];
@@ -201,7 +160,7 @@ fn describe(ctx: Context<'_>) -> Result<Value> {
 }
 
 type Allowed = BTreeMap<String, String>;
-async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
+pub(crate) async fn execute(ctx: Context<'_>, mut req: SqlQueryArgs) -> Result<Value> {
     req.sql = req.sql.trim().trim_end_matches(';').trim().to_owned();
     if req.sql.is_empty()
         || req.sql.len() > 8192
@@ -286,7 +245,7 @@ async fn execute(ctx: Context<'_>, mut req: Query) -> Result<Value> {
             "sec_filings" => {
                 if !symbols.is_empty() {
                     let tickers: Vec<_> = symbols.iter().cloned().collect();
-                    sec_cache = crate::sec::fetch(ctx.sources, ctx.epoch, &tickers)
+                    sec_cache = crate::sources::sec::fetch(ctx.sources, ctx.epoch, &tickers)
                         .await?
                         .cache;
                 }
@@ -375,7 +334,7 @@ fn select(
     price_sources: &[&'static str],
     target_tables: Option<&BTreeSet<String>>,
     cutoff: Option<chrono::NaiveDate>,
-    q: &Query,
+    q: &SqlQueryArgs,
     limit: usize,
     check_only: bool,
 ) -> Result<(BTreeSet<String>, Value)> {

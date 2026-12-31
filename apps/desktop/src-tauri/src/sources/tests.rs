@@ -1,4 +1,8 @@
 use super::*;
+use crate::tools::{
+    market::{price_tools, Period, SingleStockArgs},
+    SHARED,
+};
 use chrono::{Days, NaiveDate};
 
 #[tokio::test]
@@ -7,7 +11,7 @@ async fn caller_and_network_permissions_are_enforced_in_the_registry() {
     let name = uuid::Uuid::new_v4().simple().to_string();
     s.session.get_mut().unwrap().registry = Arc::new(Registry::new(vec![
         yahoo_finance(price_tools()),
-        crate::sec::source(),
+        crate::tools::sec::source(),
         fixture(name.clone()),
     ]));
     assert_eq!(
@@ -307,7 +311,7 @@ async fn public_quotes_obey_scope() {
             .await
             .is_err())
     }
-    let symbol = SingleStock {
+    let symbol = SingleStockArgs {
         symbol: "brk-b".into(),
         days: Period::Count(60),
     }

@@ -1,0 +1,1281 @@
+use super::*;
+use crate::{methods::ConstraintMode, sources::Sources, tools::Caller};
+
+fn query_all_holdings(w: &Warehouse, broker: Option<Broker>, account_id: Option<&str>) -> Value {
+    query_holdings(
+        w,
+        QueryHoldingsArgs {
+            broker,
+            account_id: account_id.map(str::to_owned),
+            symbol: None,
+            asset_class: None,
+            limit: 50,
+        },
+        Caller::Agent,
+    )
+    .unwrap()
+}
+
+fn sync_account(
+    w: &Warehouse,
+    broker: &str,
+    account_id: &str,
+    as_of: &str,
+    nav: f64,
+    cash: f64,
+    positions: Value,
+) -> Value {
+    sync_batch(
+        w,
+        json!({
+            "broker": broker,
+            "accountId": account_id,
+            "asOf": as_of,
+            "netLiquidation": nav,
+            "totalCash": cash,
+            "positions": positions,
+        }),
+        "codex",
+    )
+    .unwrap()
+}
+
+#[test]
+fn sync_computes_derived_metrics_diffs_and_lifo_undo_atomically() {
+    let w = Warehouse::temporary();
+
+    // 1. Initial sync (strict enum schema, auto-derived cost/mv/pnl/weight, zero-qty skipped).
+    let first = sync_batch(
+        &w,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***1234",
+            "accountName": "IBKR Margin",
+            "accountType": "margin",
+            "baseCurrency": "USD",
+            "asOf": "2026-03-01",
+            "totalCash": 20000,
+            "positions": [
+                {"symbol": "nvda", "name": "NVIDIA", "market": "US", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0},
+                {"symbol": "SPY", "assetClass": "etf", "market": "US", "quantity": 50, "avgCost": 500.0, "marketPrice": 520.0},
+                {"symbol": "CLOSED", "quantity": 0, "avgCost": 10.0, "marketPrice": 12.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    assert_eq!(first["broker"], "ibkr");
+    assert_eq!(first["accountKey"], "ibkr:U***1234");
+    assert_eq!(first["isInitialSync"], true);
+    // Market value = 15000 + 26000 = 41000; NAV = 41000 + 20000 = 61000.
+    assert_eq!(first["summary"]["marketValue"], 41000.0);
+    assert_eq!(first["summary"]["netLiquidation"], 61000.0);
+    assert_eq!(first["summary"]["unrealizedPnl"], 4000.0);
+    assert_eq!(first["summary"]["positionsCount"], 2);
+    assert_eq!(first["diff"]["addedCount"], 2);
+    let batch1 = first["batchId"].as_str().unwrap().to_owned();
+
+    // 2. Second sync on next day: NVDA increased, SPY closed, HK stock & option added.
+    let second = sync_batch(
+        &w,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***1234",
+            "accountType": "margin",
+            "baseCurrency": "USD",
+            "asOf": "2026-03-02",
+            "netLiquidation": 68000,
+            "cashBalances": [
+                {"currency": "USD", "amount": 12000, "baseEquivalent": 12000},
+                {"currency": "HKD", "amount": 7800, "baseEquivalent": 1000}
+            ],
+            "positions": [
+                {"symbol": "NVDA", "name": "NVIDIA", "market": "US", "quantity": 120, "avgCost": 125.0, "marketPrice": 160.0},
+                {"symbol": "0700.HK", "name": "Tencent", "market": "HK", "currency": "HKD", "quantity": 100, "avgCost": 380.0, "marketPrice": 420.0},
+                {
+                    "symbol": "NVDA 20260619 180 C",
+                    "underlying": "NVDA",
+                    "assetClass": "option",
+                    "market": "US",
+                    "quantity": 2,
+                    "costBasis": 1400.0,
+                    "marketValue": 1800.0,
+                    "expiry": "2026-06-19",
+                    "strike": 180.0,
+                    "putCall": "C"
+                }
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    assert_eq!(second["isInitialSync"], false);
+    assert_eq!(second["summary"]["totalCash"], 13000.0);
+    assert_eq!(second["summary"]["netLiquidationDelta"], 7000.0);
+    assert_eq!(second["summary"]["totalCashDelta"], -7000.0);
+    assert_eq!(second["diff"]["addedCount"], 2); // 0700.HK + NVDA option
+    assert_eq!(second["diff"]["removedCount"], 1); // SPY
+    assert_eq!(second["diff"]["changedCount"], 1); // NVDA +20
+    assert_eq!(second["diff"]["changed"][0]["quantityDelta"], 20.0);
+    let hk_row = query_all_holdings(&w, Some(Broker::Ibkr), None)["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["symbol"] == "0700.HK")
+        .cloned()
+        .unwrap();
+    assert_eq!(hk_row["market"], "HK");
+    let batch2 = second["batchId"].as_str().unwrap().to_owned();
+
+    // Out-of-order undo of batch1 must fail closed.
+    assert!(undo_batch(&w, &batch1)
+        .unwrap_err()
+        .contains("portfolioBatchSuperseded"));
+
+    // Undo batch2 restores exact batch1 holdings, cash, and removes 2026-03-02 snapshot.
+    let undone2 = undo_batch(&w, &batch2).unwrap();
+    assert_eq!(undone2["undone"], true);
+    assert_eq!(undone2["restoredHoldings"], 2);
+    assert_eq!(undone2["restoredCash"], 1);
+    assert_eq!(undone2["restoredSnapshot"], false);
+
+    let after_undo2 = query_all_holdings(&w, Some(Broker::Ibkr), None);
+    assert_eq!(after_undo2["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(after_undo2["cashBalances"][0]["amount"], 20000.0);
+
+    // Now batch1 can be undone cleanly, leaving the account empty.
+    assert_eq!(undo_batch(&w, &batch1).unwrap()["restoredHoldings"], 0);
+    assert!(undo_batch(&w, &batch1)
+        .unwrap_err()
+        .contains("portfolioBatchAlreadyUndone"));
+
+    let empty = query_snapshots(
+        &w,
+        QuerySnapshotsArgs {
+            broker: None,
+            account_id: None,
+            limit: 30,
+        },
+        Caller::Agent,
+    )
+    .unwrap();
+    assert!(empty["rows"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn rejects_invalid_inputs_and_option_mismatches() {
+    let w = Warehouse::temporary();
+    for bad in [
+        json!({"broker": "Interactive Brokers", "positions": []}),
+        json!({"broker": "ibkr", "positions": [{"symbol": "AAPL", "assetClass": "STK", "quantity": 10}]}),
+        json!({"broker": "ibkr", "positions": [{"symbol": "AAPL", "quantity": 10, "expiry": "2026-06-19"}]}),
+        json!({"broker": "ibkr", "baseCurrency": "US", "positions": []}),
+        json!({"broker": "ibkr", "baseCurrency": "123", "positions": []}),
+        json!({"broker": "ibkr", "positions": [{"symbol": "AAPL", "assetClass": "option", "quantity": 1, "strike": 0.0}]}),
+        json!({"broker": "ibkr", "notes": "x".repeat(601), "positions": []}),
+        json!({"broker": "ibkr", "accountId": "Bearer secret-token", "positions": []}),
+        // Omitting `positions` must be rejected rather than silently liquidating holdings.
+        json!({"broker": "ibkr", "totalCash": 50_000.0}),
+    ] {
+        assert!(sync_batch(&w, bad, "codex").is_err());
+    }
+    // Verify JSON Schema publishes strict enum + pattern + range constraints and requires `positions`.
+    let schema = crate::tools::portfolio::sync_portfolio_spec().parameters;
+    let text = schema.to_string();
+    assert!(text.contains("\"ibkr\"") && text.contains("\"other\""));
+    assert!(text.contains("exclusiveMinimum") && text.contains("^[A-Za-z]{3}$"));
+    let required = schema["required"].as_array().unwrap();
+    assert!(required.iter().any(|v| v == "broker"));
+    assert!(required.iter().any(|v| v == "positions"));
+
+    // Validation errors emit localized keys/payloads rather than raw language-specific text.
+    let bad_date = sync_batch(
+        &w,
+        json!({"broker": "ibkr", "asOf": "2026-02-30", "positions": []}),
+        "codex",
+    )
+    .unwrap_err();
+    let bad_date_json: Value = serde_json::from_str(&bad_date).unwrap();
+    assert_eq!(bad_date_json["key"], "error.portfolioInvalidDate");
+    assert_eq!(bad_date_json["params"]["field"], "asOf");
+    assert_eq!(bad_date_json["params"]["value"], "2026-02-30");
+
+    let bad_account = sync_batch(
+        &w,
+        json!({"broker": "ibkr", "accountId": "Bearer secret", "positions": []}),
+        "codex",
+    )
+    .unwrap_err();
+    assert_eq!(bad_account, "error.portfolioInvalidAccountId");
+}
+
+#[test]
+fn multi_account_isolation_and_same_day_resync_undo() {
+    let w = Warehouse::temporary();
+    let a1_batch = sync_account(
+        &w,
+        "ibkr",
+        "U***1111",
+        "2026-03-15",
+        100_000.0,
+        20_000.0,
+        json!([{"symbol": "NVDA", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0}]),
+    )["batchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sync_account(
+        &w,
+        "ibkr",
+        "U***2222",
+        "2026-03-15",
+        50_000.0,
+        10_000.0,
+        json!([{"symbol": "AAPL", "quantity": 200, "avgCost": 190.0, "marketPrice": 200.0}]),
+    );
+
+    // Re-sync Account A on the same day with an extra position.
+    let a2 = sync_account(
+        &w,
+        "ibkr",
+        "U***1111",
+        "2026-03-15",
+        105_000.0,
+        15_000.0,
+        json!([
+            {"symbol": "NVDA", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0},
+            {"symbol": "GOOG", "quantity": 50, "avgCost": 170.0, "marketPrice": 180.0}
+        ]),
+    );
+    assert_eq!(a2["summary"]["netLiquidationDelta"], 5000.0);
+    assert_eq!(a2["diff"]["addedCount"], 1);
+    assert_eq!(a2["diff"]["unchangedCount"], 1);
+    let a2_batch = a2["batchId"].as_str().unwrap().to_owned();
+
+    // Syncing another broker later must not block Account A's LIFO undo.
+    sync_account(
+        &w,
+        "futu",
+        "HK-88",
+        "2026-03-16",
+        300_000.0,
+        100_000.0,
+        json!([{"symbol": "0700.HK", "market": "HK", "quantity": 500, "avgCost": 360.0, "marketPrice": 400.0}]),
+    );
+
+    let undone = undo_batch(&w, &a2_batch).unwrap();
+    assert_eq!(undone["restoredSnapshot"], true);
+    assert_eq!(undone["restoredHoldings"], 1);
+
+    let a_snaps = query_snapshots(
+        &w,
+        QuerySnapshotsArgs {
+            broker: Some(Broker::Ibkr),
+            account_id: Some("U***1111".into()),
+            limit: 10,
+        },
+        Caller::Agent,
+    )
+    .unwrap();
+    assert_eq!(a_snaps["rows"][0]["net_liquidation"], 100_000.0);
+    assert_eq!(
+        query_all_holdings(&w, Some(Broker::Ibkr), Some("U***2222"))["rows"][0]["symbol"],
+        "AAPL"
+    );
+    assert_eq!(undo_batch(&w, &a1_batch).unwrap()["restoredHoldings"], 0);
+}
+
+#[test]
+fn short_positions_negative_margin_cash_and_full_liquidation() {
+    let w = Warehouse::temporary();
+    let synced = sync_batch(
+        &w,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***7777",
+            "accountType": "margin",
+            "baseCurrency": "USD",
+            "asOf": "2026-03-20T14:30:00Z",
+            "netLiquidation": 84_507.05,
+            "totalCash": -5492.95,
+            "notes": "x".repeat(600),
+            "positions": [
+                {"symbol": "tsla", "assetClass": "equity", "market": "US", "quantity": -100, "avgCost": 250.0, "marketPrice": 225.0},
+                {
+                    "symbol": "NVDA 20260619 120 P",
+                    "underlying": "nvda",
+                    "assetClass": "option",
+                    "market": "US",
+                    "quantity": -2,
+                    "costBasis": -1200.0,
+                    "marketValue": -800.0,
+                    "expiry": "2026-06-19",
+                    "strike": 120.0,
+                    "putCall": "P"
+                }
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    assert_eq!(synced["broker"], "ibkr");
+    assert_eq!(synced["accountType"], "margin");
+    assert_eq!(synced["summary"]["totalCash"], -5492.95);
+
+    let holdings = query_all_holdings(&w, Some(Broker::Ibkr), Some("U***7777"));
+    let tsla = holdings["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["symbol"] == "TSLA")
+        .unwrap();
+    // Short 100 @ 250 -> now 225 => cost_basis=-25000, market_value=-22500, pnl=+2500 (+10%)
+    assert_eq!(tsla["cost_basis"], -25_000.0);
+    assert_eq!(tsla["market_value"], -22_500.0);
+    assert_eq!(tsla["unrealized_pnl"], 2500.0);
+    assert_eq!(tsla["unrealized_pnl_pct"], 10.0);
+
+    // Full liquidation (positions: []) removes all open positions and can be undone cleanly.
+    let liquidated = sync_account(
+        &w,
+        "ibkr",
+        "U***7777",
+        "2026-03-21",
+        90_000.0,
+        90_000.0,
+        json!([]),
+    );
+    assert_eq!(liquidated["summary"]["positionsCount"], 0);
+    assert_eq!(liquidated["diff"]["removedCount"], 2);
+    let liq_batch = liquidated["batchId"].as_str().unwrap();
+    assert_eq!(undo_batch(&w, liq_batch).unwrap()["restoredHoldings"], 2);
+}
+
+#[tokio::test]
+async fn sources_tools_enforce_agent_byte_budget_and_serve_full_dashboard_and_snapshots() {
+    let s = Sources::default();
+    let positions: Vec<Value> = (0..250)
+        .map(|i| {
+            json!({
+                "symbol": format!("SYM{i:03}"),
+                "name": format!("Example Holdings Corporation #{i:03}"),
+                "assetClass": "equity",
+                "quantity": (i + 1) as f64 * 10.0,
+                "avgCost": 50.0,
+                "marketPrice": 55.0 + (i % 10) as f64
+            })
+        })
+        .collect();
+
+    let receipt = sync_batch(
+        &s.warehouse,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***BIG",
+            "asOf": "2026-03-25",
+            "totalCash": 100_000,
+            "positions": positions
+        }),
+        "codex",
+    )
+    .unwrap();
+    assert_eq!(receipt["summary"]["positionsCount"], 250);
+    assert!(receipt.to_string().len() < 32 * 1024);
+
+    // Agent caller gets byte-budget truncated rows; Dashboard gets all 250 rows intact.
+    let agent_out = s
+        .run(
+            Caller::Agent,
+            "portfolio_holdings",
+            json!({"connection": "portfolio", "limit": 500}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_out["truncated"], true);
+    assert!(agent_out.to_string().len() < 60 * 1024);
+    assert!(!agent_out["rows"].as_array().unwrap().is_empty());
+
+    let dash_out = s
+        .run(
+            Caller::Dashboard,
+            "portfolio_holdings",
+            json!({"connection": "portfolio", "limit": 500}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dash_out["truncated"], false);
+    assert_eq!(dash_out["rows"].as_array().unwrap().len(), 250);
+
+    let snapshots = s
+        .run(
+            Caller::Agent,
+            "portfolio_snapshots",
+            json!({"connection": "portfolio"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshots["rows"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn sync_preserves_high_precision_fractional_quantities_and_diffs() {
+    let w = Warehouse::temporary();
+
+    let first = sync_batch(
+        &w,
+        json!({
+            "broker": "robinhood",
+            "accountId": "crypto-1",
+            "asOf": "2026-03-10",
+            "positions": [
+                {
+                    "symbol": "BTC",
+                    "name": "Bitcoin",
+                    "assetClass": "crypto",
+                    "market": "GLOBAL",
+                    "quantity": 0.00001,
+                    "avgCost": 95000.0,
+                    "marketPrice": 100000.0
+                }
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    assert_eq!(first["diff"]["added"][0]["quantity"], 0.00001);
+    assert_eq!(first["topHoldings"][0]["quantity"], 0.00001);
+    assert_eq!(first["topHoldings"][0]["marketValue"], 1.0);
+
+    let stored_first = query_all_holdings(&w, Some(Broker::Robinhood), None);
+    assert_eq!(stored_first["rows"][0]["quantity"], 0.00001);
+    assert_eq!(stored_first["rows"][0]["market_value"], 1.0);
+
+    let second = sync_batch(
+        &w,
+        json!({
+            "broker": "robinhood",
+            "accountId": "crypto-1",
+            "asOf": "2026-03-11",
+            "positions": [
+                {
+                    "symbol": "BTC",
+                    "name": "Bitcoin",
+                    "assetClass": "crypto",
+                    "market": "GLOBAL",
+                    "quantity": 0.000025,
+                    "avgCost": 96000.0,
+                    "marketPrice": 100000.0
+                }
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    assert_eq!(second["diff"]["changedCount"], 1);
+    assert_eq!(second["diff"]["unchangedCount"], 0);
+    assert_eq!(second["diff"]["changed"][0]["previousQuantity"], 0.00001);
+    assert_eq!(second["diff"]["changed"][0]["quantity"], 0.000025);
+    let delta = second["diff"]["changed"][0]["quantityDelta"]
+        .as_f64()
+        .unwrap();
+    assert!((delta - 0.000015).abs() < 1e-12);
+    assert_eq!(second["topHoldings"][0]["quantity"], 0.000025);
+    assert_eq!(second["topHoldings"][0]["marketValue"], 2.5);
+
+    let third = sync_batch(
+        &w,
+        json!({
+            "broker": "robinhood",
+            "accountId": "crypto-1",
+            "asOf": "2026-03-12",
+            "positions": [
+                {
+                    "symbol": "BTC",
+                    "name": "Bitcoin",
+                    "assetClass": "crypto",
+                    "market": "GLOBAL",
+                    "quantity": 0.000025,
+                    "avgCost": 96000.0,
+                    "marketPrice": 100000.0
+                }
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    assert_eq!(third["diff"]["changedCount"], 0);
+    assert_eq!(third["diff"]["unchangedCount"], 1);
+
+    // Low-priced crypto unit prices (< 0.0001) must also preserve full precision.
+    let micro = sync_batch(
+        &w,
+        json!({
+            "broker": "robinhood",
+            "accountId": "crypto-micro",
+            "asOf": "2026-03-12",
+            "positions": [
+                {
+                    "symbol": "PEPE",
+                    "name": "Pepe",
+                    "assetClass": "crypto",
+                    "market": "GLOBAL",
+                    "quantity": 1_000_000.0,
+                    "avgCost": 0.000008,
+                    "marketPrice": 0.00001
+                }
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    assert_eq!(micro["topHoldings"][0]["avgCost"], 0.000008);
+    assert_eq!(micro["topHoldings"][0]["marketPrice"], 0.00001);
+    assert_eq!(micro["topHoldings"][0]["marketValue"], 10.0);
+
+    let stored_micro = query_all_holdings(&w, Some(Broker::Robinhood), Some("crypto-micro"));
+    assert_eq!(stored_micro["rows"][0]["avg_cost"], 0.000008);
+    assert_eq!(stored_micro["rows"][0]["market_price"], 0.00001);
+    assert_eq!(stored_micro["rows"][0]["cost_basis"], 8.0);
+    assert_eq!(stored_micro["rows"][0]["market_value"], 10.0);
+}
+
+#[test]
+fn rejects_stale_as_of_and_missing_positions_without_mutating_state() {
+    let w = Warehouse::temporary();
+
+    let latest = sync_account(
+        &w,
+        "ibkr",
+        "U***5555",
+        "2026-03-30",
+        120_000.0,
+        20_000.0,
+        json!([{"symbol": "NVDA", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0}]),
+    );
+    let latest_batch = latest["batchId"].as_str().unwrap().to_owned();
+
+    // Syncing an older asOf must fail atomically and leave 2026-03-30 holdings/cash intact.
+    let stale_err = sync_batch(
+        &w,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***5555",
+            "asOf": "2026-03-29",
+            "netLiquidation": 110_000.0,
+            "totalCash": 10_000.0,
+            "positions": [
+                {"symbol": "AAPL", "quantity": 50, "avgCost": 190.0, "marketPrice": 200.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap_err();
+    let err_json: Value = serde_json::from_str(&stale_err).unwrap();
+    assert_eq!(err_json["key"], "error.portfolioStaleSnapshot");
+    assert_eq!(err_json["params"]["asOf"], "2026-03-29");
+    assert_eq!(err_json["params"]["latest"], "2026-03-30");
+
+    // Omitting `positions` on an account with holdings must also fail without clearing holdings.
+    assert!(sync_batch(
+        &w,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***5555",
+            "asOf": "2026-03-31",
+            "netLiquidation": 125_000.0,
+            "totalCash": 25_000.0
+        }),
+        "codex",
+    )
+    .is_err());
+
+    // Account holdings, cash, and snapshots remain untouched at 2026-03-30.
+    let holdings = query_all_holdings(&w, Some(Broker::Ibkr), Some("U***5555"));
+    assert_eq!(holdings["asOf"], "2026-03-30");
+    assert_eq!(holdings["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(holdings["rows"][0]["symbol"], "NVDA");
+    assert_eq!(holdings["cashBalances"][0]["amount"], 20_000.0);
+
+    let snapshots = query_snapshots(
+        &w,
+        QuerySnapshotsArgs {
+            broker: Some(Broker::Ibkr),
+            account_id: Some("U***5555".into()),
+            limit: 10,
+        },
+        Caller::Agent,
+    )
+    .unwrap();
+    assert_eq!(snapshots["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshots["rows"][0]["as_of"], "2026-03-30");
+
+    // After undoing 2026-03-30, syncing 2026-03-29 succeeds cleanly.
+    assert_eq!(undo_batch(&w, &latest_batch).unwrap()["undone"], true);
+    let backfilled = sync_account(
+        &w,
+        "ibkr",
+        "U***5555",
+        "2026-03-29",
+        110_000.0,
+        10_000.0,
+        json!([{"symbol": "AAPL", "quantity": 50, "avgCost": 190.0, "marketPrice": 200.0}]),
+    );
+    assert_eq!(backfilled["asOf"], "2026-03-29");
+}
+
+#[test]
+fn distinguishes_dual_listed_positions_by_market_and_currency() {
+    let w = Warehouse::temporary();
+
+    // One IBKR account holding both SAP US ADR (USD) and SAP German ordinary shares (EUR).
+    let first = sync_batch(
+        &w,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***7777",
+            "baseCurrency": "USD",
+            "asOf": "2026-03-28",
+            "netLiquidation": 50_000.0,
+            "totalCash": 5_000.0,
+            "positions": [
+                {
+                    "symbol": "SAP",
+                    "assetClass": "equity",
+                    "market": "US",
+                    "currency": "USD",
+                    "quantity": 100.0,
+                    "avgCost": 250.0,
+                    "marketPrice": 260.0
+                },
+                {
+                    "symbol": "SAP",
+                    "assetClass": "equity",
+                    "market": "GLOBAL",
+                    "currency": "EUR",
+                    "quantity": 80.0,
+                    "avgCost": 220.0,
+                    "marketPrice": 230.0
+                }
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    assert_eq!(first["summary"]["positionsCount"], 2);
+
+    // Changing only the EUR ordinary shares must diff independently without conflating the US ADR.
+    let second = sync_batch(
+        &w,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***7777",
+            "baseCurrency": "USD",
+            "asOf": "2026-03-29",
+            "netLiquidation": 55_000.0,
+            "totalCash": 5_000.0,
+            "positions": [
+                {
+                    "symbol": "SAP",
+                    "assetClass": "equity",
+                    "market": "US",
+                    "currency": "USD",
+                    "quantity": 100.0,
+                    "avgCost": 250.0,
+                    "marketPrice": 265.0
+                },
+                {
+                    "symbol": "SAP",
+                    "assetClass": "equity",
+                    "market": "GLOBAL",
+                    "currency": "EUR",
+                    "quantity": 95.0,
+                    "avgCost": 222.0,
+                    "marketPrice": 235.0
+                }
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    assert_eq!(second["diff"]["changedCount"], 1);
+    assert_eq!(second["diff"]["unchangedCount"], 1);
+    assert_eq!(second["diff"]["changed"][0]["quantityDelta"], 15.0);
+
+    // Duplicate entries for the exact same listing (same symbol, class, market, currency) still fail.
+    let dup_err = sync_batch(
+        &w,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U***7777",
+            "baseCurrency": "USD",
+            "asOf": "2026-03-30",
+            "positions": [
+                {"symbol": "SAP", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 10.0},
+                {"symbol": "SAP", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 20.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap_err();
+    let dup_json: Value = serde_json::from_str(&dup_err).unwrap();
+    assert_eq!(dup_json["key"], "error.portfolioDuplicatePosition");
+}
+
+#[tokio::test]
+async fn portfolio_risk_and_rebalance_check_enforce_profile_constraints() {
+    let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+    let wh = Warehouse::temporary();
+    let dir = wh.test_directory().to_owned();
+
+    // Save enabled Profile with STRICT constraints.
+    let profile: crate::methods::Method = serde_json::from_value(json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "revision": 0,
+        "kind": "profile",
+        "title": "投资画像",
+        "body": "控制单股集中度与换手",
+        "group": "",
+        "tags": [],
+        "scope": "",
+        "quote": "",
+        "enabled": true,
+        "constraints": {
+            "mode": "strict",
+            "maxPositionWeightPct": 40.0,
+            "maxOneWayTurnoverPct": 25.0
+        },
+        "updatedAt": ""
+    }))
+    .unwrap();
+    db.change_method(profile, false).unwrap();
+
+    // Sync current portfolio: AAPL 60%, NVDA 40%.
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U1",
+            "baseCurrency": "USD",
+            "asOf": "2026-06-01",
+            "netLiquidation": 100_000.0,
+            "positions": [
+                {"symbol": "AAPL", "assetClass": "equity", "market": "US", "quantity": 300.0, "marketPrice": 200.0, "marketValue": 60_000.0},
+                {"symbol": "NVDA", "assetClass": "equity", "market": "US", "quantity": 400.0, "marketPrice": 100.0, "marketValue": 40_000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    // Seed 140 days of synthetic stock_daily closes for AAPL and NVDA.
+    let start = NaiveDate::from_ymd_opt(2025, 11, 1).unwrap();
+    wh.with(|conn| {
+        let mut stmt = conn.prepare(
+            "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source) VALUES(?1,?2,?3,'2026-06-01T21:00:00Z','yahoo')",
+        )?;
+        let (mut pa, mut pn) = (180.0_f64, 90.0_f64);
+        for i in 0..145u64 {
+            let d = (start + chrono::Days::new(i)).to_string();
+            pa *= (0.0005 + 0.012 * ((i as f64) * 0.2).sin()).exp();
+            pn *= (0.0008 + 0.025 * ((i as f64) * 0.25 + 1.0).sin()).exp();
+            stmt.execute(params!["AAPL", d, pa])?;
+            stmt.execute(params!["NVDA", d, pn])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let summary = journal_holdings_summary(&wh).unwrap();
+    assert_eq!(summary.len(), 2);
+    assert_eq!(summary[0].symbol, "AAPL");
+    assert_eq!(summary[0].weight_pct, Some(60.0));
+
+    let cfg: crate::sources::Config =
+        serde_json::from_value(json!({"disabled": ["yahoo", "stooq"], "feeds": []})).unwrap();
+    let sources = crate::sources::Sources::with_warehouse(true, cfg, wh, &dir)
+        .unwrap()
+        .with_store(db);
+
+    let risk = sources
+        .run(
+            Caller::Dashboard,
+            "portfolio_risk",
+            json!({"connection": "portfolio"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(risk["status"], "available");
+    assert!(risk["annualizedVolatilityPct"].as_f64().unwrap() > 0.0);
+    assert_eq!(risk["rows"].as_array().unwrap().len(), 2);
+
+    // Violates strict constraints: NVDA target 55% > 40%, turnover 30% > 25%.
+    let bad_plan = sources
+        .run(
+            Caller::Agent,
+            "portfolio_rebalance_check",
+            json!({
+                "connection": "portfolio",
+                "cashTargetWeightPct": 15.0,
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
+                    {"symbol": "NVDA", "targetWeightPct": 55.0, "rationale": "add"}
+                ]
+            }),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_plan["mode"], "strict");
+    assert_eq!(bad_plan["passed"], false);
+    assert!(bad_plan["violations"].as_array().unwrap().len() >= 2);
+    assert!(bad_plan["proposedVolatilityPct"].as_f64().is_some());
+
+    // Caller overrides (`mode: none` or looser strict limits) must never waive saved strict limits.
+    let waived_attempt = sources
+        .run(
+            Caller::Agent,
+            "portfolio_rebalance_check",
+            json!({
+                "connection": "portfolio",
+                "cashTargetWeightPct": 15.0,
+                "constraints": {"mode": "none"},
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
+                    {"symbol": "NVDA", "targetWeightPct": 55.0, "rationale": "add"}
+                ]
+            }),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(waived_attempt["mode"], "strict");
+    assert_eq!(waived_attempt["passed"], false);
+    assert!(waived_attempt["violations"].as_array().unwrap().len() >= 2);
+    assert_eq!(
+        waived_attempt["savedStrictConstraints"]["maxPositionWeightPct"],
+        40.0
+    );
+
+    let loosened_attempt = sources
+        .run(
+            Caller::Agent,
+            "portfolio_rebalance_check",
+            json!({
+                "connection": "portfolio",
+                "cashTargetWeightPct": 15.0,
+                "constraints": {"mode": "strict", "maxPositionWeightPct": 90.0},
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
+                    {"symbol": "NVDA", "targetWeightPct": 55.0, "rationale": "add"}
+                ]
+            }),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(loosened_attempt["mode"], "strict");
+    assert_eq!(loosened_attempt["passed"], false);
+    assert!(loosened_attempt["violations"].as_array().unwrap().len() >= 2);
+
+    // Compliant plan: AAPL 40%, NVDA 40%, Cash 20% (turnover 20% <= 25%, max 40% <= 40%).
+    let ok_plan = sources
+        .run(
+            Caller::Agent,
+            "portfolio_rebalance_check",
+            json!({
+                "connection": "portfolio",
+                "cashTargetWeightPct": 20.0,
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "rebalance"},
+                    {"symbol": "NVDA", "targetWeightPct": 40.0, "rationale": "hold"}
+                ]
+            }),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_plan["passed"], true);
+    assert!(ok_plan["violations"].as_array().unwrap().is_empty());
+
+    // Alias symbol inputs (`NVDA.US`) must match canonical `NVDA` history in `portfolio_risk`.
+    let alias_risk = sources
+        .run(
+            Caller::Agent,
+            "portfolio_risk",
+            json!({
+                "connection": "portfolio",
+                "positions": [
+                    {"symbol": "AAPL.US", "weightPct": 60.0},
+                    {"symbol": "NVDA.US", "weightPct": 40.0}
+                ]
+            }),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(alias_risk["status"], "available");
+    assert_eq!(alias_risk["coveragePct"], 100.0);
+
+    // Full liquidation to 100% cash preserves before/after volatility comparison.
+    let cash_plan = sources
+        .run(
+            Caller::Agent,
+            "portfolio_rebalance_check",
+            json!({
+                "connection": "portfolio",
+                "cashTargetWeightPct": 100.0,
+                "targetAllocations": []
+            }),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cash_plan["proposedVolatilityPct"], 0.0);
+    assert!(cash_plan["currentVolatilityPct"].as_f64().unwrap() > 0.0);
+    assert!(cash_plan["volatilityDeltaPp"].as_f64().unwrap() < 0.0);
+
+    // Add a second account in HKD so aggregate weights across accounts cannot be computed.
+    sync_batch(
+        &sources.warehouse,
+        json!({
+            "broker": "futu",
+            "accountId": "HK1",
+            "baseCurrency": "HKD",
+            "asOf": "2026-06-01",
+            "netLiquidation": 500_000.0,
+            "positions": [
+                {"symbol": "0700.HK", "assetClass": "equity", "market": "HK", "currency": "HKD", "quantity": 1000.0, "marketPrice": 400.0, "marketValue": 400_000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    let multi_cur_risk = sources
+        .run(
+            Caller::Agent,
+            "portfolio_risk",
+            json!({"connection": "portfolio"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi_cur_risk["status"], "insufficient_data");
+    assert!(multi_cur_risk["annualizedVolatilityPct"].is_null());
+    assert_eq!(multi_cur_risk["coveragePct"], 0.0);
+    assert!(!multi_cur_risk["issues"].as_array().unwrap().is_empty());
+
+    let multi_cur_rebal = sources
+        .run(
+            Caller::Agent,
+            "portfolio_rebalance_check",
+            json!({
+                "connection": "portfolio",
+                "cashTargetWeightPct": 20.0,
+                "targetAllocations": [
+                    {"symbol": "AAPL", "targetWeightPct": 40.0},
+                    {"symbol": "NVDA", "targetWeightPct": 40.0}
+                ]
+            }),
+            "",
+            0,
+        )
+        .await
+        .unwrap_err();
+    let err_json: Value = serde_json::from_str(&multi_cur_rebal).unwrap();
+    assert_eq!(err_json["key"], "error.portfolioWeightsUnavailable");
+
+    // An options-only account must report insufficient_data rather than 0% cash volatility.
+    sync_batch(
+        &sources.warehouse,
+        json!({
+            "broker": "robinhood",
+            "accountId": "OPT1",
+            "baseCurrency": "USD",
+            "asOf": "2026-06-01",
+            "netLiquidation": 25_000.0,
+            "positions": [{
+                "symbol": "NVDA260918C00150000",
+                "underlying": "NVDA",
+                "assetClass": "option",
+                "market": "US",
+                "currency": "USD",
+                "quantity": 5.0,
+                "marketPrice": 12.0,
+                "marketValue": 6_000.0,
+                "expiry": "2026-09-18",
+                "strike": 150.0,
+                "putCall": "C"
+            }]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    let opt_risk = sources
+        .run(
+            Caller::Agent,
+            "portfolio_risk",
+            json!({"connection": "portfolio", "broker": "robinhood", "accountId": "OPT1"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_risk["status"], "insufficient_data");
+    assert!(opt_risk["annualizedVolatilityPct"].is_null());
+    assert_eq!(opt_risk["coveragePct"], 0.0);
+    assert!(!opt_risk["issues"].as_array().unwrap().is_empty());
+
+    let opt_rebal = sources
+        .run(
+            Caller::Agent,
+            "portfolio_rebalance_check",
+            json!({
+                "connection": "portfolio",
+                "broker": "robinhood",
+                "accountId": "OPT1",
+                "cashTargetWeightPct": 100.0,
+                "targetAllocations": []
+            }),
+            "",
+            0,
+        )
+        .await
+        .unwrap_err();
+    let opt_err: Value = serde_json::from_str(&opt_rebal).unwrap();
+    assert_eq!(opt_err["key"], "error.portfolioUnsupportedOptionPositions");
+}
+
+#[tokio::test]
+async fn portfolio_plan_enforces_fingerprint_coverage_strict_policy_and_three_way_diff() {
+    let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+    let wh = Warehouse::temporary();
+    let dir = wh.test_directory().to_owned();
+
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U99",
+            "baseCurrency": "USD",
+            "asOf": "2026-06-10",
+            "netLiquidation": 100_000.0,
+            "totalCash": 40_000.0,
+            "positions": [
+                {"symbol": "AAPL", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 200.0, "marketPrice": 200.0, "marketValue": 40_000.0},
+                {"symbol": "NVDA", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 200.0, "marketPrice": 100.0, "marketValue": 20_000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    // Save strict profile enforcing min cash >= 15% and max single position <= 50%.
+    store
+        .change_method(
+            crate::methods::Method {
+                id: uuid::Uuid::new_v4().to_string(),
+                revision: 0,
+                kind: crate::methods::Kind::Profile,
+                title: "核心组合".into(),
+                body: "稳健核心".into(),
+                group: String::new(),
+                tags: vec![],
+                scope: String::new(),
+                quote: String::new(),
+                enabled: true,
+                constraints: Some(crate::methods::PortfolioConstraints {
+                    mode: ConstraintMode::Strict,
+                    min_cash_weight_pct: Some(15.0),
+                    max_position_weight_pct: Some(50.0),
+                    ..Default::default()
+                }),
+                clauses: vec![],
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+
+    let sources = Sources::with_warehouse(true, crate::sources::Config::default(), wh, &dir)
+        .unwrap()
+        .with_store(store.clone());
+
+    let holdings_out = sources
+        .run(
+            Caller::Agent,
+            "portfolio_holdings",
+            json!({"connection": "portfolio", "broker": "ibkr", "accountId": "U99"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    let fp = holdings_out["contextFingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(fp.len(), 32);
+
+    // 1. Stale fingerprint rejected
+    let stale_err = build_portfolio_plan_proposal(
+        &sources,
+        0,
+        json!({
+            "title": "Rebalance",
+            "broker": "ibkr",
+            "accountId": "U99",
+            "contextFingerprint": "deadbeefdeadbeef",
+            "cashTargetWeightPct": 20.0,
+            "targetAllocations": [
+                {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "hold"},
+                {"symbol": "NVDA", "targetWeightPct": 40.0, "rationale": "add"}
+            ],
+            "rationale": "Add NVDA"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale_err, "error.portfolioContextStale");
+
+    // 2. Omitting held symbol (NVDA) rejected (exits must be explicit 0%)
+    let miss_err = build_portfolio_plan_proposal(
+        &sources,
+        0,
+        json!({
+            "title": "Rebalance",
+            "broker": "ibkr",
+            "accountId": "U99",
+            "contextFingerprint": fp,
+            "cashTargetWeightPct": 60.0,
+            "targetAllocations": [
+                {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "hold"}
+            ],
+            "rationale": "Forgot NVDA"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(miss_err.contains("error.portfolioPlanMissingHoldings"));
+
+    // 3. Strict cash violation (< 15%) rejected
+    let strict_err = build_portfolio_plan_proposal(
+        &sources,
+        0,
+        json!({
+            "title": "Too aggressive",
+            "broker": "ibkr",
+            "accountId": "U99",
+            "contextFingerprint": fp,
+            "cashTargetWeightPct": 10.0,
+            "targetAllocations": [
+                {"symbol": "AAPL", "targetWeightPct": 45.0, "rationale": "add"},
+                {"symbol": "NVDA", "targetWeightPct": 45.0, "rationale": "add"}
+            ],
+            "rationale": "Low cash"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(strict_err.contains("error.portfolioStrictPolicyViolation"));
+
+    // 4. Valid plan v1 saves cleanly & v2 shows 3-way diff (previous target vs current actual vs new target)
+    let prop1 = build_portfolio_plan_proposal(
+        &sources,
+        0,
+        json!({
+            "title": "Q2 Target",
+            "broker": "ibkr",
+            "accountId": "U99",
+            "contextFingerprint": fp,
+            "cashTargetWeightPct": 30.0,
+            "targetAllocations": [
+                {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "core"},
+                {"symbol": "NVDA", "targetWeightPct": 30.0, "rationale": "add"}
+            ],
+            "rationale": "Increase NVDA from 20% to 30%"
+        }),
+    )
+    .await
+    .unwrap();
+    let plan1 = save_portfolio_plan(&sources.warehouse, &store, prop1).unwrap();
+    assert_eq!(plan1.revision, 1);
+
+    // Revision 2 trims NVDA target from 30% back to 20% (same as current actual 20% -> target_delta=-10, allocation_gap=0!)
+    let prop2 = build_portfolio_plan_proposal(
+        &sources,
+        0,
+        json!({
+            "title": "Q2 Revised",
+            "broker": "ibkr",
+            "accountId": "U99",
+            "contextFingerprint": fp,
+            "cashTargetWeightPct": 40.0,
+            "targetAllocations": [
+                {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "core"},
+                {"symbol": "NVDA", "targetWeightPct": 20.0, "rationale": "hold at actual"}
+            ],
+            "rationale": "Lower NVDA target back to live 20%"
+        }),
+    )
+    .await
+    .unwrap();
+    let nvda_row = prop2.rows.iter().find(|r| r.symbol == "NVDA").unwrap();
+    assert_eq!(nvda_row.previous_target_weight_pct, Some(30.0));
+    assert_eq!(nvda_row.current_weight_pct, 20.0);
+    assert_eq!(nvda_row.target_weight_pct, 20.0);
+    assert_eq!(nvda_row.target_delta_pp, Some(-10.0));
+    assert_eq!(nvda_row.allocation_gap_pp, 0.0);
+    let plan2 = save_portfolio_plan(&sources.warehouse, &store, prop2).unwrap();
+    assert_eq!(plan2.revision, 2);
+    assert_eq!(plan2.id, plan1.id);
+
+    // Dashboard tool portfolio_plan_diff returns the live 3-way diff (both explicit scope and default scope fallback)
+    let diff_out = sources
+        .run(
+            Caller::Dashboard,
+            "portfolio_plan_diff",
+            json!({"connection": "portfolio", "broker": "ibkr", "accountId": "U99"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff_out["hasPlan"], true);
+    assert_eq!(diff_out["planRevision"], 2);
+    let default_diff = sources
+        .run(
+            Caller::Dashboard,
+            "portfolio_plan_diff",
+            json!({"connection": "portfolio"}),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(default_diff["hasPlan"], true);
+    assert_eq!(default_diff["accountScope"], "ibkr:U99");
+    assert_eq!(default_diff["rows"].as_array().unwrap().len(), 2);
+}

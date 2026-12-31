@@ -1,6 +1,7 @@
 //! US Treasury Fiscal Data official public-domain REST JSON source.
 use super::*;
 use rusqlite::params;
+use schemars::JsonSchema;
 
 const HOST: &str = "api.fiscaldata.treasury.gov";
 const CACHE_TTL: i64 = 43_200; // 12 hours
@@ -9,14 +10,14 @@ const MAX_INCREMENTAL_PAGES: usize = 20;
 
 #[derive(Deserialize, JsonSchema, Default, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum TreasuryDataset {
+pub(crate) enum TreasuryDataset {
     #[default]
     AvgInterestRates,
     TgaCashBalance,
 }
 
 impl TreasuryDataset {
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::AvgInterestRates => "avg_interest_rates",
             Self::TgaCashBalance => "tga_cash_balance",
@@ -57,56 +58,6 @@ pub(crate) fn has_more_pages(payload: &Value, current_page: usize) -> bool {
     payload["links"]["next"]
         .as_str()
         .is_some_and(|next| !next.trim().is_empty())
-}
-
-fn default_limit() -> usize {
-    60
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct TreasuryArgs {
-    #[serde(default)]
-    dataset: TreasuryDataset,
-    #[serde(default = "default_limit")]
-    #[schemars(range(min = 1, max = 250))]
-    limit: usize,
-}
-
-pub fn source() -> ConnectionSource {
-    ConnectionSource {
-        id: "treasury".into(),
-        name: "US Treasury".into(),
-        kind: "treasury",
-        external: true,
-        summary: "美国财政部公开数据 · 国债平均利率与 TGA 账户余额",
-        probe: json!({"name": "treasury_data", "arguments": {"dataset": "avg_interest_rates", "limit": 10}}),
-        tools: vec![SourceTool::new(
-            "treasury_data",
-            "查询美国财政部官方公开数据：avg_interest_rates（各期限国债平均利率，%）或 tga_cash_balance（财政部一般账户 TGA 现金余额，百万美元）。按记录日期倒序返回。",
-            SHARED,
-            json!({
-                "asOf": "date",
-                "rows": [{"dataset": "string", "record_date": "date", "label": "string", "value": "number", "unit": "string"}]
-            }),
-            |ctx, args: TreasuryArgs| {
-                Box::pin(async move {
-                    if !(1..=250).contains(&args.limit) {
-                        return Err("limit 应为 1 至 250".into());
-                    }
-                    sync_dataset(ctx.sources, args.dataset, ctx.epoch).await?;
-                    let cutoff = if ctx.date.is_empty() {
-                        Utc::now().date_naive().to_string()
-                    } else {
-                        chrono::NaiveDate::parse_from_str(ctx.date, "%Y-%m-%d")
-                            .map_err(|_| "请选择有效的截止日期")?
-                            .to_string()
-                    };
-                    read_rows(&ctx.sources.warehouse, args.dataset.key(), &cutoff, args.limit)
-                })
-            },
-        )],
-    }
 }
 
 pub(crate) fn parse_treasury_rows(
@@ -287,7 +238,11 @@ where
     .await
 }
 
-async fn sync_dataset(sources: &Sources, dataset: TreasuryDataset, epoch: u64) -> Result<()> {
+pub(crate) async fn sync_dataset(
+    sources: &Sources,
+    dataset: TreasuryDataset,
+    epoch: u64,
+) -> Result<()> {
     sync_dataset_with(
         &sources.warehouse,
         dataset,
@@ -313,7 +268,7 @@ async fn sync_dataset(sources: &Sources, dataset: TreasuryDataset, epoch: u64) -
     .await
 }
 
-fn read_rows(
+pub(crate) fn read_rows(
     w: &crate::warehouse::Warehouse,
     dataset: &str,
     cutoff: &str,

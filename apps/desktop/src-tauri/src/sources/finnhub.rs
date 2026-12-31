@@ -1,6 +1,6 @@
 //! Finnhub fundamentals, earnings calendar, and analyst recommendations (reuses FINNHUB_API_KEY).
 use super::*;
-use chrono::{Days, NaiveDate};
+use chrono::NaiveDate;
 use rusqlite::{named_params, params};
 
 const HOST: &str = "finnhub.io";
@@ -8,168 +8,12 @@ const METRICS_TTL: i64 = 43_200; // 12 hours (valuation & profitability ratios)
 const CALENDAR_TTL: i64 = 21_600; // 6 hours (earnings calendar)
 const RATINGS_TTL: i64 = 86_400; // 24 hours (monthly analyst recommendation consensus)
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct MetricsArgs {
-    #[schemars(length(min = 1, max = 6))]
-    symbols: Vec<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct CalendarArgs {
-    #[serde(default)]
-    symbol: Option<String>,
-    #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    to: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RatingsArgs {
-    symbol: String,
-}
-
-fn finnhub_token(sources: &Sources) -> Result<String> {
+pub(crate) fn finnhub_token(sources: &Sources) -> Result<String> {
     sources
         .news
         .resolve_finnhub_key(&sources.connection_dir)
         .map(|(key, _, _)| key)
         .ok_or_else(|| "finnhub.missingKey".into())
-}
-
-pub fn source() -> ConnectionSource {
-    ConnectionSource {
-        id: "finnhub".into(),
-        name: "Finnhub".into(),
-        kind: "finnhub",
-        external: true,
-        summary: "基础估值比率、财报日历与分析师评级（复用 FINNHUB_API_KEY）",
-        probe: json!({"name": "finnhub_metrics", "arguments": {"symbols": ["AAPL"]}}),
-        tools: vec![
-            SourceTool::new(
-                "finnhub_metrics",
-                "通过 Finnhub 查询 1 到 6 只美股的基础估值与盈利能力比率（市值、PE TTM、PS TTM、PB、Beta、52周高低点、股息率、营收/EPS 同比增速、毛利率、营业利润率、净利率、ROE/ROA）。需配置 FINNHUB_API_KEY。",
-                SHARED,
-                json!({
-                    "asOf": "timestamp",
-                    "rows": [{
-                        "symbol": "string", "observed_at": "timestamp", "market_cap_m": "number | null",
-                        "pe_ttm": "number | null", "ps_ttm": "number | null", "pb_quarterly": "number | null",
-                        "beta": "number | null", "week52_high": "number | null", "week52_low": "number | null",
-                        "dividend_yield_pct": "number | null", "revenue_growth_ttm_yoy": "number | null",
-                        "eps_growth_ttm_yoy": "number | null", "gross_margin_ttm": "number | null",
-                        "operating_margin_ttm": "number | null", "net_margin_ttm": "number | null",
-                        "roe_ttm": "number | null", "roa_ttm": "number | null"
-                    }]
-                }),
-                |ctx, args: MetricsArgs| {
-                    Box::pin(async move {
-                        let mut tickers = Vec::new();
-                        let mut seen = BTreeSet::new();
-                        for raw in args.symbols {
-                            let sym = Sources::validated_equity_symbol(raw)?;
-                            if seen.insert(sym.clone()) {
-                                tickers.push(sym);
-                            }
-                        }
-                        if tickers.is_empty() || tickers.len() > 6 {
-                            return Err("请提供 1 至 6 个不重复的美股代码".into());
-                        }
-                        let token = finnhub_token(ctx.sources)?;
-                        let futs = tickers
-                            .iter()
-                            .map(|sym| {
-                                let sources = ctx.sources;
-                                let token = token.as_str();
-                                let epoch = ctx.epoch;
-                                let sym = sym.as_str();
-                                Box::pin(async move {
-                                    sync_metrics(sources, token, sym, epoch).await
-                                })
-                                    as crate::warehouse::transport::BoxFuture<'_, Result<Value>>
-                            })
-                            .collect();
-                        let rows = crate::warehouse::transport::try_join_all(futs).await?;
-                        let mut as_of = String::new();
-                        for row in &rows {
-                            if let Some(t) = row["observed_at"].as_str() {
-                                if t > as_of.as_str() {
-                                    as_of = t.to_owned();
-                                }
-                            }
-                        }
-                        Ok(json!({"asOf": as_of, "rows": rows}))
-                    })
-                },
-            ),
-            SourceTool::new(
-                "earnings_calendar",
-                "查询 Finnhub 财报日历（支持按单个 symbol 筛选，或指定 from/to 日期范围，默认过去 14 天至未来 45 天），返回披露日、盘前/盘后时段及 EPS/营收预期与实际值。需配置 FINNHUB_API_KEY。",
-                SHARED,
-                json!({
-                    "asOf": "timestamp",
-                    "rows": [{
-                        "symbol": "string", "report_date": "date", "hour": "string",
-                        "quarter": "integer | null", "year": "integer | null",
-                        "eps_estimate": "number | null", "eps_actual": "number | null",
-                        "revenue_estimate": "number | null", "revenue_actual": "number | null"
-                    }]
-                }),
-                |ctx, args: CalendarArgs| {
-                    Box::pin(async move {
-                        let token = finnhub_token(ctx.sources)?;
-                        let today = Utc::now().date_naive();
-                        let from = match args.from {
-                            Some(s) if !s.trim().is_empty() => {
-                                NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-                                    .map_err(|_| "无效的开始日期 from（格式 YYYY-MM-DD）")?
-                            }
-                            _ => today - Days::new(14),
-                        };
-                        let to = match args.to {
-                            Some(s) if !s.trim().is_empty() => {
-                                NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-                                    .map_err(|_| "无效的结束日期 to（格式 YYYY-MM-DD）")?
-                            }
-                            _ => today + Days::new(45),
-                        };
-                        if to < from || (to - from).num_days() > 366 {
-                            return Err("日期范围无效（最多查询 366 天）".into());
-                        }
-                        let sym = match args.symbol.filter(|s| !s.trim().is_empty()) {
-                            Some(s) => Some(Sources::validated_equity_symbol(s)?),
-                            None => None,
-                        };
-                        sync_calendar(ctx.sources, &token, sym.as_deref(), from, to, ctx.epoch)
-                            .await
-                    })
-                },
-            ),
-            SourceTool::new(
-                "analyst_ratings",
-                "查询单只美股近几个月的华尔街分析师评级分布趋势（强买/买入/持有/卖出/强卖人数及看多占比）。需配置 FINNHUB_API_KEY。",
-                SHARED,
-                json!({
-                    "asOf": "date",
-                    "rows": [{
-                        "symbol": "string", "period": "date", "strong_buy": "integer",
-                        "buy": "integer", "hold": "integer", "sell": "integer",
-                        "strong_sell": "integer", "total": "integer", "buy_pct": "number | null"
-                    }]
-                }),
-                |ctx, args: RatingsArgs| {
-                    Box::pin(async move {
-                        let sym = Sources::validated_equity_symbol(args.symbol)?;
-                        let token = finnhub_token(ctx.sources)?;
-                        sync_ratings(ctx.sources, &token, &sym, ctx.epoch).await
-                    })
-                },
-            ),
-        ],
-    }
 }
 
 fn num(v: &Value) -> Option<f64> {
@@ -223,7 +67,12 @@ pub(crate) fn parse_metrics(symbol: &str, data: &Value) -> Result<FinnhubMetrics
     })
 }
 
-async fn sync_metrics(sources: &Sources, token: &str, symbol: &str, epoch: u64) -> Result<Value> {
+pub(crate) async fn sync_metrics(
+    sources: &Sources,
+    token: &str,
+    symbol: &str,
+    epoch: u64,
+) -> Result<Value> {
     let w = &sources.warehouse;
     let key = format!("finnhub/metrics/{symbol}");
     let _guard = w.lock(&key).await;
@@ -456,7 +305,7 @@ pub(crate) fn persist_calendar_items(
     Ok(written)
 }
 
-async fn sync_calendar(
+pub(crate) async fn sync_calendar(
     sources: &Sources,
     token: &str,
     symbol: Option<&str>,
@@ -602,7 +451,12 @@ fn map_calendar_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-async fn sync_ratings(sources: &Sources, token: &str, symbol: &str, epoch: u64) -> Result<Value> {
+pub(crate) async fn sync_ratings(
+    sources: &Sources,
+    token: &str,
+    symbol: &str,
+    epoch: u64,
+) -> Result<Value> {
     let w = &sources.warehouse;
     let key = format!("finnhub/ratings/{symbol}");
     let _guard = w.lock(&key).await;

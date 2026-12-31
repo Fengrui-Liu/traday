@@ -6,7 +6,11 @@
 //!   or risky-weight coverage (< 80%) are insufficient.
 //! - Strict constraints report every violation explicitly and cannot be self-waived by an agent.
 use crate::{
-    methods::{ConstraintMode, PolicyClause, PolicyOp, PolicyScope, PortfolioConstraints},
+    journal::{ArgumentSide, ConditionRole, JournalEntry, ResearchClaim},
+    methods::{
+        ConstraintMode, GroupFilterKey, PolicyClause, PolicyMetric, PolicyOp, PolicyScope,
+        PortfolioConstraints, RequiredClaimKind,
+    },
     sources::Sources,
     tools::i18n_err,
 };
@@ -743,18 +747,75 @@ fn clause_bound_text(clause: &PolicyClause) -> String {
     }
 }
 
-/// Evaluates composable declarative `PolicyClause` rules (`Position`, `Group`, `Portfolio`)
-/// against a computed `ConstraintEvaluation`, symbol metadata attributes (e.g. `market`,
-/// `asset_class`, `currency`), and optional EWMA annualized volatility.
+fn entry_satisfies_claim_kind(entry: &JournalEntry, kind: RequiredClaimKind) -> bool {
+    match kind {
+        RequiredClaimKind::Distribution => entry.claims.iter().any(
+            |c| matches!(c, ResearchClaim::Distribution { outcomes, .. } if !outcomes.is_empty()),
+        ) || entry.target_bear.is_some()
+            || entry.target_base.is_some()
+            || entry.target_bull.is_some(),
+        RequiredClaimKind::DistributionProb100 => entry.claims.iter().any(|c| {
+            matches!(
+                c,
+                ResearchClaim::Distribution { outcomes, .. }
+                    if !outcomes.is_empty() && outcomes.iter().all(|o| o.probability_pct.is_some())
+            )
+        }),
+        RequiredClaimKind::ConditionInvalidation => {
+            !entry.invalidation.trim().is_empty()
+                || entry.claims.iter().any(|c| {
+                    matches!(
+                        c,
+                        ResearchClaim::Condition {
+                            role: ConditionRole::Invalidation,
+                            ..
+                        }
+                    )
+                })
+        }
+        RequiredClaimKind::ConditionEntryLimit => entry.claims.iter().any(|c| {
+            matches!(
+                c,
+                ResearchClaim::Condition {
+                    role: ConditionRole::EntryLimit,
+                    ..
+                }
+            )
+        }),
+        RequiredClaimKind::ArgumentBull => entry.claims.iter().any(|c| {
+            matches!(
+                c,
+                ResearchClaim::Argument {
+                    side: ArgumentSide::Bull,
+                    ..
+                }
+            )
+        }),
+        RequiredClaimKind::ArgumentBear => entry.claims.iter().any(|c| {
+            matches!(
+                c,
+                ResearchClaim::Argument {
+                    side: ArgumentSide::Bear,
+                    ..
+                }
+            )
+        }),
+    }
+}
+
+/// Evaluates composable declarative `PolicyClause` rules (`Group`, `Portfolio`, `Research`)
+/// against a computed `ConstraintEvaluation`, symbol metadata attributes (`market`,
+/// `asset_class`, `currency`), optional EWMA annualized volatility, and latest journal entries.
 ///
 /// Hard invariant: any failing `Strict` clause fails closed (`eval.passed = false`,
 /// `eval.mode = ConstraintMode::Strict`) — including when `portfolio.ewma_volatility_pct`
-/// is unavailable (`insufficient_data`).
+/// is unavailable (`insufficient_data`) or when a required research claim is missing.
 pub fn evaluate_policy_clauses(
     clauses: &[PolicyClause],
     eval: &mut ConstraintEvaluation,
     symbol_attrs: &BTreeMap<String, BTreeMap<String, String>>,
     proposed_volatility_pct: Option<f64>,
+    latest_journal: &BTreeMap<String, JournalEntry>,
 ) {
     let mut strict_failed = false;
     let mut any_strict = eval.mode == ConstraintMode::Strict;
@@ -768,7 +829,7 @@ pub fn evaluate_policy_clauses(
     };
 
     for clause in clauses {
-        if clause.enforcement == ConstraintMode::None || clause.scope == PolicyScope::Research {
+        if clause.enforcement == ConstraintMode::None {
             continue;
         }
         if clause.enforcement == ConstraintMode::Strict {
@@ -776,86 +837,71 @@ pub fn evaluate_policy_clauses(
         }
         let bound = clause_bound_text(clause);
         match clause.scope {
-            PolicyScope::Position => {
-                for row in &eval.rows {
-                    let active = if clause.metric == "position.weight_pct" {
-                        row.target_weight_pct > EPSILON
-                    } else {
-                        true
-                    };
-                    if !active {
-                        continue;
-                    }
-                    let actual = match clause.metric.as_str() {
-                        "position.weight_pct" => row.target_weight_pct,
-                        "position.weight_delta_pp" => row.weight_delta_pp.abs(),
-                        _ => continue,
-                    };
-                    if !check_numeric_clause(actual, clause) {
-                        push_violation(
-                            format!(
-                                "[{}] {} {}={:.2} violates {}",
-                                clause.label, row.symbol, clause.metric, actual, bound
-                            ),
-                            clause.enforcement,
-                        );
-                    }
-                }
-            }
             PolicyScope::Group => {
-                let (Some(fk), Some(fv)) =
-                    (clause.filter_key.as_deref(), clause.filter_value.as_deref())
+                let (Some(fk), Some(fv)) = (clause.filter_key, clause.filter_value.as_deref())
                 else {
                     continue;
                 };
-                let target_val = fv.to_ascii_lowercase();
-                let group_weight: f64 = eval
-                    .rows
-                    .iter()
-                    .filter(|row| {
-                        if fk == "symbol" {
-                            row.symbol.eq_ignore_ascii_case(fv)
-                        } else {
-                            symbol_attrs
-                                .get(&row.symbol)
-                                .and_then(|attrs| attrs.get(fk))
-                                .is_some_and(|val| val.to_ascii_lowercase() == target_val)
+                let fk_str = fk.as_str();
+                let matches_group = |row: &&AllocationDeltaRow| {
+                    if fk == GroupFilterKey::Symbol {
+                        row.symbol.eq_ignore_ascii_case(fv)
+                    } else {
+                        symbol_attrs
+                            .get(&row.symbol)
+                            .and_then(|attrs| attrs.get(fk_str))
+                            .is_some_and(|val| val.eq_ignore_ascii_case(fv))
+                    }
+                };
+                match clause.metric {
+                    PolicyMetric::GroupWeightPct => {
+                        let group_weight: f64 = eval
+                            .rows
+                            .iter()
+                            .filter(matches_group)
+                            .map(|row| row.target_weight_pct)
+                            .sum();
+                        if !check_numeric_clause(group_weight, clause) {
+                            push_violation(
+                                format!(
+                                    "[{}] group({fk_str}={fv}) weight={group_weight:.2}% violates {bound}",
+                                    clause.label
+                                ),
+                                clause.enforcement,
+                            );
                         }
-                    })
-                    .map(|row| row.target_weight_pct)
-                    .sum();
-                if !check_numeric_clause(group_weight, clause) {
-                    push_violation(
-                        format!(
-                            "[{}] group({fk}={fv}) weight={group_weight:.2}% violates {bound}",
-                            clause.label
-                        ),
-                        clause.enforcement,
-                    );
+                    }
+                    PolicyMetric::GroupCount => {
+                        let group_count = eval
+                            .rows
+                            .iter()
+                            .filter(|row| row.target_weight_pct > EPSILON && matches_group(row))
+                            .count() as f64;
+                        if !check_numeric_clause(group_count, clause) {
+                            push_violation(
+                                format!(
+                                    "[{}] group({fk_str}={fv}) count={group_count:.0} violates {bound}",
+                                    clause.label
+                                ),
+                                clause.enforcement,
+                            );
+                        }
+                    }
+                    _ => continue,
                 }
             }
             PolicyScope::Portfolio => {
-                let actual_opt = match clause.metric.as_str() {
-                    "portfolio.cash_weight_pct" => Some(eval.metrics.cash_target_weight_pct),
-                    "portfolio.holdings_count" => Some(f64::from(eval.metrics.holdings)),
-                    "portfolio.new_positions" => Some(f64::from(eval.metrics.new_positions)),
-                    "portfolio.adjusted_positions" => {
-                        Some(f64::from(eval.metrics.adjusted_positions))
-                    }
-                    "portfolio.one_way_turnover_pct" => Some(eval.metrics.one_way_turnover_pct),
-                    "portfolio.largest_weight_delta_pp" => {
-                        Some(eval.metrics.largest_weight_change_pct_points)
-                    }
-                    "portfolio.ewma_volatility_pct" => proposed_volatility_pct,
-                    _ => continue,
-                };
-                match actual_opt {
+                if clause.metric != PolicyMetric::PortfolioEwmaVolatilityPct {
+                    continue;
+                }
+                let metric_name = clause.metric.as_str();
+                match proposed_volatility_pct {
                     Some(actual) => {
                         if !check_numeric_clause(actual, clause) {
                             push_violation(
                                 format!(
-                                    "[{}] {}={actual:.2} violates {bound}",
-                                    clause.label, clause.metric
+                                    "[{}] {metric_name}={actual:.2} violates {bound}",
+                                    clause.label
                                 ),
                                 clause.enforcement,
                             );
@@ -865,15 +911,38 @@ pub fn evaluate_policy_clauses(
                         // Strict volatility cap fails closed when EWMA history/coverage is insufficient.
                         push_violation(
                             format!(
-                                "[{}] {} is unavailable (insufficient EWMA data to verify {bound})",
-                                clause.label, clause.metric
+                                "[{}] {metric_name} is unavailable (insufficient EWMA data to verify {bound})",
+                                clause.label
                             ),
                             clause.enforcement,
                         );
                     }
                 }
             }
-            PolicyScope::Research => {}
+            PolicyScope::Research => {
+                let (PolicyMetric::ResearchRequireClaim, Some(required)) =
+                    (clause.metric, clause.required_claim_kind)
+                else {
+                    continue;
+                };
+                for row in eval.rows.iter().filter(|r| r.target_weight_pct > EPSILON) {
+                    let sym = Sources::canonical_symbol(&row.symbol);
+                    let satisfied = latest_journal
+                        .get(&sym)
+                        .is_some_and(|entry| entry_satisfies_claim_kind(entry, required));
+                    if !satisfied {
+                        push_violation(
+                            format!(
+                                "[{}] {} missing required research claim ({})",
+                                clause.label,
+                                row.symbol,
+                                required.as_str()
+                            ),
+                            clause.enforcement,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1060,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_clauses_enforce_group_caps_and_fail_closed_on_missing_ewma_vol() {
+    fn policy_clauses_enforce_group_vol_and_research_discipline() {
         let current = vec![
             PositionWeight {
                 symbol: "NVDA".into(),
@@ -1073,7 +1142,8 @@ mod tests {
         ];
         let targets = vec![
             ("NVDA".into(), 50.0, "hold".into()),
-            ("0700.HK".into(), 40.0, "hk".into()),
+            ("0700.HK".into(), 25.0, "hk1".into()),
+            ("9988.HK".into(), 15.0, "hk2".into()),
         ];
         let mut eval =
             evaluate_constraints(&PortfolioConstraints::default(), &current, &targets, 10.0)
@@ -1085,17 +1155,34 @@ mod tests {
             "0700.HK".into(),
             BTreeMap::from([("market".into(), "HK".into())]),
         );
+        attrs.insert(
+            "9988.HK".into(),
+            BTreeMap::from([("market".into(), "HK".into())]),
+        );
         let clauses = vec![
             PolicyClause {
                 id: "hk-cap".into(),
                 label: "HK market cap".into(),
                 enforcement: ConstraintMode::Strict,
                 scope: PolicyScope::Group,
-                metric: "group.weight_pct".into(),
+                metric: PolicyMetric::GroupWeightPct,
                 op: PolicyOp::Lte,
                 threshold: Some(30.0),
                 threshold_max: None,
-                filter_key: Some("market".into()),
+                filter_key: Some(GroupFilterKey::Market),
+                filter_value: Some("HK".into()),
+                required_claim_kind: None,
+            },
+            PolicyClause {
+                id: "hk-count".into(),
+                label: "HK position count".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Group,
+                metric: PolicyMetric::GroupCount,
+                op: PolicyOp::Lte,
+                threshold: Some(1.0),
+                threshold_max: None,
+                filter_key: Some(GroupFilterKey::Market),
                 filter_value: Some("HK".into()),
                 required_claim_kind: None,
             },
@@ -1104,7 +1191,7 @@ mod tests {
                 label: "EWMA volatility cap".into(),
                 enforcement: ConstraintMode::Strict,
                 scope: PolicyScope::Portfolio,
-                metric: "portfolio.ewma_volatility_pct".into(),
+                metric: PolicyMetric::PortfolioEwmaVolatilityPct,
                 op: PolicyOp::Lte,
                 threshold: Some(25.0),
                 threshold_max: None,
@@ -1112,12 +1199,90 @@ mod tests {
                 filter_value: None,
                 required_claim_kind: None,
             },
+            PolicyClause {
+                id: "req-invalidation".into(),
+                label: "Invalidation required".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Research,
+                metric: PolicyMetric::ResearchRequireClaim,
+                op: PolicyOp::Require,
+                threshold: None,
+                threshold_max: None,
+                filter_key: None,
+                filter_value: None,
+                required_claim_kind: Some(RequiredClaimKind::ConditionInvalidation),
+            },
         ];
 
-        // Missing EWMA vol + HK weight 40% > 30% => both strict violations triggered
-        evaluate_policy_clauses(&clauses, &mut eval, &attrs, None);
+        // Journal has invalidation for NVDA only; 0700.HK and 9988.HK lack it.
+        let mut journal = BTreeMap::new();
+        journal.insert(
+            "NVDA".into(),
+            JournalEntry {
+                id: "e1".into(),
+                revision: 1,
+                symbol: "NVDA".into(),
+                company_name: String::new(),
+                session_date: "2026-04-01".into(),
+                stance: crate::journal::Stance::Holding,
+                previous_stance: None,
+                direction: None,
+                conviction: None,
+                anchor_price: Some(120.0),
+                anchor_change_pct: None,
+                target_bear: None,
+                target_base: Some(150.0),
+                target_bull: None,
+                target_horizon_days: None,
+                target_horizon_unit: crate::calendar::HorizonUnit::CalendarDays,
+                target_date: String::new(),
+                target_calendar_version: String::new(),
+                summary: "NVDA thesis".into(),
+                analysis: String::new(),
+                invalidation: "Data center margin < 65%".into(),
+                review_date: String::new(),
+                review_note: String::new(),
+                catalysts: vec![],
+                claims: vec![],
+                tags: vec![],
+                review_verdict: None,
+                source_quote: String::new(),
+                updated_at: String::new(),
+            },
+        );
+
+        // HK weight 40% > 30%, HK count 2 > 1, EWMA vol unavailable, 0700.HK & 9988.HK missing invalidation
+        evaluate_policy_clauses(&clauses, &mut eval, &attrs, None, &journal);
         assert_eq!(eval.mode, ConstraintMode::Strict);
         assert!(!eval.passed);
-        assert_eq!(eval.violations.len(), 2);
+        assert_eq!(eval.violations.len(), 5);
+        assert!(!eval.violations.iter().any(|v| v.contains("NVDA")));
+
+        // Guidance research clause flags violation without failing `passed`
+        let mut guidance_eval =
+            evaluate_constraints(&PortfolioConstraints::default(), &current, &targets, 10.0)
+                .unwrap();
+        let guidance_clause = vec![PolicyClause {
+            id: "req-prob".into(),
+            label: "Prob 100 distribution".into(),
+            enforcement: ConstraintMode::Guidance,
+            scope: PolicyScope::Research,
+            metric: PolicyMetric::ResearchRequireClaim,
+            op: PolicyOp::Require,
+            threshold: None,
+            threshold_max: None,
+            filter_key: None,
+            filter_value: None,
+            required_claim_kind: Some(RequiredClaimKind::DistributionProb100),
+        }];
+        evaluate_policy_clauses(
+            &guidance_clause,
+            &mut guidance_eval,
+            &attrs,
+            Some(18.0),
+            &journal,
+        );
+        assert!(guidance_eval.passed);
+        assert_eq!(guidance_eval.violations.len(), 3);
     }
 }

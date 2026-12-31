@@ -5,9 +5,14 @@
 //! - Wilder RSI is labeled explicitly (`rsi_method: "wilder"`), never confused with simple averages.
 //! - Missing history, missing OHLCV volume, or non-overlapping benchmark dates return `null` +
 //!   explicit `issues` — never fabricated zeros or extrapolated windows.
-use super::*;
+use super::{SourceTool, SHARED};
+use crate::sources::{classify_market_symbol, Bar, History};
 use chrono::{Months, NaiveDate};
 use rusqlite::OptionalExtension;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -315,7 +320,7 @@ pub(crate) fn compute_indicators_from_history(
     })
 }
 
-pub(super) fn indicator_tool() -> SourceTool {
+pub(crate) fn indicator_tool() -> SourceTool {
     SourceTool::new(
         "stock_indicators",
         "基于 stock_daily（及已缓存财报日历）确定性计算单只标的的标准技术、流动性与基准相对收益指标：MA20/MA50/MA200、MA50/200 乖离率、Wilder RSI（默认14）、52周高低距、3个月高低区间（注明价格口径）、20日年化实现波动率、均成交额 ADV 与量比、Finnhub 盈余惊喜，以及可选基准（如 SPY/QQQ）同期对齐相对收益。数据不足时明确留空并在 issues 标注缺口，绝不编造。",
@@ -341,11 +346,11 @@ pub(super) fn indicator_tool() -> SourceTool {
         }),
         |ctx, args: StockIndicatorsArgs| {
             Box::pin(async move {
-                let (symbol, _) = prices::classify_market_symbol(&args.symbol)?;
+                let (symbol, _) = classify_market_symbol(&args.symbol)?;
                 let history = ctx.sources.history(&symbol, ctx.epoch).await?;
                 let bench_data = match args.benchmark.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(raw_bench) => {
-                        let (bench_sym, _) = prices::classify_market_symbol(raw_bench)?;
+                        let (bench_sym, _) = classify_market_symbol(raw_bench)?;
                         let bench_hist = ctx.sources.history(&bench_sym, ctx.epoch).await?;
                         Some((bench_sym, bench_hist))
                     }

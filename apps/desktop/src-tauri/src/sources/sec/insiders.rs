@@ -160,7 +160,7 @@ pub(super) fn strip_xslt_prefix(doc: &str) -> &str {
     }
 }
 
-pub(super) async fn fetch_insider_trades(
+pub(crate) async fn fetch_insider_trades(
     sources: &Sources,
     epoch: u64,
     symbol: &str,

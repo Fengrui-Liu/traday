@@ -255,7 +255,7 @@ pub(crate) fn extract_company_facts(
     rows
 }
 
-pub(super) async fn fetch_company_facts_context(
+pub(crate) async fn fetch_company_facts_context(
     sources: &Sources,
     epoch: u64,
     symbol: &str,

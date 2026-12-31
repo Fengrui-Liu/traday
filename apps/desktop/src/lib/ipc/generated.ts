@@ -50,11 +50,17 @@ export type Kind = "profile" | "rule" | "experience";
 
 export type ConstraintMode = "none" | "guidance" | "strict";
 
-export type PolicyScope = "position" | "group" | "portfolio" | "research";
+export type PolicyScope = "group" | "portfolio" | "research";
 
 export type PolicyOp = "lte" | "gte" | "between" | "require";
 
-export type PolicyClause = { id: string, label: string, enforcement: ConstraintMode, scope: PolicyScope, metric: string, op: PolicyOp, threshold?: number | null, thresholdMax?: number | null, filterKey?: string | null, filterValue?: string | null, requiredClaimKind?: string | null, };
+export type PolicyMetric = "group.weight_pct" | "group.count" | "portfolio.ewma_volatility_pct" | "research.require_claim";
+
+export type GroupFilterKey = "market" | "asset_class" | "currency" | "symbol";
+
+export type RequiredClaimKind = "distribution" | "distribution_prob_100" | "condition_invalidation" | "condition_entry_limit" | "argument_bull" | "argument_bear";
+
+export type PolicyClause = { id: string, label: string, enforcement: ConstraintMode, scope: PolicyScope, metric: PolicyMetric, op: PolicyOp, threshold?: number | null, thresholdMax?: number | null, filterKey?: GroupFilterKey | null, filterValue?: string | null, requiredClaimKind?: RequiredClaimKind | null, };
 
 export type PortfolioConstraints = { mode: ConstraintMode, minCashWeightPct?: number | null, minPositionWeightPct?: number | null, maxPositionWeightPct?: number | null, maxHoldings?: number | null, maxNewPositions?: number | null, maxAdjustedPositions?: number | null, maxOneWayTurnoverPct?: number | null, maxWeightChangePctPoints?: number | null, };
 

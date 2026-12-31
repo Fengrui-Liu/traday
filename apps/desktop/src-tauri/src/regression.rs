@@ -247,7 +247,7 @@ async fn live_composable_primitives_suite() {
         },
         links::{CreateEntityLinkInput, EntityKind, EntityLinkQuery, LinkRelation},
         methods::{
-            ConstraintMode, Kind, Method, PolicyClause, PolicyOp, PolicyScope,
+            ConstraintMode, Kind, Method, PolicyClause, PolicyMetric, PolicyOp, PolicyScope,
             PortfolioConstraints, Research,
         },
         portfolio::{self, PortfolioPlanProposal},
@@ -308,7 +308,7 @@ async fn live_composable_primitives_suite() {
                     label: "组合 EWMA 年化波动率参考上限 35%".into(),
                     enforcement: ConstraintMode::Guidance,
                     scope: PolicyScope::Portfolio,
-                    metric: "portfolio.ewma_volatility_pct".into(),
+                    metric: PolicyMetric::PortfolioEwmaVolatilityPct,
                     op: PolicyOp::Lte,
                     threshold: Some(35.0),
                     threshold_max: None,
@@ -371,32 +371,27 @@ async fn live_composable_primitives_suite() {
     // Seed mixed-horizon journal entries for AAPL (30D calendar_days) & MSFT (180D us_trading_days)
     // plus an unquoted ticker ZZZZQ (anchor_price = 123.45, no stock_daily rows).
     let make_entry = |sym: &str,
-                      date: &str,
                       stance: Stance,
-                      anchor: f64,
-                      bear: f64,
-                      base: f64,
-                      bull: f64,
-                      horizon_days: Option<u16>,
-                      unit: HorizonUnit,
+                      prices: (f64, f64, f64, f64),
+                      horizon: (u16, HorizonUnit),
                       summary: &str| {
         JournalEntry {
             id: Uuid::new_v4().to_string(),
             revision: 0,
             symbol: sym.into(),
             company_name: String::new(),
-            session_date: date.into(),
+            session_date: yesterday.clone(),
             stance,
             previous_stance: None,
             direction: Some(ResearchDirection::Bullish),
             conviction: Some(Conviction::Medium),
-            anchor_price: Some(anchor),
+            anchor_price: Some(prices.0),
             anchor_change_pct: None,
-            target_bear: Some(bear),
-            target_base: Some(base),
-            target_bull: Some(bull),
-            target_horizon_days: horizon_days,
-            target_horizon_unit: unit,
+            target_bear: Some(prices.1),
+            target_base: Some(prices.2),
+            target_bull: Some(prices.3),
+            target_horizon_days: Some(horizon.0),
+            target_horizon_unit: horizon.1,
             target_date: String::new(),
             target_calendar_version: String::new(),
             summary: summary.into(),
@@ -412,54 +407,31 @@ async fn live_composable_primitives_suite() {
             updated_at: String::new(),
         }
     };
-    db.save_journal_entry(
+    for entry in [
         make_entry(
             "AAPL",
-            &yesterday,
             Stance::Holding,
-            250.0,
-            220.0,
-            265.0,
-            290.0,
-            Some(30),
-            HorizonUnit::CalendarDays,
+            (250.0, 220.0, 265.0, 290.0),
+            (30, HorizonUnit::CalendarDays),
             "服务业务稳定，短期 30 个自然日目标 265 美元。",
         ),
-        false,
-    )
-    .unwrap();
-    db.save_journal_entry(
         make_entry(
             "MSFT",
-            &yesterday,
             Stance::Holding,
-            400.0,
-            360.0,
-            460.0,
-            510.0,
-            Some(180),
-            HorizonUnit::UsTradingDays,
+            (400.0, 360.0, 460.0, 510.0),
+            (180, HorizonUnit::UsTradingDays),
             "云业务稳健，中期 180 个美股交易日目标 460 美元。",
         ),
-        false,
-    )
-    .unwrap();
-    db.save_journal_entry(
         make_entry(
             "ZZZZQ",
-            &yesterday,
             Stance::Watching,
-            123.45,
-            100.0,
-            140.0,
-            160.0,
-            Some(60),
-            HorizonUnit::CalendarDays,
+            (123.45, 100.0, 140.0, 160.0),
+            (60, HorizonUnit::CalendarDays),
             "测试无行情标的，本地无 stock_daily 收盘价。",
         ),
-        false,
-    )
-    .unwrap();
+    ] {
+        db.save_journal_entry(entry, false).unwrap();
+    }
 
     #[derive(Debug)]
     struct TurnTrace {
