@@ -6,6 +6,7 @@ use super::{
     Provider, Request, Result,
 };
 use crate::{sources::Sources, store::Store};
+use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -20,6 +21,42 @@ use uuid::Uuid;
 
 /// Shared per-turn idle timeout across local CLI and streaming HTTP providers.
 pub const TURN_IDLE: Duration = Duration::from_secs(180);
+
+pub fn i18n_err(key: &str, params: Value) -> String {
+    json!({"key": key, "params": params}).to_string()
+}
+
+pub fn cli_unavailable_err(cli: &str) -> String {
+    i18n_err("error.cliConversationUnavailable", json!({"cli": cli}))
+}
+
+pub fn cli_not_installed_err(cli: &str, cmd: &str) -> String {
+    i18n_err("error.cliInstallLogin", json!({"cli": cli, "cmd": cmd}))
+}
+
+pub fn cli_login_hint_err(cmd: &str) -> String {
+    i18n_err("error.cliLoginHint", json!({"cmd": cmd}))
+}
+
+pub fn cli_exited_err(cli: &str, stderr_tail: &StderrTail) -> String {
+    match stderr_tail.hint() {
+        Some(detail) => i18n_err(
+            "error.cliExitedDetail",
+            json!({"cli": cli, "detail": detail}),
+        ),
+        None => i18n_err("error.cliExited", json!({"cli": cli})),
+    }
+}
+
+pub fn cli_rpc_timeout_err(cli: &str, method: &str, stderr_tail: &StderrTail) -> String {
+    match stderr_tail.hint() {
+        Some(detail) => i18n_err(
+            "error.cliRpcTimeoutDetail",
+            json!({"cli": cli, "method": method, "detail": detail}),
+        ),
+        None => i18n_err("error.cliRpcTimeout", json!({"cli": cli, "method": method})),
+    }
+}
 
 /// Lifecycle RPCs (session/thread start, resume, load) may cold-start local MCP servers
 /// or scan large CLI state databases, so they get a wider 120s window than metadata RPCs.
@@ -88,10 +125,6 @@ impl StderrTail {
             .find(|line| !line.contains("http://127.0.0.1:") && !line.contains("http://localhost:"))
             .or_else(|| buf.back())
             .cloned()
-    }
-
-    pub fn format_suffix(&self) -> String {
-        self.hint().map(|h| format!(" ({h})")).unwrap_or_default()
     }
 }
 
@@ -203,9 +236,9 @@ pub fn apply_cli_env(command: &mut Command, cwd: &Path, extra_path_dirs: &[&str]
 /// permissions on Unix, rejecting symlinks.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if path.exists() && path.is_symlink() {
-        return Err("Target config file cannot be a symlink".into());
+        return Err("error.configSymlink".into());
     }
-    let parent = path.parent().ok_or("Invalid config file path")?;
+    let parent = path.parent().ok_or("error.configPathInvalid")?;
     let tmp = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -222,16 +255,14 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts
-            .open(&tmp)
-            .map_err(|_| "Failed to create temporary config file")?;
+        let mut file = opts.open(&tmp).map_err(|_| "error.configWriteFailed")?;
         file.write_all(bytes)
-            .map_err(|_| "Failed to write config file")?;
+            .map_err(|_| "error.configWriteFailed")?;
         file.sync_all().ok();
     }
     std::fs::rename(&tmp, path).map_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-        "Failed to save config file".to_owned()
+        "error.configWriteFailed".to_owned()
     })?;
     Ok(())
 }
@@ -239,11 +270,14 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn ensure_chat_dir(root: &Path, folder: &str) -> Result<PathBuf> {
     let cwd = root.join(folder);
     if cwd.is_symlink() {
-        return Err(format!("Invalid {folder} chat directory"));
+        return Err(i18n_err(
+            "error.cliChatDirInvalid",
+            json!({"folder": folder}),
+        ));
     }
     if !cwd.is_dir() {
         std::fs::create_dir(&cwd)
-            .map_err(|_| format!("Failed to create {folder} chat directory"))?;
+            .map_err(|_| i18n_err("error.cliChatDirCreateFailed", json!({"folder": folder})))?;
     }
     Ok(cwd)
 }
@@ -252,7 +286,7 @@ pub fn folder(provider: Provider) -> Result<&'static str> {
     match provider {
         Provider::Claude => Ok("Claude"),
         Provider::Antigravity => Ok("Antigravity"),
-        Provider::Codex | Provider::Http => Err("Unsupported chat provider".into()),
+        Provider::Codex | Provider::Http => Err("error.unsupportedCliProvider".into()),
     }
 }
 
@@ -303,7 +337,7 @@ impl CliChat {
 
     pub fn bind(&self, session: &str, default_title: &str) -> Result<()> {
         if session.trim().is_empty() || session.len() > 128 {
-            return Err("Invalid session ID".into());
+            return Err("error.cliInvalidSessionId".into());
         }
         let title: String = default_title.chars().take(60).collect();
         bind_remote(
@@ -351,10 +385,6 @@ mod tests {
         assert_eq!(
             tail.hint().as_deref(),
             Some("sqlite lock timeout on state_5.sqlite")
-        );
-        assert_eq!(
-            tail.format_suffix(),
-            " (sqlite lock timeout on state_5.sqlite)"
         );
 
         let only_local = StderrTail::from_lines(["failed http://localhost:9999/mcp"]);

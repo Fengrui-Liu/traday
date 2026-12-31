@@ -78,6 +78,14 @@ describe("bilingual i18n dictionary and locale switching", () => {
       key: "error.portfolioInvalidDate",
       params: { field: "asOf", value: "2026-02-30" },
     })
+    const cliLoginPayload = JSON.stringify({
+      key: "error.cliLoginHint",
+      params: { cmd: "agy login" },
+    })
+    const cliRpcDetailPayload = JSON.stringify({
+      key: "error.cliRpcTimeoutDetail",
+      params: { cli: "Codex", method: "thread/start", detail: "sqlite lock timeout" },
+    })
     syncAppLocale("en")
     expect(localizeIpcMessage(httpStatusPayload)).toBe("Compatible endpoint returned HTTP 502 Bad Gateway.")
     expect(localizeIpcMessage(controlCharsPayload)).toBe(
@@ -89,6 +97,12 @@ describe("bilingual i18n dictionary and locale switching", () => {
     expect(localizeIpcMessage(invalidDatePayload)).toBe(
       "asOf must use YYYY-MM-DD format (received: 2026-02-30).",
     )
+    expect(localizeIpcMessage(cliLoginPayload)).toBe(
+      "Run `agy login` in a terminal to sign in, then retry in Traday.",
+    )
+    expect(localizeIpcMessage(cliRpcDetailPayload)).toBe(
+      "Codex RPC timed out (thread/start: sqlite lock timeout).",
+    )
     expect(localizeIpcError("error.chatBusy")).toBe("This conversation is already generating a reply.")
     syncAppLocale("zh-CN")
     expect(localizeIpcMessage(httpStatusPayload)).toBe("兼容接口返回 HTTP 502 Bad Gateway")
@@ -97,6 +111,12 @@ describe("bilingual i18n dictionary and locale switching", () => {
       "账户 ibkr:U***5555 已有更新的持仓快照（2026-03-30），不能用更早的 2026-03-29 覆盖当前持仓；如需回退请先撤销更新的同步批次",
     )
     expect(localizeIpcMessage(invalidDatePayload)).toBe("asOf 日期格式应为 YYYY-MM-DD（收到：2026-02-30）")
+    expect(localizeIpcMessage(cliLoginPayload)).toBe(
+      "请先在终端运行 `agy login` 完成登录，再回到 Traday 重试",
+    )
+    expect(localizeIpcMessage(cliRpcDetailPayload)).toBe(
+      "Codex 请求超时（thread/start：sqlite lock timeout）",
+    )
     expect(localizeIpcError("error.chatBusy")).toBe("这条对话正在生成回复")
 
     const multiWarn = JSON.stringify([

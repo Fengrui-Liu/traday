@@ -28,9 +28,9 @@ use tokio::{
 use uuid::Uuid;
 
 const PROVIDER: &str = "claude";
+const DISPLAY_NAME: &str = "Claude Code";
 const FOLDER: &str = "Claude";
-const UNAVAILABLE: &str =
-    "Conversation not found in current Claude Code session list; check login status";
+const LOGIN_CMD: &str = "claude";
 const APPROVAL_TOOL: &str = "traday_approve";
 const APPROVAL_TOOL_FQN: &str = "mcp__traday__traday_approve";
 
@@ -134,14 +134,21 @@ pub async fn list(db: &Store, root: &Path, key: &str) -> Result<Value> {
 }
 
 pub async fn read(db: &Store, root: &Path, key: &str, id: Uuid) -> Result<Value> {
-    let Some(session_id) = cli::resolve_remote_for_read(db, PROVIDER, key, id, UNAVAILABLE)? else {
+    let unavailable = cli::cli_unavailable_err(DISPLAY_NAME);
+    let Some(session_id) = cli::resolve_remote_for_read(db, PROVIDER, key, id, &unavailable)?
+    else {
         return Ok(json!([]));
     };
     let cwd = cli::ensure_chat_dir(root, FOLDER)?;
     let Some(path) = locate_session_file(&cwd, &session_id) else {
         return Ok(json!([]));
     };
-    let raw = std::fs::read_to_string(&path).map_err(|_| "Failed to read Claude transcript")?;
+    let raw = std::fs::read_to_string(&path).map_err(|_| {
+        cli::i18n_err(
+            "error.cliTranscriptReadFailed",
+            json!({"cli": DISPLAY_NAME}),
+        )
+    })?;
     Ok(json!(parse_transcript(&raw)))
 }
 
@@ -229,7 +236,7 @@ fn parse_transcript(raw: &str) -> Vec<Value> {
 
 fn write_secure_json(dir: &Path, name: &str, value: &Value) -> Result<PathBuf> {
     let path = dir.join(name);
-    let bytes = serde_json::to_vec(value).map_err(|_| "Failed to serialize MCP config")?;
+    let bytes = serde_json::to_vec(value).map_err(|_| "error.configWriteFailed")?;
     cli::write_private_file(&path, &bytes)?;
     Ok(path)
 }
@@ -372,39 +379,48 @@ async fn spawn_with_prompt(
 )> {
     let mut child = cmd
         .spawn()
-        .map_err(|_| "Failed to start local Claude Code CLI")?;
+        .map_err(|_| cli::i18n_err("error.cliStartFailed", json!({"cli": DISPLAY_NAME})))?;
     let mut stdin = child
         .stdin
         .take()
-        .ok_or("Failed to write to Claude Code stdin")?;
+        .ok_or_else(|| cli::i18n_err("error.cliStdinFailed", json!({"cli": DISPLAY_NAME})))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or("Failed to read from Claude Code stdout")?;
+        .ok_or_else(|| cli::i18n_err("error.cliStdoutFailed", json!({"cli": DISPLAY_NAME})))?;
     let stderr_tail = StderrTail::spawn(child.stderr.take());
     stdin
         .write_all(prompt.as_bytes())
         .await
-        .map_err(|_| "Failed to write prompt to Claude Code")?;
+        .map_err(|_| cli::i18n_err("error.cliStdinFailed", json!({"cli": DISPLAY_NAME})))?;
     stdin
         .write_all(b"\n")
         .await
-        .map_err(|_| "Failed to write newline to Claude Code")?;
+        .map_err(|_| cli::i18n_err("error.cliStdinFailed", json!({"cli": DISPLAY_NAME})))?;
     drop(stdin);
     Ok((child, BufReader::new(stdout).lines(), stderr_tail))
 }
 
-fn map_claude_error(err_msg: Option<&str>, stderr_hint: &str, prefix: &str) -> String {
+fn map_claude_error(err_msg: Option<&str>, stderr_hint: &str) -> String {
     if err_msg.is_some_and(requires_login) || requires_login(stderr_hint) {
-        return "Run `claude` in a terminal to sign in, then retry in Traday".into();
+        return cli::cli_login_hint_err(LOGIN_CMD);
     }
-    if let Some(msg) = err_msg {
-        return format!("{prefix}: {msg}");
+    if let Some(detail) = err_msg.map(str::trim).filter(|s| !s.is_empty()) {
+        return cli::i18n_err(
+            "error.cliExecFailedDetail",
+            json!({"cli": DISPLAY_NAME, "detail": detail}),
+        );
     }
-    if stderr_hint.is_empty() {
-        "Claude Code execution failed; verify `claude` works in a terminal".into()
+    if stderr_hint.trim().is_empty() {
+        cli::i18n_err(
+            "error.cliExecFailed",
+            json!({"cli": DISPLAY_NAME, "cmd": LOGIN_CMD}),
+        )
     } else {
-        format!("Claude Code execution failed: {stderr_hint}")
+        cli::i18n_err(
+            "error.cliExecFailedDetail",
+            json!({"cli": DISPLAY_NAME, "detail": stderr_hint.trim()}),
+        )
     }
 }
 
@@ -604,7 +620,7 @@ impl StreamState {
                     let msg = event["result"]
                         .as_str()
                         .or_else(|| event["error"].as_str())
-                        .unwrap_or("Claude Code execution failed");
+                        .unwrap_or("");
                     self.error_message = Some(msg.to_owned());
                 } else {
                     if !event["structured_output"].is_null() {
@@ -632,15 +648,13 @@ pub(super) async fn reply(
     chat: Option<&CliChat>,
 ) -> Result<String> {
     if !req.images.is_empty() {
-        return Err(
-            "Image attachments are not supported in Claude Code CLI mode; switch to Antigravity, Codex, or Compatible API"
-                .into(),
-        );
+        return Err(cli::i18n_err(
+            "error.cliImageUnsupported",
+            json!({"cli": DISPLAY_NAME}),
+        ));
     }
-    let exe =
-        executable().ok_or("Claude Code CLI not found; install it and sign in via `claude`")?;
-    let temp_dir =
-        tempfile::tempdir().map_err(|_| "Failed to create temporary session directory")?;
+    let exe = executable().ok_or_else(|| cli::cli_not_installed_err(DISPLAY_NAME, LOGIN_CMD))?;
+    let temp_dir = tempfile::tempdir().map_err(|_| "error.cliTempDirFailed")?;
     let cwd = chat.map(CliChat::cwd).unwrap_or(temp_dir.path());
 
     let mcp_tools = tools.mcp_tools();
@@ -686,7 +700,7 @@ pub(super) async fn reply(
                 return Err("Stopped".into());
             }
             _ = sleep_until(deadline) => {
-                return Err("Claude Code produced no progress for 3 minutes; stopped waiting.".into());
+                return Err(cli::i18n_err("error.cliNoProgress", json!({"cli": DISPLAY_NAME})));
             }
             maybe_call = mcp_rx.recv() => {
                 if let Some(call) = maybe_call {
@@ -720,7 +734,7 @@ pub(super) async fn reply(
                 }
             }
             line = lines.next_line() => {
-                match line.map_err(|_| "Failed to read from Claude Code")? {
+                match line.map_err(|_| cli::i18n_err("error.cliStdoutFailed", json!({"cli": DISPLAY_NAME})))? {
                     Some(raw) => {
                         let Ok(event) = serde_json::from_str::<Value>(&raw) else {
                             continue;
@@ -775,29 +789,21 @@ pub(super) async fn reply(
 
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
-        .map_err(|_| "Timed out waiting for Claude Code to exit")?
-        .map_err(|_| "Failed to wait for Claude Code exit status")?;
+        .map_err(|_| cli::i18n_err("error.cliExitTimeout", json!({"cli": DISPLAY_NAME})))?
+        .map_err(|_| cli::i18n_err("error.cliExitWaitFailed", json!({"cli": DISPLAY_NAME})))?;
     let stderr_hint = stderr_tail.hint().unwrap_or_default();
 
     if let Some(err_msg) = state.error_message.as_deref() {
-        return Err(map_claude_error(
-            Some(err_msg),
-            &stderr_hint,
-            "Claude Code returned error",
-        ));
+        return Err(map_claude_error(Some(err_msg), &stderr_hint));
     }
     if state.permission_denied && !state.completed {
-        return Err(
-            "Claude Code tool authorization was denied; check CLI permission settings and retry"
-                .into(),
-        );
+        return Err(cli::i18n_err(
+            "error.cliPermissionDenied",
+            json!({"cli": DISPLAY_NAME}),
+        ));
     }
     if !status.success() {
-        return Err(map_claude_error(
-            None,
-            &stderr_hint,
-            "Claude Code execution failed",
-        ));
+        return Err(map_claude_error(None, &stderr_hint));
     }
 
     let text = match (
@@ -809,7 +815,12 @@ pub(super) async fn reply(
         (Some(res), true) => res,
         (None, true) if state.streamed_any => String::new(),
         (None, true) if tools.presentation.is_some() => preview_ready_reply(&req.locale).into(),
-        (None, true) => return Err("Claude Code returned no usable reply".into()),
+        (None, true) => {
+            return Err(cli::i18n_err(
+                "error.cliEmptyReply",
+                json!({"cli": DISPLAY_NAME}),
+            ))
+        }
     };
 
     if let (Some(chat), Some(sid)) = (chat, state.session_id.as_deref()) {
@@ -830,9 +841,8 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
     stop: &mut watch::Receiver<bool>,
     invalid_msg: &str,
 ) -> Result<T> {
-    let exe = executable().ok_or("Claude Code CLI not found; install and sign in first")?;
-    let temp_dir =
-        tempfile::tempdir().map_err(|_| "Failed to create isolated session directory")?;
+    let exe = executable().ok_or_else(|| cli::cli_not_installed_err(DISPLAY_NAME, LOGIN_CMD))?;
+    let temp_dir = tempfile::tempdir().map_err(|_| "error.cliTempDirFailed")?;
     let tool_defs = json!([{
         "name": tool_name,
         "description": tool_desc,
@@ -870,7 +880,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
                 }
             }
             line = lines.next_line() => {
-                match line.map_err(|_| "Failed to read from Claude Code")? {
+                match line.map_err(|_| cli::i18n_err("error.cliStdoutFailed", json!({"cli": DISPLAY_NAME})))? {
                     Some(raw) => {
                         let Ok(event) = serde_json::from_str::<Value>(&raw) else {
                             continue;
@@ -895,11 +905,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
     }
     if let Some(err) = state.error_message.as_deref() {
         let stderr_hint = stderr_tail.hint().unwrap_or_default();
-        return Err(map_claude_error(
-            Some(err),
-            &stderr_hint,
-            "Claude Code execution failed",
-        ));
+        return Err(map_claude_error(Some(err), &stderr_hint));
     }
     let text = state.final_result.unwrap_or_default();
     serde_json::from_str::<T>(strip_fences(&text)).map_err(|_| invalid_msg.into())

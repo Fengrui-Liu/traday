@@ -1,6 +1,11 @@
 import { expect, test, vi } from "vitest"
 import type { Message } from "@openuidev/react-headless"
-import { extractRetryableTurn, mergeHistory, sessionChatStorage } from "../src/features/assistant/ChatStorage"
+import {
+  createTranscriptSyncGuard,
+  extractRetryableTurn,
+  mergeHistory,
+  sessionChatStorage,
+} from "../src/features/assistant/ChatStorage"
 
 const first = { id: "1", role: "user" as const, content: "第一问" }
 const reply = { id: "a", role: "assistant" as const, content: "第一答" }
@@ -102,4 +107,51 @@ test("extractRetryableTurn 提取最后一条用户提问并裁掉失败尾段",
   expect(extractRetryableTurn([first])).toEqual({ prompt: "第一问", priorMessages: [] })
   expect(extractRetryableTurn([])).toBeNull()
   expect(extractRetryableTurn([{ id: "u0", role: "user", content: "   " }])).toBeNull()
+})
+test("createTranscriptSyncGuard 在重试、新建空对话、切线程、换模型或卸载时作废未完成的同步请求", () => {
+  const refreshA = vi.fn(async () => [])
+  const refreshB = vi.fn(async () => [])
+
+  // 1. Retrying a failed turn (isRunning -> true) invalidates an in-flight manual sync.
+  const g1 = createTranscriptSyncGuard({
+    refresh: refreshA,
+    threadId: "t1",
+    loading: false,
+    isRunning: false,
+  })
+  const token1 = g1.begin()
+  expect(token1?.()).toBe(true)
+  g1.update({ refresh: refreshA, threadId: "t1", loading: false, isRunning: true })
+  expect(token1?.()).toBe(false)
+  g1.update({ refresh: refreshA, threadId: "t1", loading: false, isRunning: false })
+  expect(token1?.()).toBe(false)
+
+  // 2. Switching to a new empty chat (threadId -> null) invalidates an in-flight manual sync.
+  const token2 = g1.begin()
+  expect(token2?.()).toBe(true)
+  g1.update({ refresh: refreshA, threadId: null, loading: false, isRunning: false })
+  expect(token2?.()).toBe(false)
+  expect(g1.begin()).toBeNull()
+
+  // 3. Loading another thread or switching providers invalidates an in-flight sync.
+  g1.update({ refresh: refreshA, threadId: "t2", loading: false, isRunning: false })
+  const token3 = g1.begin()
+  expect(token3?.()).toBe(true)
+  g1.update({ refresh: refreshA, threadId: "t2", loading: true, isRunning: false })
+  expect(token3?.()).toBe(false)
+
+  g1.update({ refresh: refreshA, threadId: "t2", loading: false, isRunning: false })
+  const token4 = g1.begin()
+  expect(token4?.()).toBe(true)
+  g1.update({ refresh: refreshB, threadId: "t2", loading: false, isRunning: false })
+  expect(token4?.()).toBe(false)
+
+  // 4. Newer sync supersedes earlier one, and dispose invalidates permanently.
+  const token5 = g1.begin()
+  const token6 = g1.begin()
+  expect(token5?.()).toBe(false)
+  expect(token6?.()).toBe(true)
+  g1.dispose()
+  expect(token6?.()).toBe(false)
+  expect(g1.begin()).toBeNull()
 })

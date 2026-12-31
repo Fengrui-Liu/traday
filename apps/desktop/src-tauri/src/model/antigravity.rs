@@ -30,10 +30,7 @@ static PROFILE: AcpProfile = AcpProfile {
     binary: "agy",
     args: &["acp", "--stdio"],
     extra_path_dirs: &[".antigravity/bin"],
-    unavailable_msg:
-        "Conversation not found in current Antigravity session list; check login status",
-    not_installed_msg: "Antigravity CLI not found; install it and run `agy login`",
-    login_hint_msg: "Run `agy login` in a terminal to sign in, then retry in Traday",
+    login_command: "agy login",
     system_prompt_meta: antigravity_system_meta,
 };
 

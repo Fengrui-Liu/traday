@@ -18,10 +18,16 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const UNAVAILABLE: &str =
-    "Conversation not found in the active Codex account; check sign-in or archive status";
-const BUSY: &str =
-    "Codex is currently using this conversation. Wait for it to finish or switch threads.";
+const DISPLAY_NAME: &str = "Codex";
+const LOGIN_CMD: &str = "codex login";
+
+fn unavailable_error() -> String {
+    cli::cli_unavailable_err(DISPLAY_NAME)
+}
+
+fn busy_error() -> String {
+    cli::i18n_err("error.cliBusy", json!({"cli": DISPLAY_NAME}))
+}
 
 pub fn executable() -> Option<PathBuf> {
     cli::find_executable(
@@ -306,8 +312,14 @@ fn codex_turn_error(turn: &Value) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     match detail {
-        Some(msg) => format!("Codex turn did not complete ({status}): {msg}"),
-        None => format!("Codex turn did not complete ({status})"),
+        Some(msg) => cli::i18n_err(
+            "error.cliTurnFailedDetail",
+            json!({"cli": DISPLAY_NAME, "status": status, "detail": msg}),
+        ),
+        None => cli::i18n_err(
+            "error.cliTurnFailed",
+            json!({"cli": DISPLAY_NAME, "status": status}),
+        ),
     }
 }
 
@@ -332,10 +344,15 @@ impl Chat {
         let cwd = root.join("Codex").join(&id);
         for dir in [cwd.parent().unwrap(), &cwd] {
             if dir.is_symlink() {
-                return Err("Invalid Codex chat directory".into());
+                return Err(cli::i18n_err(
+                    "error.cliChatDirInvalid",
+                    json!({"folder": "Codex"}),
+                ));
             }
             if !dir.is_dir() {
-                std::fs::create_dir(dir).map_err(|_| "Failed to create Codex chat directory")?;
+                std::fs::create_dir(dir).map_err(|_| {
+                    cli::i18n_err("error.cliChatDirCreateFailed", json!({"folder": "Codex"}))
+                })?;
             }
         }
         Ok(Self {
@@ -348,7 +365,7 @@ impl Chat {
     }
 
     pub fn bind(&self, thread: &str) -> Result<()> {
-        Uuid::parse_str(thread).map_err(|_| "Invalid Codex session ID")?;
+        Uuid::parse_str(thread).map_err(|_| "error.cliInvalidSessionId")?;
         bind_remote(&self.db, "codex", &self.scope, &self.id, thread, None)
     }
 }
@@ -380,8 +397,8 @@ pub struct Rpc {
 async fn write_rpc<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, msg: Value) -> Result<()> {
     tokio::time::timeout(TURN_IDLE, writer.write_all(format!("{msg}\n").as_bytes()))
         .await
-        .map_err(|_| "Timed out writing to Codex channel")?
-        .map_err(|_| "Codex channel closed".into())
+        .map_err(|_| cli::i18n_err("error.cliWriteTimeout", json!({"cli": DISPLAY_NAME})))?
+        .map_err(|_| cli::i18n_err("error.cliChannelClosed", json!({"cli": DISPLAY_NAME})))
 }
 
 async fn exchange_rpc<W, R>(
@@ -402,7 +419,7 @@ where
         while let Some(line) = lines
             .next_line()
             .await
-            .map_err(|_| "Failed to read from Codex")?
+            .map_err(|_| cli::i18n_err("error.cliStdoutFailed", json!({"cli": DISPLAY_NAME})))?
         {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -421,35 +438,44 @@ where
                     .as_str()
                     .is_some_and(|m| m.contains("active writer"))
                 {
-                    return Err(BUSY.into());
+                    return Err(busy_error());
                 }
-                return Err(format!(
-                    "Codex {method} failed (code {})",
-                    v["error"]["code"]
+                return Err(cli::i18n_err(
+                    "error.cliRpcFailed",
+                    json!({
+                        "cli": DISPLAY_NAME,
+                        "method": method,
+                        "detail": format!("code {}", v["error"]["code"])
+                    }),
                 ));
             }
             return Ok(v["result"].clone());
         }
-        Err("Codex exited unexpectedly; check CLI version and login status".into())
+        Err(cli::cli_exited_err(DISPLAY_NAME, stderr_tail))
     };
     match tokio::time::timeout(timeout, exchange).await {
         Ok(result) => result,
-        Err(_) => {
-            let hint = stderr_tail.format_suffix();
-            Err(format!("Codex RPC timed out ({method}){hint}"))
-        }
+        Err(_) => Err(cli::cli_rpc_timeout_err(DISPLAY_NAME, method, stderr_tail)),
     }
 }
 
 impl Rpc {
     pub async fn open() -> Result<Self> {
-        let exe = executable().ok_or("Codex CLI not found; install and sign in first")?;
-        let dir = tempfile::tempdir().map_err(|_| "Failed to create isolated session directory")?;
+        let exe =
+            executable().ok_or_else(|| cli::cli_not_installed_err(DISPLAY_NAME, LOGIN_CMD))?;
+        let dir = tempfile::tempdir().map_err(|_| "error.cliTempDirFailed")?;
         let mut child = codex_command(&exe, dir.path())
             .spawn()
-            .map_err(|_| "Failed to start local Codex")?;
-        let stdin = child.stdin.take().ok_or("Failed to write to Codex")?;
-        let lines = BufReader::new(child.stdout.take().ok_or("Failed to read from Codex")?).lines();
+            .map_err(|_| cli::i18n_err("error.cliStartFailed", json!({"cli": DISPLAY_NAME})))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| cli::i18n_err("error.cliStdinFailed", json!({"cli": DISPLAY_NAME})))?;
+        let lines =
+            BufReader::new(child.stdout.take().ok_or_else(|| {
+                cli::i18n_err("error.cliStdoutFailed", json!({"cli": DISPLAY_NAME}))
+            })?)
+            .lines();
         let stderr_tail = StderrTail::spawn(child.stderr.take());
         let mut rpc = Self {
             child,
@@ -522,7 +548,7 @@ impl Rpc {
                         }),
                     )
                     .await?;
-                for t in page["data"].as_array().ok_or(UNAVAILABLE)? {
+                for t in page["data"].as_array().ok_or_else(unavailable_error)? {
                     if t["id"].as_str().is_some_and(|s| chunk.contains(&s)) {
                         found.push(t.clone())
                     }
@@ -531,7 +557,10 @@ impl Rpc {
                     break;
                 }
                 if cursor == page["nextCursor"] {
-                    return Err("Codex thread list pagination stalled".into());
+                    return Err(cli::i18n_err(
+                        "error.cliPaginationStalled",
+                        json!({"cli": DISPLAY_NAME}),
+                    ));
                 }
                 cursor = page["nextCursor"].clone();
             }
@@ -540,9 +569,9 @@ impl Rpc {
     }
     pub async fn check(&mut self, id: &str) -> Result<()> {
         let found = self.visible(&[id]).await?;
-        let item = found.first().ok_or(UNAVAILABLE)?;
+        let item = found.first().ok_or_else(unavailable_error)?;
         if item["status"]["type"] == "active" {
-            return Err(BUSY.into());
+            return Err(busy_error());
         }
         Ok(())
     }
@@ -551,14 +580,17 @@ impl Rpc {
         let mut cursor = Value::Null;
         loop {
             let page=self.request("thread/turns/list",json!({"threadId":id,"itemsView":"full","sortDirection":"asc","limit":32,"cursor":cursor})).await?;
-            for turn in page["data"].as_array().ok_or(UNAVAILABLE)? {
+            for turn in page["data"].as_array().ok_or_else(unavailable_error)? {
                 append_messages(turn, &mut messages);
             }
             if page["nextCursor"].is_null() {
                 break;
             }
             if cursor == page["nextCursor"] {
-                return Err("Codex history pagination stalled".into());
+                return Err(cli::i18n_err(
+                    "error.cliPaginationStalled",
+                    json!({"cli": DISPLAY_NAME}),
+                ));
             }
             cursor = page["nextCursor"].clone();
         }
@@ -632,7 +664,8 @@ pub async fn list(db: &Store, key: &str) -> Result<Value> {
 }
 
 pub async fn read(db: &Store, key: &str, id: Uuid, title: Option<String>) -> Result<Value> {
-    let Some(thread) = cli::resolve_remote_for_read(db, "codex", key, id, UNAVAILABLE)? else {
+    let unavailable = unavailable_error();
+    let Some(thread) = cli::resolve_remote_for_read(db, "codex", key, id, &unavailable)? else {
         if let Some(title) = title {
             rename_for(db, "codex", key, id, &title)?;
             return Ok(Value::Null);
@@ -690,7 +723,9 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
             let result = rpc.request("thread/start", params).await?;
             let thread = result["thread"]["id"]
                 .as_str()
-                .ok_or("Failed to open Codex session")?
+                .ok_or_else(|| {
+                    cli::i18n_err("error.cliSessionOpenFailed", json!({"cli": DISPLAY_NAME}))
+                })?
                 .to_owned();
             if result["thread"]["status"]["type"] == "active" {
                 return Err("error.chatBusy".into());
@@ -700,7 +735,9 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
             let result = rpc.request("turn/start", turn_params).await?;
             let turn = result["turn"]["id"]
                 .as_str()
-                .ok_or("Codex did not acknowledge the turn")?
+                .ok_or_else(|| {
+                    cli::i18n_err("error.cliTurnAckFailed", json!({"cli": DISPLAY_NAME}))
+                })?
                 .to_owned();
             Ok::<_, String>((thread, turn))
         };
@@ -720,8 +757,12 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
                     rpc.interrupt(&thread, &turn).await;
                     return Err("Stopped".into());
                 }
-                _ = sleep_until(deadline) => return Err("Codex response timed out".into()),
-                line = rpc.lines.next_line() => line.map_err(|_| "Failed to read from Codex")?.ok_or("Codex exited unexpectedly; check CLI version and login status")?
+                _ = sleep_until(deadline) => {
+                    return Err(cli::i18n_err("error.cliResponseTimeout", json!({"cli": DISPLAY_NAME})))
+                }
+                line = rpc.lines.next_line() => line
+                    .map_err(|_| cli::i18n_err("error.cliStdoutFailed", json!({"cli": DISPLAY_NAME})))?
+                    .ok_or_else(|| cli::cli_exited_err(DISPLAY_NAME, &rpc.stderr_tail))?
             };
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -832,12 +873,17 @@ pub(super) async fn reply(
                 .await?;
             let thread = result["thread"]["id"]
                 .as_str()
-                .ok_or("Failed to open Codex session")?
+                .ok_or_else(|| {
+                    cli::i18n_err("error.cliSessionOpenFailed", json!({"cli": DISPLAY_NAME}))
+                })?
                 .to_owned();
             if prior.is_some_and(|id| id != thread)
                 || chat.is_some() && result["thread"]["ephemeral"] != false
             {
-                return Err("Codex session mismatch; turn aborted".to_string());
+                return Err(cli::i18n_err(
+                    "error.cliSessionMismatch",
+                    json!({"cli": DISPLAY_NAME}),
+                ));
             }
             if result["thread"]["status"]["type"] == "active" {
                 return Err("error.chatBusy".to_string());
@@ -868,7 +914,9 @@ pub(super) async fn reply(
             let result = rpc.request("turn/start", params).await?;
             let turn = result["turn"]["id"]
                 .as_str()
-                .ok_or("Codex did not acknowledge the turn")?
+                .ok_or_else(|| {
+                    cli::i18n_err("error.cliTurnAckFailed", json!({"cli": DISPLAY_NAME}))
+                })?
                 .to_owned();
             Ok::<_, String>((thread, turn))
         };
@@ -888,9 +936,11 @@ pub(super) async fn reply(
                     return Err("Stopped".into())
                 },
                 _=sleep_until(deadline)=>{
-                    return Err("Codex produced no progress for 3 minutes; stopped waiting.".into())
+                    return Err(cli::i18n_err("error.cliNoProgress", json!({"cli": DISPLAY_NAME})))
                 },
-                line=rpc.lines.next_line()=>line.map_err(|_|"Failed to read from Codex")?.ok_or("Codex exited unexpectedly; check CLI version and login status")?
+                line=rpc.lines.next_line()=>line
+                    .map_err(|_| cli::i18n_err("error.cliStdoutFailed", json!({"cli": DISPLAY_NAME})))?
+                    .ok_or_else(|| cli::cli_exited_err(DISPLAY_NAME, &rpc.stderr_tail))?
             };
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -1433,15 +1483,15 @@ mod tests {
                 .unwrap(),
             Value::Null
         );
-        // Unknown ID or wrong scope must still return UNAVAILABLE
-        assert!(read(&db, &key, Uuid::new_v4(), None)
-            .await
-            .unwrap_err()
-            .contains("not found in the active Codex account"));
-        assert!(read(&db, "other-scope", codex_id, None)
-            .await
-            .unwrap_err()
-            .contains("not found in the active Codex account"));
+        // Unknown ID or wrong scope must still return localized UNAVAILABLE payload
+        assert_eq!(
+            read(&db, &key, Uuid::new_v4(), None).await.unwrap_err(),
+            unavailable_error()
+        );
+        assert_eq!(
+            read(&db, "other-scope", codex_id, None).await.unwrap_err(),
+            unavailable_error()
+        );
 
         // Unbound Claude & Antigravity chats return empty cleanly too
         let claude_id = create_for(&db, "claude", &key).unwrap();
@@ -1480,10 +1530,13 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("Codex RPC timed out (thread/start)"), "{err}");
-        assert!(
-            err.contains("sqlite lock timeout on state_5.sqlite"),
-            "should skip noisy localhost MCP error and surface real cause: {err}"
+        let err_json: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(err_json["key"], "error.cliRpcTimeoutDetail");
+        assert_eq!(err_json["params"]["cli"], "Codex");
+        assert_eq!(err_json["params"]["method"], "thread/start");
+        assert_eq!(
+            err_json["params"]["detail"],
+            "sqlite lock timeout on state_5.sqlite"
         );
         assert_eq!(cli::rpc_timeout("thread/start"), Duration::from_secs(120));
         assert_eq!(cli::rpc_timeout("initialize"), Duration::from_secs(60));
@@ -1569,7 +1622,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(busy, BUSY);
+        assert_eq!(busy, busy_error());
 
         let eof = exchange_rpc(
             &mut client_w,
@@ -1582,7 +1635,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(eof.contains("exited unexpectedly"), "{eof}");
+        let eof_json: Value = serde_json::from_str(&eof).unwrap();
+        assert_eq!(eof_json["key"], "error.cliExited");
+        assert_eq!(eof_json["params"]["cli"], "Codex");
 
         server.await.unwrap();
 
@@ -1598,6 +1653,8 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(closed.contains("channel closed"), "{closed}");
+        let closed_json: Value = serde_json::from_str(&closed).unwrap();
+        assert_eq!(closed_json["key"], "error.cliChannelClosed");
+        assert_eq!(closed_json["params"]["cli"], "Codex");
     }
 }

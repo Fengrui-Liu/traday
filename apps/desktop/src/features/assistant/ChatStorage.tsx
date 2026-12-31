@@ -25,6 +25,55 @@ const titleOf = (message: Message) => {
   return text.replace(/\s+/g, " ").trim().slice(0, 60) || tr("nav.newChat")
 }
 
+export type SyncContext = {
+  refresh?: (id: string) => Promise<Message[]>
+  threadId: string | null
+  loading: boolean
+  isRunning: boolean
+}
+
+// Tracks an active transcript sync context so any in-flight background or manual
+// refresh is immediately invalidated whenever the thread, provider, loading, or
+// running state changes (or the component unmounts).
+export function createTranscriptSyncGuard(initial: SyncContext) {
+  let seq = 0
+  let ctx = initial
+  let disposed = false
+
+  return {
+    update(next: SyncContext) {
+      if (
+        next.refresh !== ctx.refresh ||
+        next.threadId !== ctx.threadId ||
+        next.loading !== ctx.loading ||
+        next.isRunning !== ctx.isRunning
+      ) {
+        seq += 1
+      }
+      ctx = next
+    },
+    invalidate() {
+      seq += 1
+    },
+    dispose() {
+      disposed = true
+      seq += 1
+    },
+    begin(): (() => boolean) | null {
+      if (disposed || !ctx.refresh || !ctx.threadId || ctx.loading || ctx.isRunning) return null
+      const token = ++seq
+      const { refresh, threadId } = ctx
+      return () =>
+        !disposed &&
+        token === seq &&
+        ctx.refresh === refresh &&
+        ctx.threadId === threadId &&
+        !ctx.loading &&
+        !ctx.isRunning
+    },
+  }
+}
+
 // Retain only locally validated previews for matching turns. Never replay a tool from a transcript.
 export function extractRetryableTurn(
   messages: Message[],
@@ -246,10 +295,22 @@ export function SaveMessages({
   const [syncing, setSyncing] = useState(false)
   const [syncNotice, setSyncNotice] = useState("")
   const [retry, setRetry] = useState(0)
-  const syncSeq = useRef(0)
+  const syncGuard = useRef<ReturnType<typeof createTranscriptSyncGuard> | null>(null)
+  if (!syncGuard.current) {
+    syncGuard.current = createTranscriptSyncGuard({ refresh, threadId, loading, isRunning })
+  }
+  syncGuard.current.update({ refresh, threadId, loading, isRunning })
   useEffect(() => () => cancel(), [cancel])
   useEffect(() => {
+    const guard = syncGuard.current
+    return () => {
+      guard?.dispose()
+    }
+  }, [])
+  useEffect(() => {
     if (!queuedPrompt || isRunning || loading) return
+    syncGuard.current?.invalidate()
+    setSyncing(false)
     consumeQueuedPrompt?.(queuedPrompt.id)
     newThread()
     void processMessage({ role: "user", content: queuedPrompt.text })
@@ -264,24 +325,34 @@ export function SaveMessages({
     if (threadId && !isRunning && !loading && messages.length > 0) save(threadId, messages)
   }, [threadId, isRunning, loading, messages, save])
   useEffect(() => {
+    const guard = syncGuard.current
+    guard?.invalidate()
+    setSyncing(false)
     setSyncError("")
     setSyncNotice("")
-    if (!refresh || loading || isRunning) return
+    if (!refresh || loading || isRunning) {
+      return () => {
+        guard?.invalidate()
+      }
+    }
     // OpenUI's async getMessages has no check for a later selection. Fetch here
     // so a late CLI reply can never replace a different chat or a new turn.
     let current = true
     function sync() {
-      if (!threadId || !refresh) return
-      const request = ++syncSeq.current
-      refresh(threadId)
+      if (!threadId || !refresh || !guard) return
+      const targetThread = threadId
+      const targetRefresh = refresh
+      const isCurrent = guard.begin()
+      if (!isCurrent) return
+      targetRefresh(targetThread)
         .then((next) => {
-          if (current && request === syncSeq.current) {
+          if (current && isCurrent()) {
             setSyncError("")
             if (next.length) setMessages(next)
           }
         })
         .catch((e) => {
-          if (current && request === syncSeq.current && !threadError) setSyncError(String(e))
+          if (current && isCurrent() && !threadError) setSyncError(String(e))
         })
     }
     function focus() {
@@ -292,6 +363,7 @@ export function SaveMessages({
     window.addEventListener("focus", focus)
     return () => {
       current = false
+      guard?.invalidate()
       window.removeEventListener("focus", focus)
     }
   }, [refresh, threadId, loading, isRunning, setMessages, loadThreads, threadError, retry])
@@ -299,26 +371,32 @@ export function SaveMessages({
   const retryTurn = !isRunning && !loading && threadError ? extractRetryableTurn(messages) : null
 
   async function syncFromRemote() {
-    if (!refresh || !threadId || syncing) return
+    const guard = syncGuard.current
+    if (!guard || !refresh || !threadId || syncing || loading || isRunning) return
+    const targetRefresh = refresh
+    const targetThread = threadId
+    const isCurrent = guard.begin()
+    if (!isCurrent) return
     setSyncing(true)
     setSyncNotice("")
     setSyncError("")
     loadThreads()
-    const request = ++syncSeq.current
     try {
-      const next = await refresh(threadId)
-      if (request !== syncSeq.current) return
+      const next = await targetRefresh(targetThread)
+      if (!isCurrent()) return
       if (next.length) setMessages(next)
       else setSyncNotice(t("chat.syncSessionEmpty"))
     } catch (e) {
-      if (request === syncSeq.current) setSyncNotice(String(e))
+      if (isCurrent()) setSyncNotice(String(e))
     } finally {
-      if (request === syncSeq.current) setSyncing(false)
+      if (isCurrent()) setSyncing(false)
     }
   }
 
   function retryLastTurn() {
     if (!retryTurn || isRunning || loading) return
+    syncGuard.current?.invalidate()
+    setSyncing(false)
     setSyncNotice("")
     setMessages(retryTurn.priorMessages)
     void processMessage({ role: "user", content: retryTurn.prompt })

@@ -268,13 +268,22 @@ pub(super) struct AcpProfile {
     pub binary: &'static str,
     pub args: &'static [&'static str],
     pub extra_path_dirs: &'static [&'static str],
-    pub unavailable_msg: &'static str,
-    pub not_installed_msg: &'static str,
-    pub login_hint_msg: &'static str,
+    pub login_command: &'static str,
     pub system_prompt_meta: fn(&str) -> Meta,
 }
 
 impl AcpProfile {
+    fn unavailable_error(&self) -> String {
+        cli::cli_unavailable_err(self.display_name)
+    }
+
+    fn not_installed_error(&self) -> String {
+        cli::cli_not_installed_err(self.display_name, self.login_command)
+    }
+
+    fn login_hint_error(&self) -> String {
+        cli::cli_login_hint_err(self.login_command)
+    }
     pub(super) fn executable(&self) -> Option<PathBuf> {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let extra: Vec<PathBuf> = self
@@ -336,19 +345,21 @@ struct AcpClient {
 
 impl AcpClient {
     async fn open(profile: &'static AcpProfile, cwd: &Path) -> Result<Self> {
-        let exe = profile.executable().ok_or(profile.not_installed_msg)?;
-        let mut child = profile
-            .command(&exe, cwd)
-            .spawn()
-            .map_err(|_| format!("Failed to start local {}", profile.display_name))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("Failed to write to {}", profile.display_name))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("Failed to read from {}", profile.display_name))?;
+        let exe = profile
+            .executable()
+            .ok_or_else(|| profile.not_installed_error())?;
+        let mut child = profile.command(&exe, cwd).spawn().map_err(|_| {
+            cli::i18n_err("error.cliStartFailed", json!({"cli": profile.display_name}))
+        })?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            cli::i18n_err("error.cliStdinFailed", json!({"cli": profile.display_name}))
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            cli::i18n_err(
+                "error.cliStdoutFailed",
+                json!({"cli": profile.display_name}),
+            )
+        })?;
         let stderr_tail = StderrTail::spawn(child.stderr.take());
         Self::connect_streams(
             profile,
@@ -391,14 +402,10 @@ impl AcpClient {
 
         let cx = tokio::time::timeout(Duration::from_secs(10), ready_rx)
             .await
-            .map_err(|_| format!("{} session init channel timed out", profile.display_name))?
             .map_err(|_| {
-                format!(
-                    "{} exited unexpectedly; check installation and login status{}",
-                    profile.display_name,
-                    stderr_tail.format_suffix()
-                )
-            })?;
+                cli::i18n_err("error.cliInitTimeout", json!({"cli": profile.display_name}))
+            })?
+            .map_err(|_| cli::cli_exited_err(profile.display_name, &stderr_tail))?;
 
         let mut client = Self {
             profile,
@@ -459,9 +466,9 @@ impl AcpClient {
         locale: &str,
     ) -> Result<Vec<ContentBlock>> {
         if !images.is_empty() && !self.capabilities.prompt_capabilities.image {
-            return Err(format!(
-                "{} does not support image input",
-                self.profile.display_name
+            return Err(cli::i18n_err(
+                "error.cliImageUnsupported",
+                json!({"cli": self.profile.display_name}),
             ));
         }
         let mut blocks = if self.capabilities.prompt_capabilities.embedded_context {
@@ -514,10 +521,10 @@ impl AcpClient {
         match tokio::time::timeout(cli::rpc_timeout(method), fut).await {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(err)) => Err(self.format_rpc_error(method, &err)),
-            Err(_) => Err(format!(
-                "{} RPC timed out ({method}){}",
+            Err(_) => Err(cli::cli_rpc_timeout_err(
                 self.profile.display_name,
-                self.stderr_tail.format_suffix()
+                method,
+                &self.stderr_tail,
             )),
         }
     }
@@ -526,22 +533,22 @@ impl AcpClient {
         if agent_client_protocol::is_incoming_transport_closed(err)
             || agent_client_protocol::is_connection_terminated(err)
         {
-            return format!(
-                "{} exited unexpectedly; check installation and login status{}",
-                self.profile.display_name,
-                self.stderr_tail.format_suffix()
-            );
+            return cli::cli_exited_err(self.profile.display_name, &self.stderr_tail);
         }
         let lower = err.message.to_ascii_lowercase();
         if err.code == AcpErrorCode::AUTH_REQUIRED
             || lower.contains("login")
             || lower.contains("auth")
         {
-            return self.profile.login_hint_msg.to_owned();
+            return self.profile.login_hint_error();
         }
-        format!(
-            "{} {method} failed: {}",
-            self.profile.display_name, err.message
+        cli::i18n_err(
+            "error.cliRpcFailed",
+            json!({
+                "cli": self.profile.display_name,
+                "method": method,
+                "detail": err.message
+            }),
         )
     }
 
@@ -1232,8 +1239,9 @@ pub(super) async fn read(
     key: &str,
     id: Uuid,
 ) -> Result<Value> {
+    let unavailable = profile.unavailable_error();
     let Some(session_id) =
-        cli::resolve_remote_for_read(db, profile.provider, key, id, profile.unavailable_msg)?
+        cli::resolve_remote_for_read(db, profile.provider, key, id, &unavailable)?
     else {
         return Ok(json!([]));
     };
@@ -1307,7 +1315,7 @@ pub(super) async fn capabilities(
     with_persistent(profile, &cwd, false, |entry| {
         Box::pin(async move {
             let supports_images = entry.client.capabilities.prompt_capabilities.image;
-            let probe_dir = tempfile::tempdir().map_err(|_| "Failed to create probe directory")?;
+            let probe_dir = tempfile::tempdir().map_err(|_| "error.cliTempDirFailed")?;
             let mut commands = Vec::new();
             let new_req = NewSessionRequest::new(probe_dir.path().to_path_buf());
             if let Ok(mut setup) = entry
@@ -1372,8 +1380,9 @@ pub(super) async fn rename(
     title: String,
 ) -> Result<()> {
     cli::rename(profile.provider, db, key, id, title.clone())?;
+    let unavailable = profile.unavailable_error();
     let Some(remote_sid) =
-        cli::resolve_remote_for_read(db, profile.provider, key, id, profile.unavailable_msg)?
+        cli::resolve_remote_for_read(db, profile.provider, key, id, &unavailable)?
     else {
         return Ok(());
     };
@@ -1471,9 +1480,9 @@ async fn open_turn_session(
             let _ = drain_queued_updates(&mut setup.session).await;
             return Ok(setup.session);
         }
-        return Err(format!(
-            "{} does not advertise session resume/load support",
-            client.profile.display_name
+        return Err(cli::i18n_err(
+            "error.cliSessionResumeUnsupported",
+            json!({"cli": client.profile.display_name}),
         ));
     }
 
@@ -1531,15 +1540,15 @@ pub(super) async fn reply(
 ) -> Result<String> {
     let temp_dir = chat
         .is_none()
-        .then(|| tempfile::tempdir().map_err(|_| "Failed to create isolated session directory"))
+        .then(|| tempfile::tempdir().map_err(|_| "error.cliTempDirFailed"))
         .transpose()?;
     let cwd = chat
         .map(CliChat::cwd)
         .or_else(|| temp_dir.as_ref().map(|d| d.path()))
         .ok_or_else(|| {
-            format!(
-                "Failed to resolve working directory for {}",
-                profile.display_name
+            cli::i18n_err(
+                "error.cliWorkdirFailed",
+                json!({"cli": profile.display_name}),
             )
         })?;
 
@@ -1638,10 +1647,7 @@ pub(super) async fn reply(
     let mut denied_any = false;
     let mut active_tools: HashMap<String, AcpToolKind> = HashMap::new();
     let mut call_seq: u64 = 0;
-    let timeout_msg = format!(
-        "{} produced no progress for 3 minutes; stopped waiting.",
-        profile.display_name
-    );
+    let timeout_msg = cli::i18n_err("error.cliNoProgress", json!({"cli": profile.display_name}));
 
     let stop_reason: Result<StopReason> = async {
         session
@@ -1840,7 +1846,7 @@ pub(super) async fn reply(
     drop(_turn_guard);
 
     let outcome = match stop_reason {
-        Ok(StopReason::Cancelled) => Err("Stopped".into()),
+        Ok(StopReason::Cancelled) => Err("error.stopped".into()),
         Ok(_) => {
             if !segment_body.trim().is_empty() {
                 Ok(segment_body)
@@ -1849,11 +1855,11 @@ pub(super) async fn reply(
             } else if tools.presentation.is_some() {
                 Ok(preview_ready_reply(&req.locale).into())
             } else if denied_any {
-                Err("Turn required unauthorized local actions and was declined".into())
+                Err("error.cliActionDeclined".into())
             } else {
-                Err(format!(
-                    "{} returned no response content; please retry",
-                    profile.display_name
+                Err(cli::i18n_err(
+                    "error.cliEmptyReply",
+                    json!({"cli": profile.display_name}),
                 ))
             }
         }
@@ -1960,8 +1966,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
     stop: &mut watch::Receiver<bool>,
     invalid_msg: &str,
 ) -> Result<T> {
-    let temp_dir =
-        tempfile::tempdir().map_err(|_| "Failed to create isolated session directory")?;
+    let temp_dir = tempfile::tempdir().map_err(|_| "error.cliTempDirFailed")?;
     let mcp_tools = json!([{
         "name": tool_name,
         "description": tool_desc,
@@ -1991,6 +1996,10 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
         let mut submitted: Option<T> = None;
         let mut body = String::new();
         let mut deadline = Instant::now() + Duration::from_secs(85);
+        let timeout_msg = cli::i18n_err(
+            "error.cliResponseTimeout",
+            json!({"cli": profile.display_name}),
+        );
         let result = loop {
             match next_turn_step(
                 &client,
@@ -1998,7 +2007,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
                 &mut mcp_rx,
                 stop,
                 deadline,
-                "AI response timed out",
+                &timeout_msg,
             )
             .await
             {
@@ -2077,9 +2086,7 @@ mod tests {
         binary: "test-acp",
         args: &["acp"],
         extra_path_dirs: &[],
-        unavailable_msg: "unavailable",
-        not_installed_msg: "not installed",
-        login_hint_msg: "please login",
+        login_command: "test-acp login",
         system_prompt_meta: test_meta,
     };
 
