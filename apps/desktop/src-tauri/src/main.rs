@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod calendar;
 mod connection_env;
 mod db_migrations;
 mod financials;
@@ -6,7 +7,7 @@ mod installation;
 #[cfg(test)]
 mod ipc_types;
 mod journal;
-mod macos_translate;
+mod links;
 mod menu;
 mod methods;
 mod model;
@@ -14,14 +15,13 @@ mod net;
 mod news;
 mod openui;
 mod portfolio;
-mod portfolio_risk;
 #[cfg(test)]
 mod regression;
 mod scripts;
-mod sec;
 mod sources;
 mod store;
 mod tools;
+mod translate;
 mod warehouse;
 use installation::Installation;
 use model::{antigravity, claude, codex, ChatSession, Result};

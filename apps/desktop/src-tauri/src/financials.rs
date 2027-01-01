@@ -4,90 +4,52 @@
 mod schema;
 mod store;
 
-pub(crate) use schema::{PUBLIC_FINANCIAL_COLUMNS, PUBLIC_METRIC_COLUMNS};
+pub(crate) use schema::{QueryFinancialsArgs, SaveBatchInput};
+pub(crate) use store::{PUBLIC_FINANCIAL_COLUMNS, PUBLIC_METRIC_COLUMNS};
 
-use crate::{
-    model::Result,
-    sources::Sources,
-    tools::{parse_validated, ConnectionSource, SourceTool, ToolSpec, SHARED},
-    warehouse::Warehouse,
-};
+use crate::{model::Result, sources::Sources, tools::parse_validated, warehouse::Warehouse};
 use chrono::{NaiveDate, Utc};
 use rusqlite::{params, OptionalExtension};
 use schema::{
     Basis, BatchSnapshot, FinancialKey, FinancialRecordInput, FiscalPeriod, MetricKey,
-    QueryFinancialsArgs, SaveBatchInput, StoredFinancial, StoredMetric, Verification,
+    StoredFinancial, StoredMetric, Verification,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use store::{query_stored, read_one_financial, read_one_metric, upsert_financial, upsert_metric};
 
-pub fn save_tool_definition() -> ToolSpec {
-    ToolSpec::agent::<SaveBatchInput>(
-        "save_company_financials",
-        "将分析核实后的公司财报数据直接写入本地数据仓库（company_financials 预设宽表 + company_financial_metrics 动态行业指标表），供后续看板、SQL 查询、日记和回测零 Token 复用。支持一次提交 1 至 8 期财报。请务必通过 amountUnit 指定金额单位（如财报表头为 in millions 则传 millions），宿主会自动换算为标准原始币种数值并执行日期、量级连续性、现金流与利润率交叉校验；未披露的字段传 null，不得编造 0。",
-    )
-}
-
-pub fn source() -> ConnectionSource {
-    ConnectionSource {
-        id: "financials".into(),
-        name: "公司财报库".into(),
-        kind: "financials",
-        external: true,
-        summary: "本地结构化财报仓 · 33 项三表/指引预设字段 + 动态行业指标",
-        probe: Value::Null,
-        tools: vec![SourceTool::new(
-            "company_financials",
-            "读取已入仓的公司财报（含 33 项三表/现金流/指引预设字段及行业自定义指标 extraMetrics），严格按披露日 filed_date <= cutoff 过滤，支持 1 至 6 只美股/ADR 多期对比。",
-            SHARED,
-            json!({
-                "asOf": "date",
-                "rows": [{
-                    "symbol": "string", "fiscal_year": "integer", "fiscal_period": "string",
-                    "basis": "string", "period_end": "date", "filed_date": "date",
-                    "currency": "string", "revenue": "number | null", "gross_profit": "number | null",
-                    "operating_income": "number | null", "net_income": "number | null",
-                    "eps_diluted": "number | null", "operating_cash_flow": "number | null",
-                    "capex": "number | null", "free_cash_flow": "number | null",
-                    "gross_margin_pct": "number | null", "operating_margin_pct": "number | null",
-                    "net_margin_pct": "number | null", "fcf_margin_pct": "number | null",
-                    "verification": "string"
-                }]
-            }),
-            |ctx, args: QueryFinancialsArgs| {
-                Box::pin(async move {
-                    let mut tickers = Vec::new();
-                    let mut seen = BTreeSet::new();
-                    for raw in args.symbols {
-                        let sym = Sources::validated_equity_symbol(raw.trim().replace('.', "-"))?;
-                        if seen.insert(sym.clone()) {
-                            tickers.push(sym);
-                        }
-                    }
-                    if tickers.is_empty() || tickers.len() > 6 {
-                        return Err("请提供 1 至 6 个不重复的股票代码".into());
-                    }
-                    let cutoff = if ctx.date.is_empty() {
-                        Utc::now().date_naive().to_string()
-                    } else {
-                        NaiveDate::parse_from_str(ctx.date, "%Y-%m-%d")
-                            .map_err(|_| "请选择有效的财报披露截止日")?
-                            .to_string()
-                    };
-                    query_stored(
-                        &ctx.sources.warehouse,
-                        &tickers,
-                        args.basis,
-                        args.period_type,
-                        args.limit.clamp(1, 24),
-                        args.include_metrics,
-                        &cutoff,
-                    )
-                })
-            },
-        )],
+pub(crate) fn query_financials_tool(
+    warehouse: &Warehouse,
+    date: &str,
+    args: QueryFinancialsArgs,
+) -> Result<Value> {
+    let mut tickers = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in args.symbols {
+        let sym = Sources::validated_equity_symbol(raw.trim().replace('.', "-"))?;
+        if seen.insert(sym.clone()) {
+            tickers.push(sym);
+        }
     }
+    if tickers.is_empty() || tickers.len() > 6 {
+        return Err("请提供 1 至 6 个不重复的股票代码".into());
+    }
+    let cutoff = if date.is_empty() {
+        Utc::now().date_naive().to_string()
+    } else {
+        NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .map_err(|_| "请选择有效的财报披露截止日")?
+            .to_string()
+    };
+    query_stored(
+        warehouse,
+        &tickers,
+        args.basis,
+        args.period_type,
+        args.limit.clamp(1, 24),
+        args.include_metrics,
+        &cutoff,
+    )
 }
 
 fn finite(v: Option<f64>, field: &str) -> Result<Option<f64>> {

@@ -1957,22 +1957,16 @@ fn emit_acp_tool(
 
 /// Isolated single-turn structured tool call over ACP (`submit_table_schema`, etc.)
 /// using an ephemeral process + temporary workspace and strictly allowing only Traday's MCP server.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
     profile: &'static AcpProfile,
-    tool_name: &str,
-    tool_desc: &str,
-    system: &str,
-    prompt: &str,
-    schema: Value,
+    spec: &super::StructuredToolSpec<'_>,
     stop: &mut watch::Receiver<bool>,
-    invalid_msg: &str,
 ) -> Result<T> {
     let temp_dir = tempfile::tempdir().map_err(|_| "error.cliTempDirFailed")?;
     let mcp_tools = json!([{
-        "name": tool_name,
-        "description": tool_desc,
-        "inputSchema": schema
+        "name": spec.tool_name,
+        "description": spec.tool_desc,
+        "inputSchema": spec.schema
     }]);
     let bridge = McpBridge::start(mcp_tools.clone()).await?;
     let (mut mcp_rx, _turn_guard) = bridge.activate(mcp_tools);
@@ -1982,7 +1976,8 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
         res = AcpClient::open(profile, temp_dir.path()) => res?,
     };
     let tool_system = format!(
-        "{system}\nCall the MCP tool `{tool_name}` directly to submit the result strictly matching the schema, then reply briefly once accepted."
+        "{}\nCall the MCP tool `{}` directly to submit the result strictly matching the schema, then reply briefly once accepted.",
+        spec.system, spec.tool_name
     );
 
     let outcome: Result<T> = async {
@@ -1993,7 +1988,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
         };
         let sid = session.session_id().clone();
         session
-            .send_prompt(prompt)
+            .send_prompt(spec.prompt)
             .map_err(|e| client.format_rpc_error("session/prompt", &e))?;
         let mut submitted: Option<T> = None;
         let mut body = String::new();
@@ -2018,11 +2013,15 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
                         break Ok(val);
                     }
                     break serde_json::from_str(strip_fences(&body))
-                        .map_err(|_| invalid_msg.into());
+                        .map_err(|_| spec.invalid_msg.into());
                 }
                 Ok(TurnStep::McpCall(call)) => {
-                    let outcome =
-                        accept_structured_call(&call.name, tool_name, call.args, &mut submitted);
+                    let outcome = accept_structured_call(
+                        &call.name,
+                        spec.tool_name,
+                        call.args,
+                        &mut submitted,
+                    );
                     let _ = call.reply.send(outcome);
                     deadline = Instant::now() + Duration::from_secs(85);
                 }

@@ -1,14 +1,26 @@
+mod claims;
+
+use claims::{evaluate_claim_realizations, resolve_target_horizon, validate_claims};
+pub use claims::{
+    primary_comparability_key, ArgumentSide, ClaimRealization, ConditionRole, Conviction,
+    ResearchClaim, ResearchDirection,
+};
+#[cfg(test)]
+pub use claims::{ClaimAuthor, ConditionStatus, PredicateOp, PricedInStatus, ScenarioOutcome};
+
 use crate::{
+    calendar::{us_eastern_date_at, us_eastern_today, HorizonUnit},
+    links::{EntityLink, LinkRelation},
     store::Store,
-    tools::{i18n_err, parse_validated, ConnectionSource, SourceTool, ToolSpec, SHARED},
+    tools::{i18n_err, journal::ReadJournalArgs, parse_validated, ToolSpec},
     warehouse::Warehouse,
 };
-use chrono::{Days, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
@@ -20,17 +32,6 @@ pub enum Stance {
     Focused,
     Watching,
     Abandoned,
-}
-
-#[derive(
-    Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum Conviction {
-    High,
-    #[default]
-    Medium,
-    Low,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
@@ -59,9 +60,13 @@ pub struct JournalCatalyst {
     #[serde(default)]
     pub date: String,
     #[serde(default)]
+    pub published_date: String,
+    #[serde(default)]
     pub kind: CatalystKind,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub source_url: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
@@ -78,7 +83,9 @@ pub struct JournalEntry {
     #[serde(default)]
     pub previous_stance: Option<Stance>,
     #[serde(default)]
-    pub conviction: Conviction,
+    pub direction: Option<ResearchDirection>,
+    #[serde(default)]
+    pub conviction: Option<Conviction>,
     #[serde(default)]
     pub anchor_price: Option<f64>,
     #[serde(default)]
@@ -92,7 +99,11 @@ pub struct JournalEntry {
     #[serde(default)]
     pub target_horizon_days: Option<u16>,
     #[serde(default)]
+    pub target_horizon_unit: HorizonUnit,
+    #[serde(default)]
     pub target_date: String,
+    #[serde(default)]
+    pub target_calendar_version: String,
     pub summary: String,
     #[serde(default)]
     pub analysis: String,
@@ -104,6 +115,8 @@ pub struct JournalEntry {
     pub review_note: String,
     #[serde(default)]
     pub catalysts: Vec<JournalCatalyst>,
+    #[serde(default)]
+    pub claims: Vec<ResearchClaim>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -125,12 +138,18 @@ pub enum EvidenceStatus {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SharedEvent {
+    #[serde(default)]
+    pub id: String,
     pub category: String,
     pub title: String,
     #[serde(default)]
     pub date: String,
     #[serde(default)]
+    pub published_date: String,
+    #[serde(default)]
     pub impact: String,
+    #[serde(default)]
+    pub source_url: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
@@ -145,6 +164,8 @@ pub struct MacroJudgment {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct JournalDay {
     pub session_date: String,
+    #[serde(default)]
+    pub revision: i64,
     #[serde(default)]
     pub headline: String,
     #[serde(default)]
@@ -215,17 +236,25 @@ pub struct JournalRealization {
     pub status: RealizationStatus,
     pub target_date: String,
     pub horizon_days: Option<u16>,
+    #[serde(default)]
+    pub horizon_unit: HorizonUnit,
+    #[serde(default)]
+    pub comparability_key: String,
     pub days_remaining: Option<i64>,
     pub anchor_price: Option<f64>,
     pub realized_date: Option<String>,
     pub realized_price: Option<f64>,
     pub realized_return_pct: Option<f64>,
     pub nearest_tier: Option<RealizationTier>,
+    #[serde(default)]
+    pub claim_realizations: Vec<ClaimRealization>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalBundle {
+    #[serde(default)]
+    pub as_of_date: String,
     pub entries: Vec<JournalEntry>,
     pub days: Vec<JournalDay>,
     pub tickers: Vec<JournalTicker>,
@@ -233,6 +262,10 @@ pub struct JournalBundle {
     pub holdings: Vec<JournalHolding>,
     #[serde(default)]
     pub realizations: BTreeMap<String, JournalRealization>,
+    #[serde(default)]
+    pub review_due_ids: Vec<String>,
+    #[serde(default)]
+    pub links: Vec<EntityLink>,
 }
 
 const CHANGED: &str = "error.journalChanged";
@@ -288,41 +321,16 @@ fn check_date(raw: &str, required: bool, field: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn resolve_target_horizon(
-    session_date: &str,
-    horizon_days: Option<u16>,
-    raw_target_date: &str,
-) -> Result<(Option<u16>, String)> {
-    if let Some(days) = horizon_days {
-        if !(1..=1095).contains(&days) {
-            return Err("error.journalHorizonRange".into());
-        }
+fn check_optional_https_url(raw: &str, field: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
     }
-    let mut target_date = check_date(raw_target_date, false, "targetDate")?;
-    let session = NaiveDate::parse_from_str(session_date, "%Y-%m-%d").map_err(|_| {
-        i18n_err(
-            "error.journalDateFormat",
-            json!({"field": field_key("sessionDate")}),
-        )
-    })?;
-    if target_date.is_empty() {
-        if let Some(days) = horizon_days {
-            if let Some(derived) = session.checked_add_days(Days::new(u64::from(days))) {
-                target_date = derived.to_string();
-            }
-        }
-    } else {
-        let target = NaiveDate::parse_from_str(&target_date, "%Y-%m-%d").map_err(|_| {
-            i18n_err(
-                "error.journalDateFormat",
-                json!({"field": field_key("targetDate")}),
-            )
-        })?;
-        if target < session {
-            return Err("error.journalTargetDateBeforeSession".into());
-        }
+    check_text(trimmed, 400, false, field)?;
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("error.journalInvalidSourceUrl".into());
     }
-    Ok((horizon_days, target_date))
+    Ok(trimmed.to_owned())
 }
 
 fn check_positive(v: Option<f64>, field: &str) -> Result<Option<f64>> {
@@ -366,37 +374,64 @@ fn check_targets(bear: Option<f64>, base: Option<f64>, bull: Option<f64>) -> Res
     Ok(())
 }
 
-macro_rules! validate_entry_fields {
-    ($item:expr, $quote:ident) => {{
-        $item.symbol = normalize_symbol(&$item.symbol)?;
-        $item.session_date = check_date(&$item.session_date, true, "sessionDate")?;
-        $item.review_date = check_date(&$item.review_date, false, "reviewDate")?;
-        let (horizon_days, target_date) = resolve_target_horizon(
-            &$item.session_date,
-            $item.target_horizon_days,
-            &$item.target_date,
-        )?;
-        $item.target_horizon_days = horizon_days;
-        $item.target_date = target_date;
-        for (field, limit, required, key) in [
-            (&mut $item.company_name, 80, false, "companyName"),
-            (&mut $item.summary, 280, true, "summary"),
-            (&mut $item.analysis, 6000, false, "analysis"),
-            (&mut $item.invalidation, 600, false, "invalidation"),
-            (&mut $item.review_note, 80, false, "reviewNote"),
-            (&mut $item.$quote, 800, false, "sourceQuote"),
-        ] {
-            *field = field.trim().to_owned();
-            check_text(field, limit, required, key)?;
-        }
-        $item.anchor_price = check_positive($item.anchor_price, "anchorPrice")?;
-        $item.anchor_change_pct =
-            check_finite($item.anchor_change_pct, -100.0, 1000.0, "changePct")?;
-        $item.target_bear = check_positive($item.target_bear, "targetBear")?;
-        $item.target_base = check_positive($item.target_base, "targetBase")?;
-        $item.target_bull = check_positive($item.target_bull, "targetBull")?;
-        check_targets($item.target_bear, $item.target_base, $item.target_bull)
-    }};
+struct EntryCoreFields<'a> {
+    symbol: &'a mut String,
+    company_name: &'a mut String,
+    session_date: &'a mut String,
+    direction: Option<ResearchDirection>,
+    conviction: Option<Conviction>,
+    anchor_price: &'a mut Option<f64>,
+    anchor_change_pct: &'a mut Option<f64>,
+    target_bear: &'a mut Option<f64>,
+    target_base: &'a mut Option<f64>,
+    target_bull: &'a mut Option<f64>,
+    target_horizon_days: &'a mut Option<u16>,
+    target_horizon_unit: HorizonUnit,
+    target_date: &'a mut String,
+    target_calendar_version: &'a mut String,
+    summary: &'a mut String,
+    analysis: &'a mut String,
+    invalidation: &'a mut String,
+    review_date: &'a mut String,
+    review_note: &'a mut String,
+    quote: &'a mut String,
+    claims: &'a mut [ResearchClaim],
+}
+
+fn validate_entry_core(f: EntryCoreFields<'_>) -> Result<()> {
+    *f.symbol = normalize_symbol(f.symbol)?;
+    *f.session_date = check_date(f.session_date, true, "sessionDate")?;
+    *f.review_date = check_date(f.review_date, false, "reviewDate")?;
+    if f.direction == Some(ResearchDirection::NoConsensus) && f.conviction.is_some() {
+        return Err("error.journalNoConsensusConviction".into());
+    }
+    let (horizon_days, target_date, calendar_version) = resolve_target_horizon(
+        f.session_date,
+        *f.target_horizon_days,
+        f.target_horizon_unit,
+        f.target_date,
+    )?;
+    *f.target_horizon_days = horizon_days;
+    *f.target_date = target_date;
+    *f.target_calendar_version = calendar_version;
+    for (field, limit, required, key) in [
+        (f.company_name, 80, false, "companyName"),
+        (f.summary, 280, true, "summary"),
+        (f.analysis, 6000, false, "analysis"),
+        (f.invalidation, 600, false, "invalidation"),
+        (f.review_note, 80, false, "reviewNote"),
+        (f.quote, 800, false, "sourceQuote"),
+    ] {
+        *field = field.trim().to_owned();
+        check_text(field, limit, required, key)?;
+    }
+    *f.anchor_price = check_positive(*f.anchor_price, "anchorPrice")?;
+    *f.anchor_change_pct = check_finite(*f.anchor_change_pct, -100.0, 1000.0, "changePct")?;
+    *f.target_bear = check_positive(*f.target_bear, "targetBear")?;
+    *f.target_base = check_positive(*f.target_base, "targetBase")?;
+    *f.target_bull = check_positive(*f.target_bull, "targetBull")?;
+    check_targets(*f.target_bear, *f.target_base, *f.target_bull)?;
+    validate_claims(f.claims, f.session_date, f.target_date, *f.anchor_price)
 }
 
 fn decode_entry(doc: String) -> Result<JournalEntry> {
@@ -443,8 +478,189 @@ fn infer_previous_stance(
     Ok(doc.and_then(|d| decode_entry(d).ok()).map(|e| e.stance))
 }
 
+fn format_catalyst_summary(entry: &JournalEntry) -> String {
+    entry
+        .catalysts
+        .iter()
+        .find(|c| c.kind == CatalystKind::Upcoming)
+        .map(|c| {
+            if c.date.len() >= 10 {
+                format!("{} {}", c.date[5..10].replace('-', "/"), c.title)
+            } else {
+                c.title.clone()
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn is_completed_verdict(verdict: Option<ReviewVerdict>) -> bool {
+    matches!(
+        verdict,
+        Some(ReviewVerdict::Keep | ReviewVerdict::Revise | ReviewVerdict::Reopen)
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyReviewProbe {
+    review_date: String,
+    #[serde(default)]
+    review_verdict: Option<ReviewVerdict>,
+    #[serde(default)]
+    updated_at: String,
+}
+
+fn us_eastern_date_from_rfc3339(ts: &str) -> Option<NaiveDate> {
+    let dt = DateTime::parse_from_rfc3339(ts.trim()).ok()?;
+    Some(us_eastern_date_at(dt.with_timezone(&Utc)))
+}
+
+fn needs_legacy_review_history(entry: &JournalEntry, today: &str) -> bool {
+    let review_str = entry.review_date.trim();
+    entry.revision > 1
+        && is_completed_verdict(entry.review_verdict)
+        && !review_str.is_empty()
+        && review_str <= today
+}
+
+/// Checks whether a completed entry's expired `review_date` was unambiguously carried over
+/// unchanged from before the latest completion transition (`Keep`/`Revise`/`Reopen`) AND was
+/// already due on or before the US Eastern date of that immutable transition revision.
+/// Walks `revision DESC` and short-circuits on date change, incompatible JSON, or transition;
+/// missing/earlier transition dates conservatively preserve the reminder.
+fn is_legacy_consumed_review_date(
+    stmt: &mut rusqlite::Statement<'_>,
+    entry: &JournalEntry,
+    today: &str,
+) -> Result<bool> {
+    let cur_date = entry.review_date.trim();
+    if !needs_legacy_review_history(entry, today) {
+        return Ok(false);
+    }
+    let Ok(review_date) = NaiveDate::parse_from_str(cur_date, "%Y-%m-%d") else {
+        return Ok(false);
+    };
+    let mut transition_updated_at = entry.updated_at.clone();
+    let mut rows = stmt.query(params![&entry.id, entry.revision]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let doc: String = row.get(0).map_err(db)?;
+        let Ok(prev) = serde_json::from_str::<LegacyReviewProbe>(&doc) else {
+            return Ok(false);
+        };
+        if prev.review_date.trim() != cur_date {
+            return Ok(false);
+        }
+        if is_completed_verdict(prev.review_verdict) {
+            transition_updated_at = prev.updated_at;
+            continue;
+        }
+        let Some(transition_date) = us_eastern_date_from_rfc3339(&transition_updated_at) else {
+            return Ok(false);
+        };
+        return Ok(transition_date >= review_date);
+    }
+    Ok(false)
+}
+
+/// Single authoritative review-due rule shared by Journal Matrix, Detail View, Assistant,
+/// and `journal_entries(onlyDue=true)` using US Eastern market date (`today`, `YYYY-MM-DD`).
+///
+/// - Unreviewed (`None`): due when `review_date` is within 30 days (including overdue), OR when
+///   `target_date <= today`.
+/// - Deferred (`Defer`): if `review_date` is set, due ONLY on or after `review_date` (no early
+///   30-day window); if `review_date` is empty (legacy dateless defer), remains due.
+/// - Completed (`Keep` / `Revise` / `Reopen`): `target_date` no longer triggers review (objective
+///   realizations remain independent); an explicitly set or far-future `review_date` triggers
+///   under the 30-day window, while an unambiguously carried-over already-expired pre-verdict
+///   `review_date` (`legacy_consumed == true`) does not revive.
+pub fn is_entry_review_due(entry: &JournalEntry, legacy_consumed: bool, today: &str) -> bool {
+    let today_parsed = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok();
+    let review_str = entry.review_date.trim();
+    let review_parsed = NaiveDate::parse_from_str(review_str, "%Y-%m-%d").ok();
+    let target_str = entry.target_date.trim();
+    let target_due = !target_str.is_empty() && target_str <= today;
+
+    match entry.review_verdict {
+        None => {
+            let review_due = today_parsed
+                .zip(review_parsed)
+                .is_some_and(|(t, r)| (r - t).num_days() <= 30);
+            review_due || target_due
+        }
+        Some(ReviewVerdict::Defer) => {
+            if review_str.is_empty() {
+                true
+            } else {
+                review_str <= today
+            }
+        }
+        Some(ReviewVerdict::Keep | ReviewVerdict::Revise | ReviewVerdict::Reopen) => {
+            if review_str.is_empty() || legacy_consumed {
+                return false;
+            }
+            today_parsed
+                .zip(review_parsed)
+                .is_some_and(|(t, r)| (r - t).num_days() <= 30)
+        }
+    }
+}
+
+fn merge_derived_tickers(
+    stored: Vec<JournalTicker>,
+    entries: &[JournalEntry],
+) -> Vec<JournalTicker> {
+    let mut latest_by_sym: BTreeMap<String, &JournalEntry> = BTreeMap::new();
+    for entry in entries {
+        let sym = crate::sources::Sources::canonical_symbol(&entry.symbol);
+        let replace = match latest_by_sym.get(&sym) {
+            None => true,
+            Some(prev) => {
+                entry.session_date > prev.session_date
+                    || (entry.session_date == prev.session_date && entry.revision > prev.revision)
+            }
+        };
+        if replace {
+            latest_by_sym.insert(sym, entry);
+        }
+    }
+
+    let mut merged: BTreeMap<String, JournalTicker> = BTreeMap::new();
+    for mut ticker in stored {
+        let sym = crate::sources::Sources::canonical_symbol(&ticker.symbol);
+        ticker.symbol = sym.clone();
+        if let Some(latest) = latest_by_sym.get(&sym) {
+            if ticker.company_name.trim().is_empty() && !latest.company_name.trim().is_empty() {
+                ticker.company_name = latest.company_name.clone();
+            }
+            ticker.next_catalyst = format_catalyst_summary(latest);
+            if latest.updated_at > ticker.updated_at {
+                ticker.updated_at = latest.updated_at.clone();
+            }
+        }
+        merged.insert(sym, ticker);
+    }
+
+    for (sym, latest) in latest_by_sym {
+        merged.entry(sym).or_insert_with(|| JournalTicker {
+            symbol: latest.symbol.clone(),
+            company_name: latest.company_name.clone(),
+            pe: None,
+            forward_pe: None,
+            weight_pct: None,
+            next_catalyst: format_catalyst_summary(latest),
+            updated_at: latest.updated_at.clone(),
+        });
+    }
+
+    merged.into_values().collect()
+}
+
 impl Store {
     pub fn journal_bundle(&self) -> Result<JournalBundle> {
+        self.journal_bundle_as_of(&us_eastern_today())
+    }
+
+    pub fn journal_bundle_as_of(&self, today: &str) -> Result<JournalBundle> {
         let conn = self.conn()?;
         let mut entry_stmt = conn
             .prepare(
@@ -471,19 +687,72 @@ impl Store {
         let mut ticker_stmt = conn
             .prepare("SELECT document FROM journal_tickers ORDER BY symbol ASC")
             .map_err(db)?;
-        let tickers: Vec<JournalTicker> = ticker_stmt
+        let stored_tickers: Vec<JournalTicker> = ticker_stmt
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(db)?
             .map(|r| decode_ticker(r.map_err(db)?))
             .collect::<Result<_>>()?;
+        let tickers = merge_derived_tickers(stored_tickers, &entries);
+
+        // Lazily walk revision DESC ONLY for rare completed entries carrying an expired
+        // `review_date` across multiple revisions; corrupt/ambiguous past revisions never fail
+        // the bundle and conservatively preserve the reminder.
+        let has_legacy_candidates = entries
+            .iter()
+            .any(|e| needs_legacy_review_history(e, today));
+        let mut hist_stmt = if has_legacy_candidates {
+            Some(
+                conn.prepare(
+                    "SELECT document FROM journal_entry_versions
+                     WHERE id=?1 AND revision<?2 ORDER BY revision DESC",
+                )
+                .map_err(db)?,
+            )
+        } else {
+            None
+        };
+        let mut review_due_ids = Vec::new();
+        for entry in &entries {
+            let legacy_consumed = if let Some(stmt) = hist_stmt
+                .as_mut()
+                .filter(|_| needs_legacy_review_history(entry, today))
+            {
+                is_legacy_consumed_review_date(stmt, entry, today)?
+            } else {
+                false
+            };
+            if is_entry_review_due(entry, legacy_consumed, today) {
+                review_due_ids.push(entry.id.clone());
+            }
+        }
+
+        let links = crate::links::list_journal_links_with_conn(&conn)?;
 
         Ok(JournalBundle {
+            as_of_date: today.to_owned(),
             entries,
             days,
             tickers,
             holdings: Vec::new(),
             realizations: BTreeMap::new(),
+            review_due_ids,
+            links,
         })
+    }
+
+    #[cfg(test)]
+    pub fn journal_day_history(&self, session_date: &str) -> Result<Vec<JournalDay>> {
+        let date = check_date(session_date, true, "sessionDate")?;
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT document FROM journal_day_versions WHERE session_date=?1 ORDER BY revision DESC",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map([&date], |r| r.get::<_, String>(0))
+            .map_err(db)?;
+        rows.map(|r| decode_day(r.map_err(db)?)).collect()
     }
 
     pub fn journal_entry_history(&self, id: &str) -> Result<Vec<JournalEntry>> {
@@ -522,7 +791,29 @@ impl Store {
             return Ok(None);
         }
 
-        validate_entry_fields!(item, source_quote)?;
+        validate_entry_core(EntryCoreFields {
+            symbol: &mut item.symbol,
+            company_name: &mut item.company_name,
+            session_date: &mut item.session_date,
+            direction: item.direction,
+            conviction: item.conviction,
+            anchor_price: &mut item.anchor_price,
+            anchor_change_pct: &mut item.anchor_change_pct,
+            target_bear: &mut item.target_bear,
+            target_base: &mut item.target_base,
+            target_bull: &mut item.target_bull,
+            target_horizon_days: &mut item.target_horizon_days,
+            target_horizon_unit: item.target_horizon_unit,
+            target_date: &mut item.target_date,
+            target_calendar_version: &mut item.target_calendar_version,
+            summary: &mut item.summary,
+            analysis: &mut item.analysis,
+            invalidation: &mut item.invalidation,
+            review_date: &mut item.review_date,
+            review_note: &mut item.review_note,
+            quote: &mut item.source_quote,
+            claims: &mut item.claims,
+        })?;
 
         if item.tags.len() > 12 {
             return Err("error.journalTooManyTags".into());
@@ -534,12 +825,18 @@ impl Store {
         if item.catalysts.len() > 12 {
             return Err("error.journalTooManyCatalysts".into());
         }
+        let mut seen_cat_urls = BTreeSet::new();
         for c in &mut item.catalysts {
             c.title = c.title.trim().to_owned();
             c.date = check_date(&c.date, false, "eventDate")?;
+            c.published_date = check_date(&c.published_date, false, "publishedDate")?;
             c.note = c.note.trim().to_owned();
+            c.source_url = check_optional_https_url(&c.source_url, "sourceUrl")?;
             check_text(&c.title, 100, true, "eventTitle")?;
             check_text(&c.note, 240, false, "eventNote")?;
+            if !c.source_url.is_empty() && !seen_cat_urls.insert(c.source_url.clone()) {
+                return Err("error.claimDuplicateSourceUrl".into());
+            }
         }
 
         // Prevent duplicate active entry for the same (symbol, session_date) under a different ID.
@@ -575,47 +872,6 @@ impl Store {
         )
         .map_err(db)?;
 
-        // Ensure tracked ticker exists if not already present (never clobbers user PE/Fwd PE).
-        let existing_ticker: Option<String> = tx
-            .query_row(
-                "SELECT document FROM journal_tickers WHERE symbol=?1",
-                [&item.symbol],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db)?;
-        if existing_ticker.is_none() {
-            let next_catalyst = item
-                .catalysts
-                .iter()
-                .find(|c| c.kind == CatalystKind::Upcoming)
-                .map(|c| {
-                    if c.date.len() >= 10 {
-                        format!("{} {}", c.date[5..10].replace('-', "/"), c.title)
-                    } else {
-                        c.title.clone()
-                    }
-                })
-                .unwrap_or_default();
-            let ticker = JournalTicker {
-                symbol: item.symbol.clone(),
-                company_name: item.company_name.clone(),
-                pe: None,
-                forward_pe: None,
-                weight_pct: None,
-                next_catalyst,
-                updated_at: item.updated_at.clone(),
-            };
-            tx.execute(
-                "INSERT INTO journal_tickers(symbol,document) VALUES(?1,?2)",
-                params![
-                    &ticker.symbol,
-                    serde_json::to_string(&ticker).map_err(|_| "error.journalSerialize")?
-                ],
-            )
-            .map_err(db)?;
-        }
-
         tx.commit().map_err(db)?;
         Ok(Some(item))
     }
@@ -629,14 +885,24 @@ impl Store {
         if day.shared_events.len() > 12 {
             return Err("error.journalTooManySharedEvents".into());
         }
+        let mut seen_event_urls = BTreeSet::new();
         for ev in &mut day.shared_events {
+            ev.id = ev.id.trim().to_owned();
+            if ev.id.is_empty() {
+                ev.id = Uuid::new_v4().to_string();
+            }
             ev.category = ev.category.trim().to_owned();
             ev.title = ev.title.trim().to_owned();
             ev.date = check_date(&ev.date, false, "sharedEventDate")?;
+            ev.published_date = check_date(&ev.published_date, false, "publishedDate")?;
             ev.impact = ev.impact.trim().to_owned();
+            ev.source_url = check_optional_https_url(&ev.source_url, "sourceUrl")?;
             check_text(&ev.category, 20, true, "eventCategory")?;
             check_text(&ev.title, 100, true, "eventTitle")?;
             check_text(&ev.impact, 300, false, "eventImpact")?;
+            if !ev.source_url.is_empty() && !seen_event_urls.insert(ev.source_url.clone()) {
+                return Err("error.claimDuplicateSourceUrl".into());
+            }
         }
         if day.macro_judgments.len() > 12 {
             return Err("error.journalTooManyMacroJudgments".into());
@@ -647,18 +913,37 @@ impl Store {
             check_text(&item.title, 120, true, "judgmentTitle")?;
             check_text(&item.rationale, 800, true, "judgmentRationale")?;
         }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(db)?;
+        let current_rev: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(revision), 0) FROM journal_day_versions WHERE session_date=?1",
+                [&day.session_date],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        if day.revision != current_rev {
+            return Err(CHANGED.into());
+        }
+        day.revision = current_rev + 1;
         day.updated_at = Utc::now().to_rfc3339();
-        let conn = self.conn()?;
         let doc = serde_json::to_string(&day).map_err(|_| "error.journalSerialize")?;
-        conn.execute(
-            "INSERT INTO journal_days(session_date,document) VALUES(?1,?2)
-             ON CONFLICT(session_date) DO UPDATE SET document=excluded.document",
-            params![&day.session_date, doc],
+        tx.execute(
+            "INSERT INTO journal_day_versions(session_date,revision,document) VALUES(?1,?2,?3)",
+            params![&day.session_date, day.revision, &doc],
         )
         .map_err(db)?;
+        tx.execute(
+            "INSERT INTO journal_days(session_date,document) VALUES(?1,?2)
+             ON CONFLICT(session_date) DO UPDATE SET document=excluded.document",
+            params![&day.session_date, &doc],
+        )
+        .map_err(db)?;
+        tx.commit().map_err(db)?;
         Ok(day)
     }
 
+    #[cfg(test)]
     pub fn save_journal_ticker(
         &self,
         mut ticker: JournalTicker,
@@ -710,7 +995,8 @@ fn nearest_target_tier(entry: &JournalEntry, realized_price: f64) -> Option<Real
         .map(|(tier, _)| tier)
 }
 
-/// Evaluates target-date realization for all entries with a `target_date` against `stock_daily`.
+/// Evaluates target-date realization for all entries with a primary `target_date` or price
+/// `DistributionClaim` against `stock_daily` using US Eastern trading dates and a 7-day lag bound.
 pub fn compute_realizations(
     entries: &[JournalEntry],
     warehouse: &Warehouse,
@@ -718,14 +1004,6 @@ pub fn compute_realizations(
 ) -> BTreeMap<String, JournalRealization> {
     let today_date = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok();
     let mut out = BTreeMap::new();
-    let targets: Vec<&JournalEntry> = entries
-        .iter()
-        .filter(|e| !e.target_date.trim().is_empty())
-        .collect();
-    if targets.is_empty() {
-        return out;
-    }
-
     const MAX_REALIZATION_LAG_DAYS: u64 = 7;
 
     let lookup = |sym: &str, target_date: &str, max_date: &str| -> Option<(String, f64)> {
@@ -744,7 +1022,21 @@ pub fn compute_realizations(
             .flatten()
     };
 
-    for entry in targets {
+    for entry in entries {
+        let has_primary = !entry.target_date.trim().is_empty();
+        let canonical = crate::sources::Sources::canonical_symbol(&entry.symbol);
+        let claim_realizations = evaluate_claim_realizations(
+            entry,
+            &canonical,
+            today,
+            today_date,
+            MAX_REALIZATION_LAG_DAYS,
+            &lookup,
+        );
+        if !has_primary && claim_realizations.is_empty() {
+            continue;
+        }
+
         let target_date = entry.target_date.trim();
         let target_parsed = NaiveDate::parse_from_str(target_date, "%Y-%m-%d").ok();
         let days_remaining = today_date
@@ -754,15 +1046,17 @@ pub fn compute_realizations(
             status: RealizationStatus::Pending,
             target_date: target_date.to_owned(),
             horizon_days: entry.target_horizon_days,
+            horizon_unit: entry.target_horizon_unit,
+            comparability_key: primary_comparability_key(entry),
             days_remaining,
             anchor_price: entry.anchor_price,
             realized_date: None,
             realized_price: None,
             realized_return_pct: None,
             nearest_tier: None,
+            claim_realizations,
         };
-        if target_date <= today {
-            let canonical = crate::sources::Sources::canonical_symbol(&entry.symbol);
+        if has_primary && target_date <= today {
             let max_date = target_parsed
                 .and_then(|d| d.checked_add_days(Days::new(MAX_REALIZATION_LAG_DAYS)))
                 .map(|d| d.to_string())
@@ -788,264 +1082,19 @@ pub fn compute_realizations(
 }
 
 pub fn enrich_bundle(mut bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
-    let today = Utc::now().date_naive().to_string();
+    let today = if bundle.as_of_date.is_empty() {
+        us_eastern_today()
+    } else {
+        bundle.as_of_date.clone()
+    };
+    bundle.as_of_date = today.clone();
     bundle.holdings = crate::portfolio::journal_holdings_summary(warehouse).unwrap_or_default();
     bundle.realizations = compute_realizations(&bundle.entries, warehouse, &today);
     bundle
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct JournalEntriesQuery {
-    #[serde(default)]
-    symbol: Option<String>,
-    #[serde(default)]
-    stance: Option<Stance>,
-    #[serde(default = "default_true")]
-    only_latest: bool,
-    #[serde(default)]
-    only_due: bool,
-    #[serde(default = "default_entries_limit")]
-    #[schemars(range(min = 1, max = 200))]
-    limit: usize,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_entries_limit() -> usize {
-    60
-}
-
-#[derive(Serialize)]
-struct JournalEntryRow<'a> {
-    id: &'a str,
-    symbol: &'a str,
-    company_name: &'a str,
-    session_date: &'a str,
-    stance: Stance,
-    previous_stance: Option<Stance>,
-    conviction: Conviction,
-    anchor_price: Option<f64>,
-    live_price: Option<f64>,
-    target_bear: Option<f64>,
-    target_base: Option<f64>,
-    target_bull: Option<f64>,
-    target_horizon_days: Option<u16>,
-    target_date: &'a str,
-    base_upside_pct: Option<f64>,
-    holding_weight_pct: Option<f64>,
-    holding_pnl_pct: Option<f64>,
-    realization_status: Option<RealizationStatus>,
-    realized_price: Option<f64>,
-    realized_return_pct: Option<f64>,
-    nearest_tier: Option<RealizationTier>,
-    review_date: &'a str,
-    review_verdict: Option<ReviewVerdict>,
-    summary: &'a str,
-    invalidation: &'a str,
-    updated_at: &'a str,
-}
-
-/// Exposes local investment journal records joined with synced holdings and target realizations
-/// as a read-only OpenUI dashboard & agent data source.
-pub fn source() -> ConnectionSource {
-    ConnectionSource {
-        id: "journal".into(),
-        name: "投资日记".into(),
-        kind: "journal",
-        external: true,
-        summary: "本地投资日记 · 立场、三档目标价、预测到期兑现与已同步持仓对照",
-        probe: Value::Null,
-        tools: vec![SourceTool::new(
-            "journal_entries",
-            "读取本地投资日记记录，自动关联最新收盘价、已同步券商持仓权重/浮盈以及目标价到期兑现状态（pending/matured/missing_price）。支持按 symbol、stance、onlyLatest（默认 true，每只标的仅返回最新一期，适合首页盯盘表）与 onlyDue（仅到期或待复核）筛选。",
-            SHARED,
-            json!({
-                "asOf": "date",
-                "columns": [
-                    "id", "symbol", "company_name", "session_date", "stance", "previous_stance",
-                    "conviction", "anchor_price", "live_price", "target_bear", "target_base",
-                    "target_bull", "target_horizon_days", "target_date", "base_upside_pct",
-                    "holding_weight_pct", "holding_pnl_pct", "realization_status",
-                    "realized_price", "realized_return_pct", "nearest_tier", "review_date",
-                    "review_verdict", "summary", "invalidation", "updated_at"
-                ],
-                "rows": [{
-                    "id": "string", "symbol": "string", "company_name": "string",
-                    "session_date": "date", "stance": "string", "previous_stance": "string | null",
-                    "conviction": "string", "anchor_price": "number | null",
-                    "live_price": "number | null", "target_bear": "number | null",
-                    "target_base": "number | null", "target_bull": "number | null",
-                    "target_horizon_days": "integer | null", "target_date": "string",
-                    "base_upside_pct": "number | null", "holding_weight_pct": "number | null",
-                    "holding_pnl_pct": "number | null", "realization_status": "string | null",
-                    "realized_price": "number | null", "realized_return_pct": "number | null",
-                    "nearest_tier": "string | null", "review_date": "string",
-                    "review_verdict": "string | null", "summary": "string",
-                    "invalidation": "string", "updated_at": "string"
-                }],
-                "truncated": false
-            }),
-            |ctx, args: JournalEntriesQuery| {
-                Box::pin(async move {
-                    let Some(store) = ctx.sources.store.as_ref() else {
-                        return Ok(json!({
-                            "asOf": Utc::now().date_naive().to_string(),
-                            "rows": [],
-                            "truncated": false
-                        }));
-                    };
-                    let bundle = enrich_bundle(store.journal_bundle()?, &ctx.sources.warehouse);
-                    let today = Utc::now().date_naive().to_string();
-                    let today_parsed = NaiveDate::parse_from_str(&today, "%Y-%m-%d").ok();
-                    let sym_filter = args
-                        .symbol
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(crate::sources::Sources::canonical_symbol);
-                    let holding_map: BTreeMap<String, &JournalHolding> = bundle
-                        .holdings
-                        .iter()
-                        .map(|h| (crate::sources::Sources::canonical_symbol(&h.symbol), h))
-                        .collect();
-                    let ticker_map: BTreeMap<&str, &JournalTicker> = bundle
-                        .tickers
-                        .iter()
-                        .map(|t| (t.symbol.as_str(), t))
-                        .collect();
-
-                    let mut latest_seen = std::collections::BTreeSet::new();
-                    let mut selected: Vec<&JournalEntry> = Vec::new();
-                    let mut entries_sorted: Vec<&JournalEntry> = bundle.entries.iter().collect();
-                    entries_sorted.sort_by(|a, b| {
-                        b.session_date
-                            .cmp(&a.session_date)
-                            .then_with(|| b.revision.cmp(&a.revision))
-                    });
-
-                    for entry in entries_sorted {
-                        if let Some(ref sym) = sym_filter {
-                            if crate::sources::Sources::canonical_symbol(&entry.symbol) != *sym {
-                                continue;
-                            }
-                        }
-                        if args.only_latest && !latest_seen.insert(entry.symbol.as_str()) {
-                            continue;
-                        }
-                        if let Some(st) = args.stance {
-                            if entry.stance != st {
-                                continue;
-                            }
-                        }
-                        if args.only_due {
-                            let review_due = today_parsed
-                                .zip(NaiveDate::parse_from_str(&entry.review_date, "%Y-%m-%d").ok())
-                                .is_some_and(|(t, r)| (r - t).num_days() <= 30);
-                            let target_due = !entry.target_date.is_empty()
-                                && entry.target_date.as_str() <= today.as_str();
-                            if !review_due && !target_due {
-                                continue;
-                            }
-                        }
-                        selected.push(entry);
-                    }
-
-                    let limit = args.limit.clamp(1, 200);
-                    let truncated = selected.len() > limit;
-                    selected.truncate(limit);
-
-                    // Fetch latest cached local close per canonical symbol cleanly without network side effects.
-                    let latest_prices: BTreeMap<String, f64> = ctx
-                        .sources
-                        .warehouse
-                        .with(|db| {
-                            let mut out = BTreeMap::new();
-                            let mut stmt = db.prepare(
-                                "SELECT close FROM stock_daily WHERE symbol=?1 ORDER BY trade_date DESC LIMIT 1",
-                            )?;
-                            for entry in &selected {
-                                let canonical =
-                                    crate::sources::Sources::canonical_symbol(&entry.symbol);
-                                if out.contains_key(&canonical) {
-                                    continue;
-                                }
-                                if let Some(close) = stmt
-                                    .query_row([&canonical], |r| r.get::<_, f64>(0))
-                                    .optional()?
-                                {
-                                    out.insert(canonical, close);
-                                }
-                            }
-                            Ok(out)
-                        })
-                        .unwrap_or_default();
-
-                    let rows: Vec<JournalEntryRow<'_>> = selected
-                        .into_iter()
-                        .map(|e| {
-                            let canonical = crate::sources::Sources::canonical_symbol(&e.symbol);
-                            let live = latest_prices.get(&canonical).copied().or(e.anchor_price);
-                            let base_upside_pct = match (e.target_base, live) {
-                                (Some(b), Some(p)) if p > 0.0 => {
-                                    Some((((b - p) / p) * 1000.0).round() / 10.0)
-                                }
-                                _ => None,
-                            };
-                            let holding = holding_map.get(&canonical).copied();
-                            let ticker = ticker_map.get(e.symbol.as_str()).copied();
-                            let real = bundle.realizations.get(&e.id);
-                            JournalEntryRow {
-                                id: &e.id,
-                                symbol: &e.symbol,
-                                company_name: if e.company_name.is_empty() {
-                                    ticker.map(|t| t.company_name.as_str()).unwrap_or("")
-                                } else {
-                                    e.company_name.as_str()
-                                },
-                                session_date: &e.session_date,
-                                stance: e.stance,
-                                previous_stance: e.previous_stance,
-                                conviction: e.conviction,
-                                anchor_price: e.anchor_price,
-                                live_price: live.map(|v| (v * 10000.0).round() / 10000.0),
-                                target_bear: e.target_bear,
-                                target_base: e.target_base,
-                                target_bull: e.target_bull,
-                                target_horizon_days: e.target_horizon_days,
-                                target_date: &e.target_date,
-                                base_upside_pct,
-                                holding_weight_pct: holding
-                                    .and_then(|h| h.weight_pct)
-                                    .or_else(|| ticker.and_then(|t| t.weight_pct)),
-                                holding_pnl_pct: holding.and_then(|h| h.unrealized_pnl_pct),
-                                realization_status: real.map(|r| r.status),
-                                realized_price: real.and_then(|r| r.realized_price),
-                                realized_return_pct: real.and_then(|r| r.realized_return_pct),
-                                nearest_tier: real.and_then(|r| r.nearest_tier),
-                                review_date: &e.review_date,
-                                review_verdict: e.review_verdict,
-                                summary: &e.summary,
-                                invalidation: &e.invalidation,
-                                updated_at: &e.updated_at,
-                            }
-                        })
-                        .collect();
-
-                    Ok(json!({
-                        "asOf": today,
-                        "rows": rows,
-                        "truncated": truncated,
-                    }))
-                })
-            },
-        )],
-    }
-}
-
 // =========================================================================
-// AI Assistant Journal Tools (read_journal + propose_journal_entry)
+// AI Assistant Journal Context (read_journal + propose_journal_entry / day)
 // =========================================================================
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1059,6 +1108,19 @@ pub struct JournalFocus {
     pub session_date: Option<String>,
     #[serde(default)]
     pub entry_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MethodLinkInput {
+    #[schemars(length(min = 1, max = 64))]
+    pub method_id: String,
+    #[schemars(range(min = 1))]
+    pub method_revision: i64,
+    pub relation: LinkRelation,
+    #[serde(default)]
+    #[schemars(length(max = 300))]
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, ts_rs::TS)]
@@ -1075,8 +1137,9 @@ pub struct JournalProposal {
     pub session_date: String,
     pub stance: Stance,
     #[serde(default)]
-    #[ts(optional = nullable)]
-    pub conviction: Conviction,
+    pub direction: Option<ResearchDirection>,
+    #[serde(default)]
+    pub conviction: Option<Conviction>,
     #[serde(default)]
     #[schemars(extend("exclusiveMinimum" = 0.0))]
     pub anchor_price: Option<f64>,
@@ -1096,8 +1159,13 @@ pub struct JournalProposal {
     #[schemars(range(min = 1, max = 1095))]
     pub target_horizon_days: Option<u16>,
     #[serde(default)]
+    pub target_horizon_unit: HorizonUnit,
+    #[serde(default)]
     #[ts(optional = nullable)]
     pub target_date: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub target_calendar_version: String,
     #[schemars(length(min = 1, max = 280))]
     pub summary: String,
     #[serde(default)]
@@ -1116,34 +1184,148 @@ pub struct JournalProposal {
     #[ts(optional = nullable)]
     pub review_note: String,
     #[serde(default)]
+    pub claims: Vec<ResearchClaim>,
+    #[serde(default)]
+    #[schemars(length(max = 12))]
+    pub method_links: Vec<MethodLinkInput>,
+    #[serde(default)]
     #[schemars(length(max = 800))]
     #[ts(optional = nullable)]
     pub quote: String,
 }
 
 impl JournalProposal {
-    pub fn validate(&mut self, default_date: &str) -> Result<()> {
+    pub fn validate(&mut self, default_date: &str, store: Option<&Store>) -> Result<()> {
         if self.session_date.trim().is_empty() {
             self.session_date = if default_date.trim().is_empty() {
-                Utc::now().format("%Y-%m-%d").to_string()
+                us_eastern_today()
             } else {
                 default_date.trim().to_owned()
             };
         }
-        validate_entry_fields!(self, quote)
+        validate_entry_core(EntryCoreFields {
+            symbol: &mut self.symbol,
+            company_name: &mut self.company_name,
+            session_date: &mut self.session_date,
+            direction: self.direction,
+            conviction: self.conviction,
+            anchor_price: &mut self.anchor_price,
+            anchor_change_pct: &mut self.anchor_change_pct,
+            target_bear: &mut self.target_bear,
+            target_base: &mut self.target_base,
+            target_bull: &mut self.target_bull,
+            target_horizon_days: &mut self.target_horizon_days,
+            target_horizon_unit: self.target_horizon_unit,
+            target_date: &mut self.target_date,
+            target_calendar_version: &mut self.target_calendar_version,
+            summary: &mut self.summary,
+            analysis: &mut self.analysis,
+            invalidation: &mut self.invalidation,
+            review_date: &mut self.review_date,
+            review_note: &mut self.review_note,
+            quote: &mut self.quote,
+            claims: &mut self.claims,
+        })?;
+        if self.method_links.len() > 12 {
+            return Err("error.journalTooManyMethodLinks".into());
+        }
+        for ml in &mut self.method_links {
+            ml.method_id = ml.method_id.trim().to_owned();
+            ml.note = ml.note.trim().to_owned();
+            check_text(&ml.method_id, 64, true, "methodId")?;
+            check_text(&ml.note, 300, false, "methodLinkNote")?;
+            if !matches!(
+                ml.relation,
+                LinkRelation::AppliesMethod
+                    | LinkRelation::IgnoresMethod
+                    | LinkRelation::Supports
+                    | LinkRelation::Refutes
+            ) {
+                return Err("error.linkInvalidRelation".into());
+            }
+            if let Some(db) = store {
+                if !db.method_exists(&ml.method_id, ml.method_revision)? {
+                    return Err("error.methodChanged".into());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ReadJournalArgs {
+pub struct JournalDayProposal {
     #[serde(default)]
-    symbol: Option<String>,
+    pub session_date: String,
     #[serde(default)]
-    session_date: Option<String>,
+    #[schemars(length(max = 120))]
+    pub headline: String,
     #[serde(default)]
-    #[schemars(range(min = 1, max = 60))]
-    limit: Option<usize>,
+    #[schemars(length(max = 600))]
+    pub market_note: String,
+    #[serde(default)]
+    #[schemars(length(max = 12))]
+    pub shared_events: Vec<SharedEvent>,
+    #[serde(default)]
+    #[schemars(length(max = 12))]
+    pub macro_judgments: Vec<MacroJudgment>,
+}
+
+impl JournalDayProposal {
+    pub fn validate(&mut self, default_date: &str) -> Result<()> {
+        if self.session_date.trim().is_empty() {
+            self.session_date = if default_date.trim().is_empty() {
+                us_eastern_today()
+            } else {
+                default_date.trim().to_owned()
+            };
+        }
+        self.session_date = check_date(&self.session_date, true, "sessionDate")?;
+        self.headline = self.headline.trim().to_owned();
+        self.market_note = self.market_note.trim().to_owned();
+        check_text(&self.headline, 120, false, "dayHeadline")?;
+        check_text(&self.market_note, 600, false, "dayMarketNote")?;
+        if self.shared_events.len() > 12 {
+            return Err("error.journalTooManySharedEvents".into());
+        }
+        let mut seen_urls = BTreeSet::new();
+        for ev in &mut self.shared_events {
+            ev.id = ev.id.trim().to_owned();
+            if ev.id.is_empty() {
+                ev.id = Uuid::new_v4().to_string();
+            }
+            ev.category = ev.category.trim().to_owned();
+            ev.title = ev.title.trim().to_owned();
+            ev.date = check_date(&ev.date, false, "sharedEventDate")?;
+            ev.published_date = check_date(&ev.published_date, false, "publishedDate")?;
+            ev.impact = ev.impact.trim().to_owned();
+            ev.source_url = check_optional_https_url(&ev.source_url, "sourceUrl")?;
+            check_text(&ev.category, 20, true, "eventCategory")?;
+            check_text(&ev.title, 100, true, "eventTitle")?;
+            check_text(&ev.impact, 300, false, "eventImpact")?;
+            if !ev.source_url.is_empty() && !seen_urls.insert(ev.source_url.clone()) {
+                return Err("error.claimDuplicateSourceUrl".into());
+            }
+        }
+        if self.macro_judgments.len() > 12 {
+            return Err("error.journalTooManyMacroJudgments".into());
+        }
+        for item in &mut self.macro_judgments {
+            item.title = item.title.trim().to_owned();
+            item.rationale = item.rationale.trim().to_owned();
+            check_text(&item.title, 120, true, "judgmentTitle")?;
+            check_text(&item.rationale, 800, true, "judgmentRationale")?;
+        }
+        if self.headline.is_empty()
+            && self.market_note.is_empty()
+            && self.shared_events.is_empty()
+            && self.macro_judgments.is_empty()
+        {
+            return Err("error.journalDayEmptyProposal".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1152,19 +1334,25 @@ pub struct JournalContext {
     #[serde(default)]
     pub focus: Option<JournalFocus>,
     #[serde(skip)]
+    as_of_date: String,
+    #[serde(skip)]
     entries: Vec<JournalEntry>,
     #[serde(skip)]
     days: Vec<JournalDay>,
     #[serde(skip)]
     tickers: Vec<JournalTicker>,
+    #[serde(skip)]
+    review_due_ids: BTreeSet<String>,
 }
 
 impl JournalContext {
     pub fn prepare(&mut self, store: &Store) -> Result<()> {
         let bundle = store.journal_bundle()?;
+        self.as_of_date = bundle.as_of_date;
         self.entries = bundle.entries;
         self.days = bundle.days;
         self.tickers = bundle.tickers;
+        self.review_due_ids = bundle.review_due_ids.into_iter().collect();
         Ok(())
     }
 
@@ -1176,13 +1364,14 @@ impl JournalContext {
             .entry_id
             .as_deref()
             .and_then(|id| self.entries.iter().find(|e| e.id == id))
-            .map(entry_view);
+            .map(|e| entry_view(e, self.review_due_ids.contains(&e.id)));
         let focused_day = focus
             .session_date
             .as_deref()
             .and_then(|d| self.days.iter().find(|day| day.session_date == d))
             .cloned();
         json!({
+            "asOfDate": self.as_of_date,
             "view": focus.view,
             "symbol": focus.symbol,
             "sessionDate": focus.session_date,
@@ -1192,16 +1381,7 @@ impl JournalContext {
     }
 
     pub fn tools(&self) -> Vec<ToolSpec> {
-        vec![
-            ToolSpec::agent::<ReadJournalArgs>(
-                "read_journal",
-                "读取用户在 Traday 投资日记中的标的判断记录、三档目标价（保守/基准/乐观）、失效条件、复核日期、标的 PE/Fwd PE 与交易日分层分析。可按 symbol 或 sessionDate 筛选，支持复盘、对比历史判断或红队反驳。",
-            ),
-            ToolSpec::agent::<JournalProposal>(
-                "propose_journal_entry",
-                "当用户要求记录、更新某只标的的投资日记判断、立场（holding/focused/watching/abandoned）、三档目标价（targetBear/targetBase/targetBull）、目标期限（targetHorizonDays 或 targetDate）、失效条件或复核日期时调用。严禁编造非标准指标；仅供用户确认，不会直接写入数据库。",
-            ),
-        ]
+        crate::tools::journal::agent_specs()
     }
 
     pub fn read(&self, args: Value) -> Result<Value> {
@@ -1233,7 +1413,7 @@ impl JournalContext {
                     continue;
                 }
             }
-            let view = entry_view(entry);
+            let view = entry_view(entry, self.review_due_ids.contains(&entry.id));
             bytes += view.to_string().len();
             if !matched_entries.is_empty() && bytes > 44_000 {
                 break;
@@ -1263,6 +1443,7 @@ impl JournalContext {
             .collect();
 
         Ok(json!({
+            "asOfDate": self.as_of_date,
             "entries": matched_entries,
             "tickers": matched_tickers,
             "days": matched_days,
@@ -1270,14 +1451,25 @@ impl JournalContext {
         }))
     }
 
-    pub fn proposal(&self, args: Value, default_date: &str) -> Result<JournalProposal> {
+    pub fn proposal(
+        &self,
+        args: Value,
+        default_date: &str,
+        store: Option<&Store>,
+    ) -> Result<JournalProposal> {
         let mut draft: JournalProposal = parse_validated(args)?;
+        draft.validate(default_date, store)?;
+        Ok(draft)
+    }
+
+    pub fn day_proposal(&self, args: Value, default_date: &str) -> Result<JournalDayProposal> {
+        let mut draft: JournalDayProposal = parse_validated(args)?;
         draft.validate(default_date)?;
         Ok(draft)
     }
 }
 
-fn entry_view(e: &JournalEntry) -> Value {
+fn entry_view(e: &JournalEntry, review_due: bool) -> Value {
     json!({
         "id": e.id,
         "revision": e.revision,
@@ -1286,6 +1478,7 @@ fn entry_view(e: &JournalEntry) -> Value {
         "sessionDate": e.session_date,
         "stance": e.stance,
         "previousStance": e.previous_stance,
+        "direction": e.direction,
         "conviction": e.conviction,
         "anchorPrice": e.anchor_price,
         "anchorChangePct": e.anchor_change_pct,
@@ -1293,13 +1486,18 @@ fn entry_view(e: &JournalEntry) -> Value {
         "targetBase": e.target_base,
         "targetBull": e.target_bull,
         "targetHorizonDays": e.target_horizon_days,
+        "targetHorizonUnit": e.target_horizon_unit,
         "targetDate": e.target_date,
+        "targetCalendarVersion": e.target_calendar_version,
+        "comparabilityKey": primary_comparability_key(e),
         "summary": e.summary,
         "analysis": e.analysis,
         "invalidation": e.invalidation,
         "reviewDate": e.review_date,
         "reviewNote": e.review_note,
+        "reviewDue": review_due,
         "catalysts": e.catalysts,
+        "claims": e.claims,
         "tags": e.tags,
         "reviewVerdict": e.review_verdict,
         "updatedAt": e.updated_at,
@@ -1321,14 +1519,17 @@ mod tests {
             session_date: session_date.into(),
             stance,
             previous_stance: None,
-            conviction: Conviction::High,
+            direction: None,
+            conviction: Some(Conviction::High),
             anchor_price: Some(96.20),
             anchor_change_pct: Some(-11.3),
             target_bear: Some(84.0),
             target_base: Some(102.0),
             target_bull: Some(118.0),
             target_horizon_days: Some(90),
+            target_horizon_unit: HorizonUnit::CalendarDays,
             target_date: String::new(),
+            target_calendar_version: String::new(),
             summary: "消费级 NAND 拖累毛利指引，放弃左侧抄底。".into(),
             analysis: "等待 1 月中旬合约价确认底部。".into(),
             invalidation: "毛利指引回升至 >= 38%".into(),
@@ -1337,9 +1538,12 @@ mod tests {
             catalysts: vec![JournalCatalyst {
                 title: "行业 DRAM/NAND 合约价更新".into(),
                 date: "2027-01-15".into(),
+                published_date: String::new(),
                 kind: CatalystKind::Upcoming,
                 note: "核心复核锚点".into(),
+                source_url: String::new(),
             }],
+            claims: vec![],
             tags: vec!["存储".into()],
             review_verdict: None,
             source_quote: String::new(),
@@ -1420,6 +1624,7 @@ mod tests {
                     "reviewDate": "2027-01-15"
                 }),
                 "2026-12-23",
+                Some(&db),
             )
             .unwrap();
         assert_eq!(draft.symbol, "MU");
@@ -1587,8 +1792,641 @@ mod tests {
         let alias_rows = alias_res["rows"].as_array().unwrap();
         assert_eq!(alias_rows.len(), 1);
         assert_eq!(alias_rows[0]["live_price"], 445.0);
+        assert_eq!(alias_rows[0]["price_source"], "stock_daily");
         assert_eq!(alias_rows[0]["realization_status"], "matured");
         assert_eq!(alias_rows[0]["realized_price"], 445.0);
         assert_eq!(alias_rows[0]["nearest_tier"], "base");
+
+        // Symbol without stock_daily bar must NOT silently fall back to anchor_price!
+        let missing_entry = sample_entry("PLTR", "2026-01-10", Stance::Watching);
+        sources
+            .store
+            .as_ref()
+            .unwrap()
+            .save_journal_entry(missing_entry, false)
+            .unwrap();
+        let miss_res = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "PLTR", "onlyLatest": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        let miss_row = &miss_res["rows"][0];
+        assert!(miss_row["live_price"].is_null());
+        assert_eq!(miss_row["price_source"], "missing");
+        assert!(miss_row["base_upside_pct"].is_null());
+    }
+
+    #[test]
+    fn enforces_composable_claim_invariants_no_consensus_and_versioned_days() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+
+        // 1. NO_CONSENSUS with conviction must fail
+        let mut nc = sample_entry("NVDA", "2026-06-01", Stance::Watching);
+        nc.direction = Some(ResearchDirection::NoConsensus);
+        nc.conviction = Some(Conviction::High);
+        assert!(db.save_journal_entry(nc.clone(), false).is_err());
+        nc.conviction = None;
+        assert!(db.save_journal_entry(nc, false).is_ok());
+
+        // 2. DistributionClaim probability sum must equal 100% and values strictly ascending
+        let mut bad_prob = sample_entry("AAPL", "2026-06-01", Stance::Focused);
+        bad_prob.claims = vec![ResearchClaim::Distribution {
+            id: "d1".into(),
+            metric: "price".into(),
+            role: "tactical_path".into(),
+            horizon_days: Some(5),
+            horizon_unit: HorizonUnit::UsTradingDays,
+            target_date: String::new(),
+            calendar_version: String::new(),
+            outcomes: vec![
+                ScenarioOutcome {
+                    label: "Bear".into(),
+                    value: 190.0,
+                    probability_pct: Some(30.0),
+                    assumptions: vec!["margin dip".into()],
+                },
+                ScenarioOutcome {
+                    label: "Bull".into(),
+                    value: 220.0,
+                    probability_pct: Some(50.0),
+                    assumptions: vec!["beat".into()],
+                },
+            ],
+            comparability_key: String::new(),
+        }];
+        assert!(db.save_journal_entry(bad_prob, false).is_err());
+
+        // 3. EntryLimit above anchor price must fail (use breakout_trigger instead)
+        let mut bad_limit = sample_entry("MSFT", "2026-06-01", Stance::Watching);
+        bad_limit.anchor_price = Some(400.0);
+        bad_limit.claims = vec![ResearchClaim::Condition {
+            id: "lim1".into(),
+            role: ConditionRole::EntryLimit,
+            statement: "Buy on dip".into(),
+            metric: Some("price".into()),
+            op: Some(PredicateOp::Lte),
+            threshold: Some(420.0),
+            valid_until: "2026-07-01".into(),
+            fill_probability_pct: Some(60.0),
+            status: ConditionStatus::Pending,
+        }];
+        assert!(db.save_journal_entry(bad_limit, false).is_err());
+
+        // 4. Valid DistributionClaim with NYSE trading days derives exact target_date & comparability_key
+        let mut good = sample_entry("AMD", "2026-07-02", Stance::Focused);
+        good.direction = Some(ResearchDirection::Bullish);
+        good.claims = vec![
+            ResearchClaim::Distribution {
+                id: "path5d".into(),
+                metric: "price".into(),
+                role: "tactical_path".into(),
+                horizon_days: Some(1),
+                horizon_unit: HorizonUnit::UsTradingDays,
+                target_date: String::new(),
+                calendar_version: String::new(),
+                outcomes: vec![
+                    ScenarioOutcome {
+                        label: "Bear".into(),
+                        value: 140.0,
+                        probability_pct: Some(35.0),
+                        assumptions: vec!["yield spike".into()],
+                    },
+                    ScenarioOutcome {
+                        label: "Bull".into(),
+                        value: 165.0,
+                        probability_pct: Some(65.0),
+                        assumptions: vec!["MI350 ramp".into()],
+                    },
+                ],
+                comparability_key: String::new(),
+            },
+            ResearchClaim::Argument {
+                id: "bear1".into(),
+                side: ArgumentSide::Bear,
+                author: ClaimAuthor::Agent,
+                priced_in: Some(PricedInStatus::Partial),
+                statement: "Server CPU share growth slowing".into(),
+                source_url: "https://example.com/report".into(),
+            },
+        ];
+        let saved_good = db.save_journal_entry(good, false).unwrap().unwrap();
+        if let ResearchClaim::Distribution {
+            target_date,
+            comparability_key,
+            ..
+        } = &saved_good.claims[0]
+        {
+            assert_eq!(target_date, "2026-07-06");
+            assert_eq!(
+                comparability_key,
+                "price:tactical_path:us_trading_days:1:bear,bull"
+            );
+        } else {
+            panic!("expected distribution claim");
+        }
+
+        // 5. Versioned journal_days appends revisions and blocks stale saves
+        let day1 = db
+            .save_journal_day(JournalDay {
+                session_date: "2026-07-02".into(),
+                revision: 0,
+                headline: "Rates steady".into(),
+                market_note: "Pre-holiday quiet".into(),
+                shared_events: vec![SharedEvent {
+                    id: String::new(),
+                    category: "宏观".into(),
+                    title: "NFP".into(),
+                    date: "2026-07-02".into(),
+                    published_date: "2026-07-02".into(),
+                    impact: "Yields".into(),
+                    source_url: "https://bls.gov/nfp".into(),
+                }],
+                macro_judgments: vec![],
+                updated_at: String::new(),
+            })
+            .unwrap();
+        assert_eq!(day1.revision, 1);
+        let mut day2_in = day1.clone();
+        day2_in.headline = "Updated".into();
+        let day2 = db.save_journal_day(day2_in).unwrap();
+        assert_eq!(day2.revision, 2);
+        // Stale revision 1 rejected
+        assert!(db.save_journal_day(day1).is_err());
+        assert_eq!(db.journal_day_history("2026-07-02").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn journal_bundle_loads_all_journal_links_beyond_global_default_page() {
+        use crate::links::{CreateEntityLinkInput, EntityKind};
+        let db = store::open(Path::new(":memory:")).unwrap();
+
+        let oldest = db
+            .create_entity_link(CreateEntityLinkInput {
+                from_kind: EntityKind::JournalEntry,
+                from_id: "entry-oldest".into(),
+                from_rev: 1,
+                to_kind: EntityKind::Method,
+                to_id: "method-core".into(),
+                to_rev: 1,
+                relation: LinkRelation::AppliesMethod,
+                note: "pinned oldest link".into(),
+            })
+            .unwrap();
+
+        // Insert > 205 unrelated portfolio_plan links so a global LIMIT 200 query would drop `oldest`.
+        for i in 0..210 {
+            db.create_entity_link(CreateEntityLinkInput {
+                from_kind: EntityKind::PortfolioPlan,
+                from_id: format!("plan-{i}"),
+                from_rev: 1,
+                to_kind: EntityKind::News,
+                to_id: format!("news-{i}"),
+                to_rev: 0,
+                relation: LinkRelation::CitesEvidence,
+                note: String::new(),
+            })
+            .unwrap();
+        }
+        // Also insert > 205 journal_entry links to confirm journal links themselves are never truncated at 200.
+        for i in 0..205 {
+            db.create_entity_link(CreateEntityLinkInput {
+                from_kind: EntityKind::JournalEntry,
+                from_id: format!("entry-{i}"),
+                from_rev: 1,
+                to_kind: EntityKind::Method,
+                to_id: format!("method-{i}"),
+                to_rev: 1,
+                relation: LinkRelation::AppliesMethod,
+                note: String::new(),
+            })
+            .unwrap();
+        }
+
+        let bundle = db.journal_bundle().unwrap();
+        assert_eq!(bundle.links.len(), 206);
+        assert!(bundle.links.iter().any(|l| l.id == oldest.id));
+    }
+
+    #[tokio::test]
+    async fn unified_review_rules_and_derived_tickers_cover_all_boundaries() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+        let wh = Warehouse::temporary();
+        let dir = wh.test_directory().to_owned();
+
+        // Seed stock_daily for NVDA on 2026-02-02 (so realization matures) and leave NO quote for NOQ.
+        wh.with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,open,high,low,close,volume,source,observed_at)
+                 VALUES('NVDA','2026-02-02',140.0,152.0,139.0,150.0,1000,'yahoo','2026-02-02T21:00:00Z')",
+                [],
+            )
+        })
+        .unwrap();
+
+        let stamp_updated_at = |id: &str, rev: i64, ts: &str| {
+            db.conn()
+                .unwrap()
+                .execute(
+                    "UPDATE journal_entry_versions
+                     SET document = json_set(document, '$.updatedAt', ?1)
+                     WHERE id=?2 AND revision=?3",
+                    params![ts, id, rev],
+                )
+                .unwrap();
+        };
+
+        // 1. Target matured (2026-02-01 <= today), empty review_date, verdict=Keep:
+        //    review_due MUST be false, while objective realization remains Matured!
+        let mut nvda = sample_entry("NVDA", "2026-01-01", Stance::Holding);
+        nvda.target_horizon_days = None;
+        nvda.target_date = "2026-02-01".into();
+        nvda.review_date = String::new();
+        nvda.review_verdict = Some(ReviewVerdict::Keep);
+        let nvda = db.save_journal_entry(nvda, false).unwrap().unwrap();
+
+        // 2. Legacy completed record with expired leftover review_date carried over untouched from rev 1:
+        let mut legacy = sample_entry("LEG", "2026-01-02", Stance::Watching);
+        legacy.target_horizon_days = None;
+        legacy.target_date = String::new();
+        legacy.review_date = "2026-01-15".into();
+        legacy.review_verdict = None;
+        let legacy_v1 = db.save_journal_entry(legacy, false).unwrap().unwrap();
+        let mut legacy_v2_in = legacy_v1.clone();
+        legacy_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        // Old UI left already-expired review_date="2026-01-15" untouched on 2026-01-20!
+        let legacy_v2 = db.save_journal_entry(legacy_v2_in, false).unwrap().unwrap();
+        stamp_updated_at(&legacy_v1.id, legacy_v1.revision, "2026-01-02T15:00:00Z");
+        stamp_updated_at(&legacy_v2.id, legacy_v2.revision, "2026-01-20T15:00:00Z");
+
+        // 2b. Early Keep with far-future review_date="2028-04-01" preserved across completion
+        //     (transition on US Eastern 2026-02-01 < 2028-04-01), plus later note edit after due date:
+        //     MUST stay due on 2028-03-31, 2028-04-01, and 2028-04-02!
+        let mut future_keep = sample_entry("FUT", "2026-01-10", Stance::Holding);
+        future_keep.target_horizon_days = None;
+        future_keep.target_date = String::new();
+        future_keep.review_date = "2028-04-01".into();
+        future_keep.review_verdict = None;
+        let fut_v1 = db.save_journal_entry(future_keep, false).unwrap().unwrap();
+        let mut fut_v2_in = fut_v1.clone();
+        fut_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        let fut_v2 = db.save_journal_entry(fut_v2_in, false).unwrap().unwrap();
+        let mut fut_v3_in = fut_v2.clone();
+        fut_v3_in.review_note = "Note edited after 2028-04-01 due date".into();
+        let fut_v3 = db.save_journal_entry(fut_v3_in, false).unwrap().unwrap();
+        stamp_updated_at(&fut_v1.id, fut_v1.revision, "2026-01-10T15:00:00Z");
+        stamp_updated_at(&fut_v2.id, fut_v2.revision, "2026-02-01T15:00:00Z");
+        stamp_updated_at(&fut_v3.id, fut_v3.revision, "2028-04-02T15:00:00Z");
+
+        // 2c. US Eastern boundary + missing transition timestamp:
+        //     2028-04-01T03:30:00Z is still 2028-03-31 23:30 EDT (< 2028-04-01) -> preserve reminder.
+        let mut tz_keep = sample_entry("ETZ", "2026-01-10", Stance::Holding);
+        tz_keep.target_horizon_days = None;
+        tz_keep.target_date = String::new();
+        tz_keep.review_date = "2028-04-01".into();
+        let tz_v1 = db.save_journal_entry(tz_keep, false).unwrap().unwrap();
+        let mut tz_v2_in = tz_v1.clone();
+        tz_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        let tz_v2 = db.save_journal_entry(tz_v2_in, false).unwrap().unwrap();
+        stamp_updated_at(&tz_v1.id, tz_v1.revision, "2026-01-10T15:00:00Z");
+        stamp_updated_at(&tz_v2.id, tz_v2.revision, "2028-04-01T03:30:00Z");
+
+        let mut no_ts_keep = sample_entry("NTS", "2026-01-10", Stance::Holding);
+        no_ts_keep.target_horizon_days = None;
+        no_ts_keep.target_date = String::new();
+        no_ts_keep.review_date = "2026-01-15".into();
+        let nts_v1 = db.save_journal_entry(no_ts_keep, false).unwrap().unwrap();
+        let mut nts_v2_in = nts_v1.clone();
+        nts_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        let nts_v2 = db.save_journal_entry(nts_v2_in, false).unwrap().unwrap();
+        stamp_updated_at(&nts_v1.id, nts_v1.revision, "2026-01-10T15:00:00Z");
+        stamp_updated_at(&nts_v2.id, nts_v2.revision, "");
+
+        // 3. Completed record with explicitly set new reminder 2026-02-09, then ordinary note edit on 2026-02-10:
+        let mut explicit = sample_entry("EXP", "2026-01-03", Stance::Holding);
+        explicit.target_horizon_days = None;
+        explicit.target_date = String::new();
+        explicit.review_date = "2026-01-15".into();
+        let exp_v1 = db.save_journal_entry(explicit, false).unwrap().unwrap();
+        let mut exp_v2_in = exp_v1.clone();
+        exp_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        exp_v2_in.review_date = String::new();
+        let exp_v2 = db.save_journal_entry(exp_v2_in, false).unwrap().unwrap();
+        let mut exp_v3_in = exp_v2.clone();
+        exp_v3_in.review_date = "2026-02-09".into();
+        let exp_v3 = db.save_journal_entry(exp_v3_in, false).unwrap().unwrap();
+        let mut exp_v4_in = exp_v3.clone();
+        exp_v4_in.review_note = "Edited note after due date".into();
+        let exp_v4 = db.save_journal_entry(exp_v4_in, false).unwrap().unwrap();
+
+        // 4. Defer with user-selected future date 2026-03-15 (must NOT fire 30d early; fires on/after 2026-03-15):
+        let mut deferred = sample_entry("DEF", "2026-02-01", Stance::Watching);
+        deferred.target_horizon_days = None;
+        deferred.target_date = String::new();
+        deferred.review_verdict = Some(ReviewVerdict::Defer);
+        deferred.review_date = "2026-03-15".into();
+        let deferred = db.save_journal_entry(deferred, false).unwrap().unwrap();
+
+        // 5. Legacy dateless Defer (must stay due):
+        let mut legacy_defer = sample_entry("LDEF", "2026-02-01", Stance::Watching);
+        legacy_defer.target_horizon_days = None;
+        legacy_defer.target_date = String::new();
+        legacy_defer.review_verdict = Some(ReviewVerdict::Defer);
+        legacy_defer.review_date = String::new();
+        let legacy_defer = db.save_journal_entry(legacy_defer, false).unwrap().unwrap();
+
+        // 6. Multi-day symbol: older entry due, newer entry handled -> latest is NOT due!
+        let mut old_multi = sample_entry("NOQ", "2026-01-05", Stance::Watching);
+        old_multi.anchor_price = Some(100.0);
+        old_multi.target_horizon_days = None;
+        old_multi.target_date = String::new();
+        old_multi.review_date = "2026-01-20".into();
+        let _old_multi = db.save_journal_entry(old_multi, false).unwrap().unwrap();
+        let mut new_multi = sample_entry("NOQ", "2026-02-05", Stance::Holding);
+        new_multi.anchor_price = Some(100.0);
+        new_multi.target_horizon_days = None;
+        new_multi.target_date = String::new();
+        new_multi.review_date = String::new();
+        new_multi.review_verdict = Some(ReviewVerdict::Keep);
+        let new_multi = db.save_journal_entry(new_multi, false).unwrap().unwrap();
+
+        // Evaluate as of US Eastern 2026-02-10:
+        let bundle_feb10 = enrich_bundle(db.journal_bundle_as_of("2026-02-10").unwrap(), &wh);
+        let due_feb10: BTreeSet<&str> = bundle_feb10
+            .review_due_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            !due_feb10.contains(nvda.id.as_str()),
+            "matured+Keep must not be due"
+        );
+        assert_eq!(
+            bundle_feb10.realizations[&nvda.id].status,
+            RealizationStatus::Matured,
+            "objective realization must remain independent of verdict"
+        );
+        assert!(
+            !due_feb10.contains(legacy_v2.id.as_str()),
+            "legacy expired review_date carried over untouched must not revive"
+        );
+        assert_eq!(
+            legacy_v2.review_date, "2026-01-15",
+            "legacy record must not be rewritten in DB"
+        );
+        assert!(
+            due_feb10.contains(exp_v4.id.as_str()),
+            "note edit after due date must NOT swallow explicit reminder"
+        );
+        assert!(
+            !due_feb10.contains(deferred.id.as_str()),
+            "defer to 2026-03-15 must not trigger early on 2026-02-10"
+        );
+        assert!(
+            due_feb10.contains(legacy_defer.id.as_str()),
+            "legacy dateless defer must remain due"
+        );
+        assert!(!due_feb10.contains(new_multi.id.as_str()));
+
+        // Evaluate defer across exact boundary: 2026-03-14 (false) -> 2026-03-15 (true)!
+        let bundle_mar14 = db.journal_bundle_as_of("2026-03-14").unwrap();
+        assert!(!bundle_mar14.review_due_ids.contains(&deferred.id));
+        let bundle_mar15 = db.journal_bundle_as_of("2026-03-15").unwrap();
+        assert!(bundle_mar15.review_due_ids.contains(&deferred.id));
+
+        // Deterministic regression for far-future reviewDate kept early + US Eastern transition boundary + missing timestamp:
+        assert!(
+            due_feb10.contains(nts_v2.id.as_str()),
+            "missing transition timestamp must conservatively preserve reminder"
+        );
+        assert!(
+            !due_feb10.contains(fut_v3.id.as_str()),
+            "far-future 2028-04-01 reminder must not fire in 2026"
+        );
+        for probe_date in ["2028-03-31", "2028-04-01", "2028-04-02"] {
+            let b = db.journal_bundle_as_of(probe_date).unwrap();
+            assert!(
+                b.review_due_ids.contains(&fut_v3.id),
+                "early Keep on far-future 2028-04-01 (plus later note edit) must remain due on {probe_date}"
+            );
+            assert!(
+                b.review_due_ids.contains(&tz_v2.id),
+                "transition at 2028-04-01T03:30:00Z (2028-03-31 EDT < 2028-04-01) must remain due on {probe_date}"
+            );
+        }
+
+        // Check journal_entries tool: NOQ has no stock_daily -> live_price=null, price_source="missing",
+        // and onlyDue=true with default onlyLatest=true excludes NOQ (latest is handled) & NVDA (Keep).
+        let sources = crate::sources::Sources::with_warehouse(
+            true,
+            crate::sources::Config::default(),
+            wh,
+            &dir,
+        )
+        .unwrap()
+        .with_store(db.clone());
+        let noq_out = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "NOQ", "onlyLatest": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        let noq_rows = noq_out["rows"].as_array().unwrap();
+        assert_eq!(noq_rows.len(), 1);
+        assert_eq!(noq_rows[0]["anchor_price"], 100.0);
+        assert!(noq_rows[0]["live_price"].is_null());
+        assert_eq!(noq_rows[0]["price_source"], "missing");
+        assert!(noq_rows[0]["base_upside_pct"].is_null());
+
+        let noq_hist = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "NOQ", "onlyLatest": false}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(noq_hist["rows"].as_array().unwrap().len(), 2);
+
+        let noq_due = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "NOQ", "onlyDue": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(noq_due["rows"].as_array().unwrap().is_empty());
+
+        let nvda_due = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "NVDA", "onlyDue": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(nvda_due["rows"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn journal_tickers_derive_latest_catalyst_without_writing_auto_placeholders() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+
+        // Pre-existing legacy empty ticker row (unknown origin) & manual metadata ticker row.
+        db.save_journal_ticker(
+            JournalTicker {
+                symbol: "LEGACY".into(),
+                company_name: String::new(),
+                pe: None,
+                forward_pe: None,
+                weight_pct: None,
+                next_catalyst: String::new(),
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+        db.save_journal_ticker(
+            JournalTicker {
+                symbol: "MU".into(),
+                company_name: "Micron Manual".into(),
+                pe: Some(18.5),
+                forward_pe: Some(11.2),
+                weight_pct: Some(8.0),
+                next_catalyst: "stale manual catalyst".into(),
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+
+        // Save new entry for brand-new symbol AMD -> must NOT insert placeholder into journal_tickers table.
+        let amd_e1 = db
+            .save_journal_entry(sample_entry("AMD", "2026-06-01", Stance::Watching), false)
+            .unwrap()
+            .unwrap();
+        let stored_amd: i64 = db
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM journal_tickers WHERE symbol='AMD'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_amd, 0, "must not write automatic placeholder ticker");
+
+        // Yet journal_bundle().tickers includes AMD with derived catalyst, preserves LEGACY, and merges MU!
+        let mut mu_e1 = sample_entry("MU", "2026-06-01", Stance::Holding);
+        mu_e1.catalysts = vec![JournalCatalyst {
+            title: "Q3 Earnings".into(),
+            date: "2026-06-25".into(),
+            published_date: String::new(),
+            kind: CatalystKind::Upcoming,
+            note: String::new(),
+            source_url: String::new(),
+        }];
+        db.save_journal_entry(mu_e1, false).unwrap();
+
+        let bundle1 = db.journal_bundle().unwrap();
+        assert!(bundle1.tickers.iter().any(|t| t.symbol == "LEGACY"));
+        let amd_tk = bundle1.tickers.iter().find(|t| t.symbol == "AMD").unwrap();
+        assert_eq!(amd_tk.next_catalyst, "01/15 行业 DRAM/NAND 合约价更新");
+        let mu_tk = bundle1.tickers.iter().find(|t| t.symbol == "MU").unwrap();
+        assert_eq!(mu_tk.company_name, "Micron Manual");
+        assert_eq!(mu_tk.pe, Some(18.5));
+        assert_eq!(mu_tk.forward_pe, Some(11.2));
+        assert_eq!(mu_tk.next_catalyst, "06/25 Q3 Earnings");
+
+        // Newer entry for MU updates derived next_catalyst automatically.
+        let mut mu_e2 = sample_entry("MU", "2026-06-10", Stance::Holding);
+        mu_e2.catalysts = vec![JournalCatalyst {
+            title: "HBM4 Qualification".into(),
+            date: "2026-07-08".into(),
+            published_date: String::new(),
+            kind: CatalystKind::Upcoming,
+            note: String::new(),
+            source_url: String::new(),
+        }];
+        db.save_journal_entry(mu_e2, false).unwrap();
+        let bundle2 = db.journal_bundle().unwrap();
+        let mu_tk2 = bundle2.tickers.iter().find(|t| t.symbol == "MU").unwrap();
+        assert_eq!(mu_tk2.next_catalyst, "07/08 HBM4 Qualification");
+        assert_eq!(mu_tk2.pe, Some(18.5));
+
+        // Deleting the last entry of new symbol AMD leaves ZERO residual ticker in bundle or DB!
+        db.save_journal_entry(amd_e1, true).unwrap();
+        let bundle3 = db.journal_bundle().unwrap();
+        assert!(!bundle3.tickers.iter().any(|t| t.symbol == "AMD"));
+        assert!(bundle3.tickers.iter().any(|t| t.symbol == "LEGACY"));
+    }
+
+    #[test]
+    fn journal_bundle_tolerates_corrupt_old_revisions_and_errors_on_corrupt_latest() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+
+        // 1. Ordinary entry with an incompatible `{}` older revision must load cleanly.
+        let mut normal = sample_entry("NVDA", "2026-01-10", Stance::Holding);
+        normal.review_date = String::new();
+        normal.target_horizon_days = None;
+        normal.target_date = String::new();
+        let normal_v1 = db.save_journal_entry(normal, false).unwrap().unwrap();
+        let mut normal_v2 = normal_v1.clone();
+        normal_v2.summary = "Updated thesis".into();
+        let normal_v2 = db.save_journal_entry(normal_v2, false).unwrap().unwrap();
+
+        // 2. Completed + expired candidate whose older revision is `{}` must NOT error and
+        //    must conservatively preserve the due reminder rather than swallowing it.
+        let mut cand = sample_entry("MU", "2026-01-05", Stance::Watching);
+        cand.target_horizon_days = None;
+        cand.target_date = String::new();
+        cand.review_date = "2026-01-20".into();
+        let cand_v1 = db.save_journal_entry(cand, false).unwrap().unwrap();
+        let mut cand_v2 = cand_v1.clone();
+        cand_v2.review_verdict = Some(ReviewVerdict::Keep);
+        let cand_v2 = db.save_journal_entry(cand_v2, false).unwrap().unwrap();
+
+        // Overwrite rev 1 of both entries with incompatible valid JSON `{}`.
+        db.conn()
+            .unwrap()
+            .execute(
+                "UPDATE journal_entry_versions SET document='{}' WHERE id IN (?1, ?2) AND revision=1",
+                params![normal_v1.id, cand_v1.id],
+            )
+            .unwrap();
+
+        let bundle = db.journal_bundle_as_of("2026-02-10").unwrap();
+        assert_eq!(bundle.entries.len(), 2);
+        assert!(bundle.entries.iter().any(|e| e.id == normal_v2.id));
+        assert!(
+            bundle.review_due_ids.contains(&cand_v2.id),
+            "ambiguous/corrupt past revision must conservatively preserve reminder"
+        );
+
+        // 3. Corrupt LATEST revision must still fail with error.journalEntryCorrupt.
+        db.conn()
+            .unwrap()
+            .execute(
+                "UPDATE journal_entry_versions SET document='{}' WHERE id=?1 AND revision=?2",
+                params![normal_v2.id, normal_v2.revision],
+            )
+            .unwrap();
+        let err = db.journal_bundle_as_of("2026-02-10").unwrap_err();
+        assert_eq!(err, "error.journalEntryCorrupt");
     }
 }

@@ -1,6 +1,9 @@
 use crate::{
     store::Store,
-    tools::{i18n_err, parse_validated, ToolSpec},
+    tools::{
+        context::{propose_method_spec, read_research_methods_spec, ReadMethodsArgs},
+        i18n_err, parse_validated, ToolSpec,
+    },
 };
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -30,12 +33,227 @@ pub enum ConstraintMode {
     Strict,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyScope {
+    Group,
+    Portfolio,
+    Research,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyOp {
+    Lte,
+    Gte,
+    Between,
+    Require,
+}
+
+/// Strongly-typed metric for declarative `PolicyClause` rules, kept strictly orthogonal to
+/// `PortfolioConstraints` (position weight bounds, holdings/new/adjusted counts, turnover, cash).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+pub enum PolicyMetric {
+    #[serde(rename = "group.weight_pct")]
+    GroupWeightPct,
+    #[serde(rename = "group.count")]
+    GroupCount,
+    #[serde(rename = "portfolio.ewma_volatility_pct")]
+    PortfolioEwmaVolatilityPct,
+    #[serde(rename = "research.require_claim")]
+    ResearchRequireClaim,
+}
+
+impl PolicyMetric {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GroupWeightPct => "group.weight_pct",
+            Self::GroupCount => "group.count",
+            Self::PortfolioEwmaVolatilityPct => "portfolio.ewma_volatility_pct",
+            Self::ResearchRequireClaim => "research.require_claim",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupFilterKey {
+    Market,
+    AssetClass,
+    Currency,
+    Symbol,
+}
+
+impl GroupFilterKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::AssetClass => "asset_class",
+            Self::Currency => "currency",
+            Self::Symbol => "symbol",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RequiredClaimKind {
+    Distribution,
+    #[serde(rename = "distribution_prob_100", alias = "distribution:prob_100")]
+    DistributionProb100,
+    #[serde(alias = "condition:invalidation")]
+    ConditionInvalidation,
+    #[serde(alias = "condition:entry_limit")]
+    ConditionEntryLimit,
+    #[serde(alias = "argument:bull")]
+    ArgumentBull,
+    #[serde(alias = "argument:bear")]
+    ArgumentBear,
+}
+
+impl RequiredClaimKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Distribution => "distribution",
+            Self::DistributionProb100 => "distribution_prob_100",
+            Self::ConditionInvalidation => "condition_invalidation",
+            Self::ConditionEntryLimit => "condition_entry_limit",
+            Self::ArgumentBull => "argument_bull",
+            Self::ArgumentBear => "argument_bear",
+        }
+    }
+}
+
+/// Composable declarative policy rule evaluated deterministically in Rust.
+/// Saved `strict` clauses can never be waived or loosened by agent arguments.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, ts_rs::TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PolicyClause {
+    #[schemars(length(min = 1, max = 64))]
+    pub id: String,
+    #[schemars(length(min = 1, max = 120))]
+    pub label: String,
+    #[serde(default)]
+    pub enforcement: ConstraintMode,
+    pub scope: PolicyScope,
+    pub metric: PolicyMetric,
+    pub op: PolicyOp,
+    #[serde(default)]
+    pub threshold: Option<f64>,
+    #[serde(default)]
+    pub threshold_max: Option<f64>,
+    #[serde(default)]
+    pub filter_key: Option<GroupFilterKey>,
+    #[serde(default)]
+    #[schemars(length(max = 64))]
+    pub filter_value: Option<String>,
+    #[serde(default)]
+    pub required_claim_kind: Option<RequiredClaimKind>,
+}
+
+impl PolicyClause {
+    pub fn normalize_and_validate(&mut self) -> Result<()> {
+        self.id = self.id.trim().to_owned();
+        self.label = self.label.trim().to_owned();
+        self.filter_value = self
+            .filter_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        check(&self.id, 64, true)?;
+        check(&self.label, 120, true)?;
+
+        let metric_ok = matches!(
+            (self.scope, self.metric),
+            (
+                PolicyScope::Group,
+                PolicyMetric::GroupWeightPct | PolicyMetric::GroupCount
+            ) | (
+                PolicyScope::Portfolio,
+                PolicyMetric::PortfolioEwmaVolatilityPct
+            ) | (PolicyScope::Research, PolicyMetric::ResearchRequireClaim)
+        );
+        if !metric_ok {
+            return Err(i18n_err(
+                "error.policyInvalidMetric",
+                json!({"metric": self.metric.as_str()}),
+            ));
+        }
+
+        match self.scope {
+            PolicyScope::Group => {
+                if self.filter_key.is_none() || self.filter_value.is_none() {
+                    return Err("error.policyGroupFilterRequired".into());
+                }
+                self.required_claim_kind = None;
+            }
+            PolicyScope::Portfolio => {
+                self.filter_key = None;
+                self.filter_value = None;
+                self.required_claim_kind = None;
+            }
+            PolicyScope::Research => {
+                if self.op != PolicyOp::Require {
+                    return Err("error.policyResearchOpInvalid".into());
+                }
+                if self.required_claim_kind.is_none() {
+                    return Err("error.policyResearchClaimRequired".into());
+                }
+                self.threshold = None;
+                self.threshold_max = None;
+                self.filter_key = None;
+                self.filter_value = None;
+                return Ok(());
+            }
+        }
+
+        if self.op == PolicyOp::Require {
+            return Err("error.policyNumericOpRequired".into());
+        }
+        let is_count = self.metric == PolicyMetric::GroupCount;
+        let max_bound = match self.metric {
+            PolicyMetric::GroupCount => 500.0,
+            PolicyMetric::PortfolioEwmaVolatilityPct => 300.0,
+            PolicyMetric::GroupWeightPct | PolicyMetric::ResearchRequireClaim => 100.0,
+        };
+        let lo = self.threshold.ok_or("error.policyThresholdRequired")?;
+        if !lo.is_finite() || !(0.0..=max_bound).contains(&lo) {
+            return Err(if is_count {
+                "error.methodConstraintCountRange".into()
+            } else {
+                "error.methodConstraintPctRange".into()
+            });
+        }
+        match self.op {
+            PolicyOp::Lte | PolicyOp::Gte => {
+                if self.threshold_max.is_some() {
+                    return Err("error.policyThresholdMaxUnexpected".into());
+                }
+            }
+            PolicyOp::Between => {
+                let hi = self.threshold_max.ok_or("error.policyThresholdRequired")?;
+                if !hi.is_finite() || !(0.0..=max_bound).contains(&hi) || lo > hi {
+                    return Err("error.methodConstraintMinMax".into());
+                }
+            }
+            PolicyOp::Require => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[ts(optional_fields = nullable)]
 pub struct PortfolioConstraints {
     #[serde(default)]
     pub mode: ConstraintMode,
+    #[serde(default)]
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub min_cash_weight_pct: Option<f64>,
     #[serde(default)]
     #[schemars(range(min = 0.0, max = 100.0))]
     pub min_position_weight_pct: Option<f64>,
@@ -61,7 +279,8 @@ pub struct PortfolioConstraints {
 
 impl PortfolioConstraints {
     pub fn has_any_limit(&self) -> bool {
-        self.min_position_weight_pct.is_some()
+        self.min_cash_weight_pct.is_some()
+            || self.min_position_weight_pct.is_some()
             || self.max_position_weight_pct.is_some()
             || self.max_holdings.is_some()
             || self.max_new_positions.is_some()
@@ -72,6 +291,7 @@ impl PortfolioConstraints {
 
     pub fn validate(&self) -> Result<()> {
         for v in [
+            self.min_cash_weight_pct,
             self.min_position_weight_pct,
             self.max_position_weight_pct,
             self.max_one_way_turnover_pct,
@@ -107,23 +327,32 @@ impl PortfolioConstraints {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EnabledPolicyBundle {
+    pub constraints: Vec<PortfolioConstraints>,
+    pub clauses: Vec<PolicyClause>,
+    pub revisions: Vec<(String, i64)>,
+}
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Debug, ts_rs::TS)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[ts(optional_fields = nullable)]
 pub struct Method {
-    id: String,
-    revision: i64,
-    kind: Kind,
-    title: String,
-    body: String,
-    group: String,
-    tags: Vec<String>,
-    scope: String,
-    quote: String,
-    enabled: bool,
+    pub id: String,
+    pub revision: i64,
+    pub kind: Kind,
+    pub title: String,
+    pub body: String,
+    pub group: String,
+    pub tags: Vec<String>,
+    pub scope: String,
+    pub quote: String,
+    pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    constraints: Option<PortfolioConstraints>,
-    updated_at: String,
+    pub constraints: Option<PortfolioConstraints>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clauses: Vec<PolicyClause>,
+    pub updated_at: String,
 }
 
 fn check(text: &str, limit: usize, required: bool) -> Result<()> {
@@ -153,32 +382,82 @@ fn current(conn: &Connection, id: &str) -> Result<Option<Method>> {
     .transpose()
 }
 
+fn methods_with_conn(conn: &Connection, history: Option<&str>) -> Result<Vec<Method>> {
+    let query = if history.is_some() {
+        "SELECT document FROM method_versions WHERE id=?1 ORDER BY revision DESC"
+    } else {
+        "SELECT document FROM method_versions AS v
+         WHERE revision=(SELECT max(revision) FROM method_versions WHERE id=v.id)
+         ORDER BY rowid DESC"
+    };
+    let mut stmt = conn.prepare(query).map_err(db)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(history), |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(db)?;
+    rows.map(|row| decode(row.map_err(db)?)).collect()
+}
+
+pub(crate) fn enabled_policy_bundle_with_conn(conn: &Connection) -> Result<EnabledPolicyBundle> {
+    let mut bundle = EnabledPolicyBundle::default();
+    for m in methods_with_conn(conn, None)? {
+        if !m.enabled {
+            continue;
+        }
+        let mut contributes = false;
+        if m.kind == Kind::Profile {
+            if let Some(c) = m.constraints {
+                if c.mode != ConstraintMode::None && c.has_any_limit() {
+                    bundle.constraints.push(c);
+                    contributes = true;
+                }
+            }
+        }
+        for clause in m.clauses {
+            if clause.enforcement != ConstraintMode::None {
+                bundle.clauses.push(clause);
+                contributes = true;
+            }
+        }
+        if contributes {
+            bundle.revisions.push((m.id, m.revision));
+        }
+    }
+    bundle.revisions.sort();
+    Ok(bundle)
+}
+
 impl Store {
     pub fn methods(&self, history: Option<&str>) -> Result<Vec<Method>> {
         let conn = self.conn()?;
-        let query = if history.is_some() {
-            "SELECT document FROM method_versions WHERE id=?1 ORDER BY revision DESC"
-        } else {
-            "SELECT document FROM method_versions AS v
-             WHERE revision=(SELECT max(revision) FROM method_versions WHERE id=v.id)
-             ORDER BY rowid DESC"
-        };
-        let mut stmt = conn.prepare(query).map_err(db)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(history), |r| {
-                r.get::<_, String>(0)
-            })
-            .map_err(db)?;
-        rows.map(|row| decode(row.map_err(db)?)).collect()
+        methods_with_conn(&conn, history)
     }
 
     pub fn profile_constraints(&self) -> Result<Option<PortfolioConstraints>> {
         for m in self.methods(None)? {
-            if m.kind == Kind::Profile && m.enabled {
+            if m.kind == Kind::Profile && m.enabled && m.constraints.is_some() {
                 return Ok(m.constraints);
             }
         }
         Ok(None)
+    }
+
+    /// Returns all active portfolio constraints and declarative policy clauses across enabled
+    /// profiles and rules, plus sorted `(id, revision)` pairs for deterministic staleness hashing.
+    pub fn enabled_policy_bundle(&self) -> Result<EnabledPolicyBundle> {
+        let conn = self.conn()?;
+        enabled_policy_bundle_with_conn(&conn)
+    }
+
+    pub fn method_exists(&self, id: &str, revision: i64) -> Result<bool> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM method_versions WHERE id=?1 AND revision=?2)",
+            params![id, revision],
+            |r| r.get(0),
+        )
+        .map_err(db)
     }
 
     pub fn change_method(&self, mut item: Method, remove: bool) -> Result<Option<Method>> {
@@ -205,15 +484,8 @@ impl Store {
         item.group = item.group.trim().to_owned();
         item.scope = item.scope.trim().to_owned();
         if item.kind == Kind::Profile {
-            item.title = "投资画像".into();
-            let exists = "SELECT EXISTS(SELECT 1 FROM method_versions
-                WHERE revision=1 AND json_extract(document, '$.kind')='profile')";
-            if old.is_none()
-                && tx
-                    .query_row(exists, [], |r| r.get::<_, bool>(0))
-                    .map_err(db)?
-            {
-                return Err("error.methodProfileExists".into());
+            if item.title.is_empty() {
+                item.title = "投资画像".into();
             }
             if let Some(ref c) = item.constraints {
                 c.validate()?;
@@ -223,6 +495,16 @@ impl Store {
             }
         } else {
             item.constraints = None;
+        }
+        if item.clauses.len() > 16 {
+            return Err("error.policyTooManyClauses".into());
+        }
+        let mut seen_clause_ids = std::collections::BTreeSet::new();
+        for clause in &mut item.clauses {
+            clause.normalize_and_validate()?;
+            if !seen_clause_ids.insert(clause.id.clone()) {
+                return Err("error.policyDuplicateClauseId".into());
+            }
         }
         check(&item.title, 80, true)?;
         check(&item.body, 6000, true)?;
@@ -279,13 +561,6 @@ pub struct Reference {
     revision: i64,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    #[serde(default)]
-    offset: usize,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Research {
@@ -313,9 +588,12 @@ impl Research {
         }
         for m in store.methods(None)? {
             // Never send source quotes, unrelated versions or disabled items through a tool.
-            let mut view = json!({"kind":m.kind,"title":m.title,"body":m.body,"scope":m.scope,"group":m.group,"tags":m.tags,"revision":m.revision});
+            let mut view = json!({"id":m.id,"kind":m.kind,"title":m.title,"body":m.body,"scope":m.scope,"group":m.group,"tags":m.tags,"revision":m.revision});
             if let Some(ref c) = m.constraints {
                 view["constraints"] = json!(c);
+            }
+            if !m.clauses.is_empty() {
+                view["clauses"] = json!(m.clauses);
             }
             if self
                 .reference
@@ -345,21 +623,15 @@ impl Research {
     fn definitions(&self, register: bool) -> Vec<ToolSpec> {
         let mut tools = vec![];
         if self.suggest || register {
-            tools.push(ToolSpec::agent::<Suggestion>(
-                "propose_method",
-                "当用户在本轮明确表达自己的投资经验、规则、长期偏好或要求修改上一份方法草稿时，提议可编辑的研究方法。kind 分别为 experience、rule、profile。quote 必须逐字摘录本轮用户原话，限 800 字。title 限 80 字，body 为完整自然语言内容，scope 为适用范围，未知填空字符串。仅供确认，不能保存或启用。",
-            ));
+            tools.push(propose_method_spec());
         }
         if !self.available.is_empty() || register && self.enabled {
-            tools.push(ToolSpec::agent::<Page>(
-                "read_research_methods",
-                "分析投资问题前读取已启用的研究方法，按范围选择适用的画像、规则与经验。offset 从 0 开始，按 nextOffset 翻页。",
-            ));
+            tools.push(read_research_methods_spec());
         }
         tools
     }
     pub fn read(&self, args: Value) -> Result<Value> {
-        let Page { offset } = parse_validated(args)?;
+        let ReadMethodsArgs { offset } = parse_validated(args)?;
         if offset >= self.available.len() {
             return Err("error.methodNoMore".into());
         }
@@ -411,6 +683,7 @@ mod tests {
             tags: vec![],
             quote: "未授权发送的原话".into(),
             constraints: None,
+            clauses: vec![],
             updated_at: String::new(),
         }
     }
@@ -438,15 +711,87 @@ mod tests {
     }
 
     #[test]
-    fn only_one_profile_and_no_empty_records() {
+    fn multi_profile_policy_clauses_and_no_empty_records() {
         let db = store::open(Path::new(":memory:")).unwrap();
-        let mut profile = save(&db, item(Kind::Profile));
-        assert!(db.change_method(item(Kind::Profile), false).is_err());
+        let mut profile = item(Kind::Profile);
+        profile.title = "核心长线".into();
+        let mut profile = save(&db, profile);
+        let mut second_profile = item(Kind::Profile);
+        second_profile.title = "事件波段".into();
+        let saved_second = save(&db, second_profile);
+        assert_eq!(saved_second.title, "事件波段");
+
         profile.body = " \t\n ".into();
         assert!(db.change_method(profile, false).is_err());
         let mut change = item(Kind::Rule);
         change.tags = vec!["foo".into(); 13];
         assert!(db.change_method(change, false).is_err());
+
+        // Valid PolicyClauses (Portfolio + Group + Research) persist and appear in enabled_policy_bundle
+        let mut rule = item(Kind::Rule);
+        rule.enabled = true;
+        rule.clauses = vec![
+            PolicyClause {
+                id: "max-vol".into(),
+                label: "组合年化波动率不超过 25%".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Portfolio,
+                metric: PolicyMetric::PortfolioEwmaVolatilityPct,
+                op: PolicyOp::Lte,
+                threshold: Some(25.0),
+                threshold_max: None,
+                filter_key: None,
+                filter_value: None,
+                required_claim_kind: None,
+            },
+            PolicyClause {
+                id: "hk-count".into(),
+                label: "港股持仓数量不超过 5 只".into(),
+                enforcement: ConstraintMode::Guidance,
+                scope: PolicyScope::Group,
+                metric: PolicyMetric::GroupCount,
+                op: PolicyOp::Lte,
+                threshold: Some(5.0),
+                threshold_max: None,
+                filter_key: Some(GroupFilterKey::Market),
+                filter_value: Some("HK".into()),
+                required_claim_kind: None,
+            },
+            PolicyClause {
+                id: "req-invalidation".into(),
+                label: "每只持仓必须记录证伪条件".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Research,
+                metric: PolicyMetric::ResearchRequireClaim,
+                op: PolicyOp::Require,
+                threshold: None,
+                threshold_max: None,
+                filter_key: None,
+                filter_value: None,
+                required_claim_kind: Some(RequiredClaimKind::ConditionInvalidation),
+            },
+        ];
+        let saved_rule = save(&db, rule);
+        assert_eq!(saved_rule.clauses.len(), 3);
+        let bundle = db.enabled_policy_bundle().unwrap();
+        assert_eq!(bundle.clauses.len(), 3);
+
+        // Scope/metric mismatch on PolicyClause rejected
+        let mut bad_rule = item(Kind::Rule);
+        bad_rule.clauses = vec![PolicyClause {
+            id: "bad".into(),
+            label: "bad".into(),
+            enforcement: ConstraintMode::Strict,
+            scope: PolicyScope::Portfolio,
+            metric: PolicyMetric::GroupWeightPct,
+            op: PolicyOp::Lte,
+            threshold: Some(10.0),
+            threshold_max: None,
+            filter_key: None,
+            filter_value: None,
+            required_claim_kind: None,
+        }];
+        assert!(db.change_method(bad_rule, false).is_err());
     }
 
     #[test]
@@ -520,6 +865,7 @@ mod tests {
         profile.enabled = true;
         profile.constraints = Some(PortfolioConstraints {
             mode: ConstraintMode::Strict,
+            min_cash_weight_pct: Some(10.0),
             min_position_weight_pct: Some(5.0),
             max_position_weight_pct: Some(25.0),
             max_holdings: Some(12),

@@ -116,6 +116,88 @@ pub(crate) fn classify_market_symbol(raw: &str) -> Result<(String, MarketRoute)>
     Err("请提供有效的股票、指数或商品代码（示例：NVDA、^VIX、^GSPC、0700.HK、7203.JP、XAUUSD、CL.F）".into())
 }
 
+/// Infers `(market, currency)` for portfolio policy evaluation in a single pass.
+/// Preserves `.SS`/`.SZ`/`.CN` inference (without adding them to the live price routing whitelist),
+/// keeps indices currency-less, and handles `BRK.B`, `.US`, futures (`.F`), and FX/spot symbols.
+pub(crate) fn infer_symbol_market_and_currency(
+    symbol: &str,
+) -> (Option<&'static str>, Option<&'static str>) {
+    let s = symbol.trim().to_ascii_uppercase();
+    if s.is_empty() || s.len() > 20 || s.contains("..") {
+        return (None, None);
+    }
+    if s == "^SPX" || is_yahoo_index(&s) {
+        return (Some("US"), None);
+    }
+    if STOOQ_INDICES.contains(&s.as_str()) {
+        let market = match s.as_str() {
+            "^HSI" => Some("HK"),
+            "^NKX" => Some("JP"),
+            "^SHC" => Some("CN"),
+            "^DAX" | "^UKX" | "^CAC" | "^SMI" | "^STOXX50E" => Some("EU"),
+            "^KOSPI" | "^TWSE" => Some("GLOBAL"),
+            _ => None,
+        };
+        return (market, None);
+    }
+    if STOOQ_SPOT.contains(&s.as_str()) {
+        return (Some("GLOBAL"), Some(symbol_currency(&s)));
+    }
+    if let Some((base, suffix)) = s.split_once('.') {
+        if base.is_empty() || suffix.is_empty() || suffix.contains('.') {
+            return (None, None);
+        }
+        if suffix == "US" && is_plain_us_ticker(base) {
+            return (Some("US"), Some("USD"));
+        }
+        if matches!(suffix, "A" | "B" | "C" | "D")
+            && (1..=5).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return (Some("US"), Some("USD"));
+        }
+        if suffix == "F"
+            && (1..=4).contains(&base.len())
+            && base.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return (Some("GLOBAL"), Some("USD"));
+        }
+        let valid_ext_base = (1..=10).contains(&base.len())
+            && base.as_bytes()[0].is_ascii_alphanumeric()
+            && base.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            });
+        if !valid_ext_base {
+            return (None, None);
+        }
+        return match suffix {
+            "HK" => (Some("HK"), Some("HKD")),
+            "CN" | "SS" | "SZ" => (Some("CN"), Some("CNY")),
+            "SG" => (Some("SG"), Some("SGD")),
+            "JP" => (Some("JP"), Some("JPY")),
+            "UK" => (Some("EU"), Some("GBP")),
+            "DE" | "FR" | "NL" | "IT" | "ES" => (Some("EU"), Some("EUR")),
+            "CH" => (Some("EU"), Some("CHF")),
+            "SE" => (Some("EU"), Some("SEK")),
+            "PL" => (Some("EU"), Some("PLN")),
+            "HU" => (Some("EU"), Some("HUF")),
+            "CA" => (Some("GLOBAL"), Some("CAD")),
+            "AU" => (Some("GLOBAL"), Some("AUD")),
+            "KR" => (Some("GLOBAL"), Some("KRW")),
+            "TW" => (Some("GLOBAL"), Some("TWD")),
+            _ => (None, None),
+        };
+    }
+    if is_plain_us_ticker(&s) {
+        (Some("US"), Some("USD"))
+    } else {
+        (None, None)
+    }
+}
+
 pub(crate) fn symbol_currency(symbol: &str) -> &'static str {
     if symbol.starts_with('^') || symbol == "DX-Y.NYB" {
         return "";
@@ -463,7 +545,7 @@ impl Sources {
         self.local_bars_for_source(symbol, since, Some("yahoo"))
     }
 
-    pub(super) fn provider_for_symbol(&self, symbol: &str) -> &'static str {
+    pub(crate) fn provider_for_symbol(&self, symbol: &str) -> &'static str {
         let stored: Option<String> = self
             .warehouse
             .with(|c| {
@@ -593,6 +675,59 @@ mod tests {
 
         for bad in ["foo?x=1", "./NFLX", "../etc", "a/b", "0700.ZZ", "123"] {
             assert!(classify_market_symbol(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn infers_market_and_currency_consistently_across_asset_classes() {
+        // .SS / .SZ / .CN are inferred for portfolio policy evaluation without entering the routing whitelist.
+        for cn in ["600519.ss", "000858.SZ", "601318.cn"] {
+            assert_eq!(
+                infer_symbol_market_and_currency(cn),
+                (Some("CN"), Some("CNY")),
+                "{cn}"
+            );
+            assert!(classify_market_symbol(cn).is_err(), "{cn}");
+        }
+        // Indices infer market only (never currency).
+        for (sym, market) in [
+            ("^GSPC", "US"),
+            ("^spx", "US"),
+            ("DX-Y.NYB", "US"),
+            ("^HSI", "HK"),
+            ("^NKX", "JP"),
+            ("^SHC", "CN"),
+            ("^DAX", "EU"),
+            ("^TWSE", "GLOBAL"),
+        ] {
+            assert_eq!(
+                infer_symbol_market_and_currency(sym),
+                (Some(market), None),
+                "{sym}"
+            );
+        }
+        // US equities, share classes, .US alias, futures, FX/spot, and global exchanges.
+        for (sym, expected) in [
+            ("NVDA", (Some("US"), Some("USD"))),
+            ("nvda.us", (Some("US"), Some("USD"))),
+            ("brk.b", (Some("US"), Some("USD"))),
+            ("CL.F", (Some("GLOBAL"), Some("USD"))),
+            ("USDJPY", (Some("GLOBAL"), Some("JPY"))),
+            ("EURGBP", (Some("GLOBAL"), Some("GBP"))),
+            ("XAUUSD", (Some("GLOBAL"), Some("USD"))),
+            ("0700.HK", (Some("HK"), Some("HKD"))),
+            ("7203.JP", (Some("JP"), Some("JPY"))),
+            ("AZN.UK", (Some("EU"), Some("GBP"))),
+            ("SAP.DE", (Some("EU"), Some("EUR"))),
+            ("D05.SG", (Some("SG"), Some("SGD"))),
+            ("RY.CA", (Some("GLOBAL"), Some("CAD"))),
+        ] {
+            assert_eq!(infer_symbol_market_and_currency(sym), expected, "{sym}");
+        }
+        for bad in [
+            "", "../etc", "0700.ZZ", "123", "^UNKNOWN", "^FOO.HK", "A..B",
+        ] {
+            assert_eq!(infer_symbol_market_and_currency(bad), (None, None), "{bad}");
         }
     }
 

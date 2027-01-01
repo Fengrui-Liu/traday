@@ -1,5 +1,6 @@
 //! Separate, host-owned data store. Never accepts a database path or DDL from a tool.
 pub mod dataset;
+pub(crate) mod mapped;
 pub mod query;
 pub mod transport;
 use crate::model::Result;
@@ -218,7 +219,7 @@ PRAGMA trusted_schema=OFF;
 ";
 
 #[cfg(test)]
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 fn table_columns(
     c: &Connection,
@@ -478,6 +479,11 @@ const WAREHOUSE_MIGRATIONS: &[crate::db_migrations::Migration] = &[
     crate::db_migrations::Migration {
         version: 5,
         name: "ensure_latest_datasets_tables",
+        run: |tx| tx.execute_batch(include_str!("../sql/datasets.sql")),
+    },
+    crate::db_migrations::Migration {
+        version: 6,
+        name: "add_portfolio_plans_table",
         run: |tx| tx.execute_batch(include_str!("../sql/datasets.sql")),
     },
 ];

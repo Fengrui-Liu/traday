@@ -160,7 +160,7 @@ pub(super) async fn sync_submissions(
     Ok(())
 }
 
-pub(super) async fn fetch_submissions_list(
+pub(crate) async fn fetch_submissions_list(
     sources: &Sources,
     epoch: u64,
     symbol: &str,

@@ -2,56 +2,17 @@ use super::{dashboards, Provider, Request, Result};
 use crate::{
     scripts,
     sources::Sources,
-    tools::{Caller, ToolSpec},
+    tools::{
+        agent::{
+            openui_create_script_spec, request_connection_spec, traday_present_spec, PresentArgs,
+        },
+        financials::save_company_financials_spec,
+        portfolio::{propose_portfolio_plan_spec, sync_portfolio_spec},
+        Caller, ToolSpec,
+    },
 };
-use schemars::JsonSchema;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum PresentAction {
-    Preview,
-    Patch,
-}
-
-impl PresentAction {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Preview => "preview",
-            Self::Patch => "patch",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
-enum PresentLibrary {
-    #[serde(rename = "intelligent-ui")]
-    IntelligentUi,
-    #[serde(rename = "dashboard")]
-    Dashboard,
-}
-
-impl PresentLibrary {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::IntelligentUi => "intelligent-ui",
-            Self::Dashboard => "dashboard",
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PresentArgs {
-    action: PresentAction,
-    library: PresentLibrary,
-    #[schemars(length(min = 1, max = 80))]
-    title: String,
-    #[schemars(length(min = 1, max = 262144))]
-    source: String,
-}
 
 pub(super) const MAX_HTTP_CALLS: usize = 12;
 pub(super) const MAX_RESULT_BYTES: usize = 320 * 1024;
@@ -94,6 +55,8 @@ pub(super) struct AgentTools<'a> {
     pub builder: dashboards::Builder,
     pub method: Option<crate::methods::Suggestion>,
     pub journal: Option<crate::journal::JournalProposal>,
+    pub journal_day: Option<crate::journal::JournalDayProposal>,
+    pub portfolio_plan: Option<crate::portfolio::PortfolioPlanProposal>,
     pub financials_receipts: Vec<Value>,
     pub portfolio_receipts: Vec<Value>,
 }
@@ -126,7 +89,7 @@ impl<'a> AgentTools<'a> {
             definitions.retain(|t| t.connection.as_deref() != Some("finnhub"));
         }
         if definitions.iter().any(|t| t.has_caller(Caller::Dashboard)) {
-            definitions.push(scripts::definition());
+            definitions.push(openui_create_script_spec());
         }
         definitions.extend(dashboards::definitions());
         definitions.extend(request.research.tools());
@@ -137,36 +100,23 @@ impl<'a> AgentTools<'a> {
             .as_ref()
             .is_some_and(|t| t.contains_key("company_financials"))
         {
-            definitions.push(crate::financials::save_tool_definition());
+            definitions.push(save_company_financials_spec());
         }
         if authorized
             .as_ref()
             .is_some_and(|t| t.contains_key("portfolio_holdings"))
         {
-            definitions.push(crate::portfolio::save_tool_definition());
+            definitions.push(sync_portfolio_spec());
+            definitions.push(propose_portfolio_plan_spec());
         }
         let en = super::is_english_locale(&request.locale);
         // All providers submit OpenUI previews & patches via traday_present so the host
         // validates syntax/AST/tool-authorization immediately and returns autofix feedback.
-        definitions.push(ToolSpec::agent::<PresentArgs>(
-            "traday_present",
-            if en {
-                "Submit an OpenUI chart or dashboard draft for this Traday window. The host validates it immediately; after it succeeds, reply briefly in plain language. Never auto-saves."
-            } else {
-                "仅用于本轮 Traday 窗口的图表或看板草稿。提交 OpenUI 供宿主即时校验；通过后再用自然语言简短回复。不会自动保存。"
-            },
-        ));
+        definitions.push(traday_present_spec(en));
         if sources.access(request.epoch)?
             && (request.provider.is_cli() || request.question.contains("https://"))
         {
-            definitions.push(ToolSpec::agent::<crate::sources::Endpoint>(
-                "request_connection",
-                if en {
-                    "Use when the user provides a full public HTTPS JSON table URL and asks to connect it. Pass the exact `url`, `name`, and JSON Pointer `path` (empty string for a top-level array). Creates a pending connection request only without fetching."
-                } else {
-                    "用户给出了完整公开 HTTPS JSON 表地址并要求接入时使用。按用户原文提供 url 和名称 name，数组路径 path 用 JSON Pointer，根数组用空字符串。仅创建连接申请，不发送网络请求。"
-                },
-            ));
+            definitions.push(request_connection_spec(en));
         }
         Ok(Self {
             definitions,
@@ -183,6 +133,8 @@ impl<'a> AgentTools<'a> {
             builder: Default::default(),
             method: None,
             journal: None,
+            journal_day: None,
+            portfolio_plan: None,
             financials_receipts: Vec::new(),
             portfolio_receipts: Vec::new(),
             presentation: None,
@@ -385,19 +337,64 @@ impl<'a> AgentTools<'a> {
             "propose_journal_entry" => self
                 .request
                 .journal
-                .proposal(args, &self.request.date)
+                .proposal(args, &self.request.date, self.sources.store.as_ref())
                 .map(|draft| {
                     self.journal = Some(draft);
                     json!({
                         "pending": true,
                         "saved": false,
                         "next": if en {
-                            "Ask the user to review the 3-tier targets, stance, and review date in the journal confirmation card before saving."
+                            "Ask the user to review the targets, direction, claims, stance, and review date in the journal confirmation card before saving."
                         } else {
-                            "请用户在投资日记确认卡片中核对三档目标价、立场和复核日期，确认后再写入本机数据库。"
+                            "请用户在投资日记确认卡片中核对立场、研究方向、目标价与可组合预测断言、复核日期，确认后再写入本机数据库。"
                         }
                     })
                 }),
+            "propose_journal_day" => self
+                .request
+                .journal
+                .day_proposal(args, &self.request.date)
+                .map(|draft| {
+                    self.journal_day = Some(draft);
+                    json!({
+                        "pending": true,
+                        "saved": false,
+                        "next": if en {
+                            "Ask the user to review the daily macro judgments and shared events in the confirmation card before saving."
+                        } else {
+                            "请用户在交易日分层研判确认卡片中核对宏观判断与共享事件，确认后再写入本机数据库。"
+                        }
+                    })
+                }),
+            "propose_portfolio_plan" => {
+                if !self.table_enabled("portfolio_holdings") {
+                    Err("error.portfolioDisabled".into())
+                } else {
+                    crate::portfolio::build_portfolio_plan_proposal(
+                        self.sources,
+                        self.request.epoch,
+                        args,
+                    )
+                    .await
+                    .map(|draft| {
+                        let summary = json!({
+                            "pending": true,
+                            "saved": false,
+                            "title": draft.title,
+                            "policyMode": draft.policy_mode,
+                            "policyPassed": draft.policy_passed,
+                            "violationsCount": draft.policy_violations.len(),
+                            "next": if en {
+                                "Ask the user to review the 3-way allocation diff, risk impact, and policy check in the portfolio plan card before saving."
+                            } else {
+                                "请用户在目标组合方案确认卡片中核对三方仓位对照、风险变化与约束检查，确认后再保存版本。"
+                            }
+                        });
+                        self.portfolio_plan = Some(draft);
+                        summary
+                    })
+                }
+            }
             "propose_method" => self
                 .request
                 .research

@@ -4,7 +4,7 @@
 use crate::{
     model::Result,
     sources::Sources,
-    tools::{parse_validated, Caller, InterpreterRequest, ToolSpec},
+    tools::{agent::CreateScriptArgs, parse_validated, Caller, InterpreterRequest},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -38,23 +38,6 @@ pub struct Script {
     pub code: String,
     #[schemars(length(min = 1, max = 8))]
     pub tools: BTreeSet<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Create {
-    #[schemars(regex(pattern = "^calc_[a-zA-Z0-9_]{1,56}$"))]
-    name: String,
-    #[schemars(length(min = 1, max = 32768))]
-    code: String,
-    args: BTreeMap<String, Value>,
-}
-
-pub fn definition() -> ToolSpec {
-    ToolSpec::agent::<Create>(
-        CREATE,
-        "创建或更新一个命名的本地计算脚本并用真实数据试跑。name 用 calc_ 开头。code 为同步 JavaScript 函数体（不包函数），用 args 读取筛选参数，以 tool('工具名', {connection:连接id, ...}) 读取已授权的共享数据工具。至少一次，最多8次。禁止网络、文件、异步和模拟数据。return {rows:[对象,...], 其他字段...}。args 为本次试跑的真实参数。成功后在 OpenUI 使用 Query('脚本名', {同名参数:筛选值}, {rows:[]})，字符串使用双引号。脚本随用户确认的组件保存，错误可修改后重试。",
-    )
 }
 
 impl Script {
@@ -141,7 +124,7 @@ pub async fn create(
     date: &str,
     epoch: u64,
 ) -> Result<(Script, Value)> {
-    let Create { name, code, args } = parse_validated(input)?;
+    let CreateScriptArgs { name, code, args } = parse_validated(input)?;
     let mut script = Script {
         name,
         code,

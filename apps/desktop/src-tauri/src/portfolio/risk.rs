@@ -6,7 +6,11 @@
 //!   or risky-weight coverage (< 80%) are insufficient.
 //! - Strict constraints report every violation explicitly and cannot be self-waived by an agent.
 use crate::{
-    methods::{ConstraintMode, PortfolioConstraints},
+    journal::{ArgumentSide, ConditionRole, JournalEntry, ResearchClaim},
+    methods::{
+        ConstraintMode, GroupFilterKey, PolicyClause, PolicyMetric, PolicyOp, PolicyScope,
+        PortfolioConstraints, RequiredClaimKind,
+    },
     sources::Sources,
     tools::i18n_err,
 };
@@ -637,58 +641,83 @@ pub fn evaluate_constraints(
 
     let mut violations = Vec::new();
     if constraints.mode != ConstraintMode::None {
+        if let Some(min_cash) = constraints.min_cash_weight_pct {
+            if cash_target_weight_pct + EPSILON < min_cash {
+                violations.push(i18n_err(
+                    "error.policyViolation.minCash",
+                    json!({
+                        "actual": format!("{cash_target_weight_pct:.2}"),
+                        "min": format!("{min_cash:.2}"),
+                    }),
+                ));
+            }
+        }
         for row in rows.iter().filter(|r| r.target_weight_pct > EPSILON) {
             if let Some(min_w) = constraints.min_position_weight_pct {
                 if row.target_weight_pct + EPSILON < min_w {
-                    violations.push(format!(
-                        "{} target weight {:.2}% is below minimum {min_w:.2}%",
-                        row.symbol, row.target_weight_pct
+                    violations.push(i18n_err(
+                        "error.policyViolation.minPositionWeight",
+                        json!({
+                            "symbol": row.symbol,
+                            "actual": format!("{:.2}", row.target_weight_pct),
+                            "min": format!("{min_w:.2}"),
+                        }),
                     ));
                 }
             }
             if let Some(max_w) = constraints.max_position_weight_pct {
                 if row.target_weight_pct > max_w + EPSILON {
-                    violations.push(format!(
-                        "{} target weight {:.2}% exceeds maximum {max_w:.2}%",
-                        row.symbol, row.target_weight_pct
+                    violations.push(i18n_err(
+                        "error.policyViolation.maxPositionWeight",
+                        json!({
+                            "symbol": row.symbol,
+                            "actual": format!("{:.2}", row.target_weight_pct),
+                            "max": format!("{max_w:.2}"),
+                        }),
                     ));
                 }
             }
         }
-        for (actual, limit, label) in [
-            (holdings, constraints.max_holdings, "Holdings count"),
+        for (actual, limit, key) in [
+            (
+                holdings,
+                constraints.max_holdings,
+                "error.policyViolation.maxHoldings",
+            ),
             (
                 new_positions,
                 constraints.max_new_positions,
-                "New positions",
+                "error.policyViolation.maxNewPositions",
             ),
             (
                 adjusted_positions,
                 constraints.max_adjusted_positions,
-                "Adjusted existing positions (including exits)",
+                "error.policyViolation.maxAdjustedPositions",
             ),
         ] {
             if let Some(max) = limit.filter(|&max| actual > max) {
-                violations.push(format!("{label} {actual} exceeds maximum {max}"));
+                violations.push(i18n_err(key, json!({"actual": actual, "max": max})));
             }
         }
-        for (actual, limit, label, unit) in [
+        for (actual, limit, key) in [
             (
                 one_way_turnover_pct,
                 constraints.max_one_way_turnover_pct,
-                "One-way turnover",
-                "%",
+                "error.policyViolation.maxTurnover",
             ),
             (
                 largest_weight_change_pct_points,
                 constraints.max_weight_change_pct_points,
-                "Largest single-stock weight change",
-                "pp",
+                "error.policyViolation.maxWeightDelta",
             ),
         ] {
             if let Some(max) = limit.filter(|&max| actual > max + EPSILON) {
-                violations.push(format!(
-                    "{label} {actual:.2}{unit} exceeds maximum {max:.2}{unit}"
+                violations.push(i18n_err(
+                    key,
+                    json!({
+                        "actual": format!("{actual:.2}"),
+                        "max": format!("{max:.2}"),
+                    }),
                 ));
             }
         }
@@ -708,6 +737,324 @@ pub fn evaluate_constraints(
         violations,
         rows,
     })
+}
+
+fn check_numeric_clause(actual: f64, clause: &PolicyClause) -> bool {
+    let Some(lo) = clause.threshold else {
+        return true;
+    };
+    match clause.op {
+        PolicyOp::Lte => actual <= lo + EPSILON,
+        PolicyOp::Gte => actual + EPSILON >= lo,
+        PolicyOp::Between => {
+            let Some(hi) = clause.threshold_max else {
+                return true;
+            };
+            actual + EPSILON >= lo && actual <= hi + EPSILON
+        }
+        PolicyOp::Require => true,
+    }
+}
+
+fn clause_bound_text(clause: &PolicyClause) -> String {
+    let fmt_val = |v: f64| match clause.metric {
+        PolicyMetric::GroupCount => format!("{v:.0}"),
+        PolicyMetric::GroupWeightPct | PolicyMetric::PortfolioEwmaVolatilityPct => {
+            format!("{v:.2}%")
+        }
+        PolicyMetric::ResearchRequireClaim => format!("{v:.2}"),
+    };
+    match (clause.op, clause.threshold, clause.threshold_max) {
+        (PolicyOp::Lte, Some(v), _) => format!("≤ {}", fmt_val(v)),
+        (PolicyOp::Gte, Some(v), _) => format!("≥ {}", fmt_val(v)),
+        (PolicyOp::Between, Some(lo), Some(hi)) => format!("[{}, {}]", fmt_val(lo), fmt_val(hi)),
+        _ => String::new(),
+    }
+}
+
+fn entry_satisfies_claim_kind(entry: &JournalEntry, kind: RequiredClaimKind) -> bool {
+    match kind {
+        RequiredClaimKind::Distribution => entry.claims.iter().any(
+            |c| matches!(c, ResearchClaim::Distribution { outcomes, .. } if !outcomes.is_empty()),
+        ) || entry.target_bear.is_some()
+            || entry.target_base.is_some()
+            || entry.target_bull.is_some(),
+        RequiredClaimKind::DistributionProb100 => entry.claims.iter().any(|c| {
+            matches!(
+                c,
+                ResearchClaim::Distribution { outcomes, .. }
+                    if !outcomes.is_empty() && outcomes.iter().all(|o| o.probability_pct.is_some())
+            )
+        }),
+        RequiredClaimKind::ConditionInvalidation => {
+            !entry.invalidation.trim().is_empty()
+                || entry.claims.iter().any(|c| {
+                    matches!(
+                        c,
+                        ResearchClaim::Condition {
+                            role: ConditionRole::Invalidation,
+                            ..
+                        }
+                    )
+                })
+        }
+        RequiredClaimKind::ConditionEntryLimit => entry.claims.iter().any(|c| {
+            matches!(
+                c,
+                ResearchClaim::Condition {
+                    role: ConditionRole::EntryLimit,
+                    ..
+                }
+            )
+        }),
+        RequiredClaimKind::ArgumentBull => entry.claims.iter().any(|c| {
+            matches!(
+                c,
+                ResearchClaim::Argument {
+                    side: ArgumentSide::Bull,
+                    ..
+                }
+            )
+        }),
+        RequiredClaimKind::ArgumentBear => entry.claims.iter().any(|c| {
+            matches!(
+                c,
+                ResearchClaim::Argument {
+                    side: ArgumentSide::Bear,
+                    ..
+                }
+            )
+        }),
+    }
+}
+
+/// Evaluates composable declarative `PolicyClause` rules (`Group`, `Portfolio`, `Research`)
+/// against a computed `ConstraintEvaluation`, symbol metadata attributes (`market`,
+/// `asset_class`, `currency`), optional EWMA annualized volatility, and latest journal entries.
+///
+/// Hard invariant: any failing `Strict` clause fails closed (`eval.passed = false`,
+/// `eval.mode = ConstraintMode::Strict`) — including when `portfolio.ewma_volatility_pct`
+/// is unavailable (`insufficient_data`) or when a required research claim is missing.
+pub fn evaluate_policy_clauses(
+    clauses: &[PolicyClause],
+    eval: &mut ConstraintEvaluation,
+    symbol_attrs: &BTreeMap<String, BTreeMap<String, String>>,
+    proposed_volatility_pct: Option<f64>,
+    latest_journal: &BTreeMap<String, JournalEntry>,
+) {
+    let mut strict_failed = false;
+    let mut any_strict = eval.mode == ConstraintMode::Strict;
+    let mut push_violation = |msg: String, enforcement: ConstraintMode| {
+        if enforcement == ConstraintMode::Strict {
+            strict_failed = true;
+        }
+        if !eval.violations.contains(&msg) {
+            eval.violations.push(msg);
+        }
+    };
+
+    for clause in clauses {
+        if clause.enforcement == ConstraintMode::None {
+            continue;
+        }
+        if clause.enforcement == ConstraintMode::Strict {
+            any_strict = true;
+        }
+        let bound = clause_bound_text(clause);
+        match clause.scope {
+            PolicyScope::Group => {
+                let (Some(fk), Some(fv)) = (clause.filter_key, clause.filter_value.as_deref())
+                else {
+                    continue;
+                };
+                if !matches!(
+                    clause.metric,
+                    PolicyMetric::GroupWeightPct | PolicyMetric::GroupCount
+                ) {
+                    continue;
+                }
+                let fk_str = fk.as_str();
+                let filter_key_i18n = format!("methods.clauses.filter.{fk_str}");
+                fn resolve_attr<'a>(
+                    row: &'a AllocationDeltaRow,
+                    symbol_attrs: &'a BTreeMap<String, BTreeMap<String, String>>,
+                    fk: GroupFilterKey,
+                    fk_str: &str,
+                    fv: &str,
+                ) -> Option<&'a str> {
+                    if fk == GroupFilterKey::Symbol {
+                        return Some(row.symbol.as_str());
+                    }
+                    let raw = symbol_attrs
+                        .get(&row.symbol)
+                        .and_then(|attrs| attrs.get(fk_str))
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())?;
+                    if fk == GroupFilterKey::Market
+                        && raw.eq_ignore_ascii_case("OTHER")
+                        && !fv.eq_ignore_ascii_case("OTHER")
+                    {
+                        return None;
+                    }
+                    Some(raw)
+                }
+
+                // Fail closed whenever an active target position lacks metadata required to
+                // classify it under a market/currency/asset_class group policy.
+                if fk != GroupFilterKey::Symbol {
+                    let missing_symbols: Vec<String> = eval
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            row.target_weight_pct > EPSILON
+                                && resolve_attr(row, symbol_attrs, fk, fk_str, fv).is_none()
+                        })
+                        .map(|row| row.symbol.clone())
+                        .collect();
+                    if !missing_symbols.is_empty() {
+                        push_violation(
+                            i18n_err(
+                                "error.policyViolation.groupMetadataMissing",
+                                json!({
+                                    "label": clause.label,
+                                    "filterKey": filter_key_i18n,
+                                    "filterValue": fv,
+                                    "symbols": missing_symbols.join(", "),
+                                }),
+                            ),
+                            clause.enforcement,
+                        );
+                    }
+                }
+
+                let matches_group = |row: &&AllocationDeltaRow| {
+                    resolve_attr(row, symbol_attrs, fk, fk_str, fv)
+                        .is_some_and(|v| v.eq_ignore_ascii_case(fv))
+                };
+                match clause.metric {
+                    PolicyMetric::GroupWeightPct => {
+                        let group_weight: f64 = eval
+                            .rows
+                            .iter()
+                            .filter(matches_group)
+                            .map(|row| row.target_weight_pct)
+                            .sum();
+                        if !check_numeric_clause(group_weight, clause) {
+                            push_violation(
+                                i18n_err(
+                                    "error.policyViolation.groupWeight",
+                                    json!({
+                                        "label": clause.label,
+                                        "filterKey": filter_key_i18n,
+                                        "filterValue": fv,
+                                        "actual": format!("{group_weight:.2}"),
+                                        "bound": bound,
+                                    }),
+                                ),
+                                clause.enforcement,
+                            );
+                        }
+                    }
+                    PolicyMetric::GroupCount => {
+                        let group_count = eval
+                            .rows
+                            .iter()
+                            .filter(|row| row.target_weight_pct > EPSILON && matches_group(row))
+                            .count() as f64;
+                        if !check_numeric_clause(group_count, clause) {
+                            push_violation(
+                                i18n_err(
+                                    "error.policyViolation.groupCount",
+                                    json!({
+                                        "label": clause.label,
+                                        "filterKey": filter_key_i18n,
+                                        "filterValue": fv,
+                                        "actual": format!("{group_count:.0}"),
+                                        "bound": bound,
+                                    }),
+                                ),
+                                clause.enforcement,
+                            );
+                        }
+                    }
+                    _ => continue,
+                }
+            }
+            PolicyScope::Portfolio => {
+                if clause.metric != PolicyMetric::PortfolioEwmaVolatilityPct {
+                    continue;
+                }
+                let metric_i18n = format!("methods.clauses.metric.{}", clause.metric.as_str());
+                match proposed_volatility_pct {
+                    Some(actual) => {
+                        if !check_numeric_clause(actual, clause) {
+                            push_violation(
+                                i18n_err(
+                                    "error.policyViolation.portfolioMetric",
+                                    json!({
+                                        "label": clause.label,
+                                        "metric": metric_i18n,
+                                        "actual": format!("{actual:.2}"),
+                                        "bound": bound,
+                                    }),
+                                ),
+                                clause.enforcement,
+                            );
+                        }
+                    }
+                    None => {
+                        // Strict volatility cap fails closed when EWMA history/coverage is insufficient.
+                        push_violation(
+                            i18n_err(
+                                "error.policyViolation.portfolioMetricUnavailable",
+                                json!({
+                                    "label": clause.label,
+                                    "metric": metric_i18n,
+                                    "bound": bound,
+                                }),
+                            ),
+                            clause.enforcement,
+                        );
+                    }
+                }
+            }
+            PolicyScope::Research => {
+                let (PolicyMetric::ResearchRequireClaim, Some(required)) =
+                    (clause.metric, clause.required_claim_kind)
+                else {
+                    continue;
+                };
+                let claim_i18n = format!("methods.clauses.claimKind.{}", required.as_str());
+                for row in eval.rows.iter().filter(|r| r.target_weight_pct > EPSILON) {
+                    let sym = Sources::canonical_symbol(&row.symbol);
+                    let satisfied = latest_journal
+                        .get(&sym)
+                        .is_some_and(|entry| entry_satisfies_claim_kind(entry, required));
+                    if !satisfied {
+                        push_violation(
+                            i18n_err(
+                                "error.policyViolation.researchClaimMissing",
+                                json!({
+                                    "label": clause.label,
+                                    "symbol": row.symbol,
+                                    "claimKind": claim_i18n,
+                                }),
+                            ),
+                            clause.enforcement,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if any_strict {
+        eval.mode = ConstraintMode::Strict;
+    }
+    if strict_failed {
+        eval.passed = false;
+    }
 }
 
 #[cfg(test)]
@@ -803,6 +1150,7 @@ mod tests {
     fn constraints_enforce_strict_and_allow_guidance() {
         let constraints = PortfolioConstraints {
             mode: ConstraintMode::Strict,
+            min_cash_weight_pct: Some(35.0),
             min_position_weight_pct: Some(5.0),
             max_position_weight_pct: Some(25.0),
             max_holdings: Some(3),
@@ -881,5 +1229,212 @@ mod tests {
             Some(round(-active_vol, 4))
         );
         assert_eq!(cash.change_pct_point, Some(round(-active_vol, 4)));
+    }
+
+    #[test]
+    fn policy_clauses_enforce_group_vol_and_research_discipline() {
+        let current = vec![
+            PositionWeight {
+                symbol: "NVDA".into(),
+                weight_pct: 40.0,
+            },
+            PositionWeight {
+                symbol: "0700.HK".into(),
+                weight_pct: 40.0,
+            },
+        ];
+        let targets = vec![
+            ("NVDA".into(), 50.0, "hold".into()),
+            ("0700.HK".into(), 25.0, "hk1".into()),
+            ("9988.HK".into(), 15.0, "hk2".into()),
+        ];
+        let mut eval =
+            evaluate_constraints(&PortfolioConstraints::default(), &current, &targets, 10.0)
+                .unwrap();
+        assert!(eval.passed);
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "NVDA".into(),
+            BTreeMap::from([("market".into(), "US".into())]),
+        );
+        attrs.insert(
+            "0700.HK".into(),
+            BTreeMap::from([("market".into(), "HK".into())]),
+        );
+        attrs.insert(
+            "9988.HK".into(),
+            BTreeMap::from([("market".into(), "HK".into())]),
+        );
+        let clauses = vec![
+            PolicyClause {
+                id: "hk-cap".into(),
+                label: "HK market cap".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Group,
+                metric: PolicyMetric::GroupWeightPct,
+                op: PolicyOp::Lte,
+                threshold: Some(30.0),
+                threshold_max: None,
+                filter_key: Some(GroupFilterKey::Market),
+                filter_value: Some("HK".into()),
+                required_claim_kind: None,
+            },
+            PolicyClause {
+                id: "hk-count".into(),
+                label: "HK position count".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Group,
+                metric: PolicyMetric::GroupCount,
+                op: PolicyOp::Lte,
+                threshold: Some(1.0),
+                threshold_max: None,
+                filter_key: Some(GroupFilterKey::Market),
+                filter_value: Some("HK".into()),
+                required_claim_kind: None,
+            },
+            PolicyClause {
+                id: "vol-cap".into(),
+                label: "EWMA volatility cap".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Portfolio,
+                metric: PolicyMetric::PortfolioEwmaVolatilityPct,
+                op: PolicyOp::Lte,
+                threshold: Some(25.0),
+                threshold_max: None,
+                filter_key: None,
+                filter_value: None,
+                required_claim_kind: None,
+            },
+            PolicyClause {
+                id: "req-invalidation".into(),
+                label: "Invalidation required".into(),
+                enforcement: ConstraintMode::Strict,
+                scope: PolicyScope::Research,
+                metric: PolicyMetric::ResearchRequireClaim,
+                op: PolicyOp::Require,
+                threshold: None,
+                threshold_max: None,
+                filter_key: None,
+                filter_value: None,
+                required_claim_kind: Some(RequiredClaimKind::ConditionInvalidation),
+            },
+        ];
+
+        // Journal has invalidation for NVDA only; 0700.HK and 9988.HK lack it.
+        let mut journal = BTreeMap::new();
+        journal.insert(
+            "NVDA".into(),
+            JournalEntry {
+                id: "e1".into(),
+                revision: 1,
+                symbol: "NVDA".into(),
+                company_name: String::new(),
+                session_date: "2026-04-01".into(),
+                stance: crate::journal::Stance::Holding,
+                previous_stance: None,
+                direction: None,
+                conviction: None,
+                anchor_price: Some(120.0),
+                anchor_change_pct: None,
+                target_bear: None,
+                target_base: Some(150.0),
+                target_bull: None,
+                target_horizon_days: None,
+                target_horizon_unit: crate::calendar::HorizonUnit::CalendarDays,
+                target_date: String::new(),
+                target_calendar_version: String::new(),
+                summary: "NVDA thesis".into(),
+                analysis: String::new(),
+                invalidation: "Data center margin < 65%".into(),
+                review_date: String::new(),
+                review_note: String::new(),
+                catalysts: vec![],
+                claims: vec![],
+                tags: vec![],
+                review_verdict: None,
+                source_quote: String::new(),
+                updated_at: String::new(),
+            },
+        );
+
+        // HK weight 40% > 30%, HK count 2 > 1, EWMA vol unavailable, 0700.HK & 9988.HK missing invalidation
+        evaluate_policy_clauses(&clauses, &mut eval, &attrs, None, &journal);
+        assert_eq!(eval.mode, ConstraintMode::Strict);
+        assert!(!eval.passed);
+        assert_eq!(eval.violations.len(), 5);
+        assert!(eval
+            .violations
+            .iter()
+            .all(|v| v.contains("error.policyViolation.")));
+        assert!(!eval.violations.iter().any(|v| v.contains("NVDA")));
+
+        // Guidance research clause flags violation without failing `passed`
+        let mut guidance_eval =
+            evaluate_constraints(&PortfolioConstraints::default(), &current, &targets, 10.0)
+                .unwrap();
+        let guidance_clause = vec![PolicyClause {
+            id: "req-prob".into(),
+            label: "Prob 100 distribution".into(),
+            enforcement: ConstraintMode::Guidance,
+            scope: PolicyScope::Research,
+            metric: PolicyMetric::ResearchRequireClaim,
+            op: PolicyOp::Require,
+            threshold: None,
+            threshold_max: None,
+            filter_key: None,
+            filter_value: None,
+            required_claim_kind: Some(RequiredClaimKind::DistributionProb100),
+        }];
+        evaluate_policy_clauses(
+            &guidance_clause,
+            &mut guidance_eval,
+            &attrs,
+            Some(18.0),
+            &journal,
+        );
+        assert!(guidance_eval.passed);
+        assert_eq!(guidance_eval.violations.len(), 3);
+    }
+
+    #[test]
+    fn policy_clauses_fail_closed_when_group_metadata_is_missing() {
+        let current = vec![PositionWeight {
+            symbol: "NVDA".into(),
+            weight_pct: 50.0,
+        }];
+        let targets = vec![
+            ("NVDA".into(), 50.0, "hold".into()),
+            ("QQQ".into(), 30.0, "new etf".into()),
+        ];
+        let mut eval =
+            evaluate_constraints(&PortfolioConstraints::default(), &current, &targets, 20.0)
+                .unwrap();
+
+        // Only NVDA has asset_class metadata; newly proposed QQQ has none.
+        let attrs = BTreeMap::from([(
+            "NVDA".into(),
+            BTreeMap::from([("asset_class".into(), "equity".into())]),
+        )]);
+        let clauses = vec![PolicyClause {
+            id: "etf-cap".into(),
+            label: "ETF cap".into(),
+            enforcement: ConstraintMode::Strict,
+            scope: PolicyScope::Group,
+            metric: PolicyMetric::GroupWeightPct,
+            op: PolicyOp::Lte,
+            threshold: Some(20.0),
+            threshold_max: None,
+            filter_key: Some(GroupFilterKey::AssetClass),
+            filter_value: Some("etf".into()),
+            required_claim_kind: None,
+        }];
+
+        evaluate_policy_clauses(&clauses, &mut eval, &attrs, Some(15.0), &BTreeMap::new());
+        assert_eq!(eval.mode, ConstraintMode::Strict);
+        assert!(!eval.passed);
+        assert_eq!(eval.violations.len(), 1);
+        assert!(eval.violations[0].contains("error.policyViolation.groupMetadataMissing"));
+        assert!(eval.violations[0].contains("QQQ"));
     }
 }

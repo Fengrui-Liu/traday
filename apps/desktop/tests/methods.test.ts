@@ -1,6 +1,14 @@
 import { describe, it, expect } from "vitest"
 import { tagsOf } from "../src/lib/tags"
 import { fresh, matchesMethod, reviewDraft, type Review } from "../src/features/methods/methods"
+import {
+  createEmptyClause,
+  METRICS_BY_SCOPE,
+  normalizeClausesForSave,
+  patchPolicyClause,
+  REQUIRED_CLAIM_KINDS,
+} from "../src/features/methods/PolicyClausesEditor"
+import { getStylePresets } from "../src/features/methods/presets"
 
 const example: Review = {
   kind: "experience",
@@ -19,6 +27,7 @@ describe("研究方法", () => {
     expect(value.revision).toBe(0)
     expect(value).not.toHaveProperty("key")
     expect(value.quote).toBe(example.quote)
+    expect(value.clauses).toEqual([])
     const saved = { ...value, revision: 1 }
     expect(reviewDraft([saved], example).original).toEqual(saved)
   })
@@ -44,5 +53,53 @@ describe("研究方法", () => {
     const item = { ...fresh("rule"), title: "营运效率", body: "季度变化", tags, group: "硬件", scope: "MU" }
     expect(matchesMethod(item, "硬件 季度 利润 mu")).toBe(true)
     expect(matchesMethod(item, "行业 现金")).toBe(false)
+  })
+  it("提供 4 套风格预设并包含现金下限与声明式策略条款", () => {
+    const presets = getStylePresets()
+    expect(presets).toHaveLength(4)
+    for (const p of presets) {
+      expect(p.title.length).toBeGreaterThan(0)
+      expect(p.body.length).toBeGreaterThan(0)
+      expect(p.constraints.minCashWeightPct).toBeGreaterThan(0)
+      expect(p.clauses.length).toBeGreaterThan(0)
+      for (const c of p.clauses) {
+        expect(METRICS_BY_SCOPE[c.scope]).toContain(c.metric)
+        if (c.scope === "research") {
+          expect(c.op).toBe("require")
+          expect(REQUIRED_CLAIM_KINDS).toContain(c.requiredClaimKind)
+        } else {
+          expect(c.op).not.toBe("require")
+          expect(typeof c.threshold).toBe("number")
+        }
+      }
+    }
+  })
+  it("策略条款编辑：删除再新增不会产生重复 ID，切换非区间操作符会清空 thresholdMax", () => {
+    const c1 = createEmptyClause([])
+    const c2 = createEmptyClause([c1])
+    expect(c1.id).not.toBe(c2.id)
+    // Deleting the first row and adding a new row must never collide with c2.id.
+    const c3 = createEmptyClause([c2])
+    expect(c3.id).not.toBe(c2.id)
+
+    const ranged = patchPolicyClause(c2, { op: "between", threshold: 10, thresholdMax: 25 })
+    expect(ranged.thresholdMax).toBe(25)
+    const backToLte = patchPolicyClause(ranged, { op: "lte" })
+    expect(backToLte.op).toBe("lte")
+    expect(backToLte.thresholdMax).toBeNull()
+
+    const backToGte = patchPolicyClause(ranged, { op: "gte" })
+    expect(backToGte.op).toBe("gte")
+    expect(backToGte.thresholdMax).toBeNull()
+
+    // Save normalization strips stale thresholdMax and repairs duplicate IDs if any existed.
+    const normalized = normalizeClausesForSave([
+      { ...ranged, id: "dup", label: "First", op: "lte", thresholdMax: 30 },
+      { ...c3, id: "dup", label: "Second" },
+      { ...c1, label: "   " },
+    ])
+    expect(normalized).toHaveLength(2)
+    expect(normalized[0].thresholdMax).toBeNull()
+    expect(normalized[0].id).not.toBe(normalized[1].id)
   })
 })

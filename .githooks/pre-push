@@ -39,6 +39,23 @@ collect_changed_files() {
   fi
 }
 
+has_deleted_or_renamed_files() {
+  local local_sha="$1"
+  local remote_sha="$2"
+  local out=""
+
+  if [[ "$remote_sha" != "$zero_sha" ]] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    out="$(git diff --name-only --diff-filter=DR -M "$remote_sha..$local_sha")"
+  elif git rev-parse --verify --quiet origin/main >/dev/null; then
+    local base
+    base="$(git merge-base origin/main "$local_sha" 2>/dev/null || true)"
+    if [[ -n "$base" && "$base" != "$local_sha" ]]; then
+      out="$(git diff --name-only --diff-filter=DR -M "$base..$local_sha")"
+    fi
+  fi
+  [[ -n "$out" ]]
+}
+
 while read -r local_ref local_sha remote_ref remote_sha; do
   [[ -n "${local_ref:-}" ]] || continue
   if [[ "$local_sha" == "$zero_sha" ]]; then
@@ -54,6 +71,10 @@ while read -r local_ref local_sha remote_ref remote_sha; do
       continue
       ;;
   esac
+
+  if [[ -f scripts/check-links.mjs ]] && has_deleted_or_renamed_files "$local_sha" "$remote_sha"; then
+    need_links=1
+  fi
 
   while IFS= read -r file; do
     [[ -n "$file" ]] || continue

@@ -1,16 +1,17 @@
 mod feed;
-mod finnhub;
-mod fred;
+pub(crate) mod finnhub;
+pub(crate) mod fred;
 mod mcp;
 mod prices;
+pub(crate) mod sec;
 mod stooq;
-mod treasury;
-use crate::tools::{i18n_err, Caller, ConnectionSource, Registry, SourceTool, SHARED};
-use crate::warehouse::{query, Warehouse};
+pub(crate) mod treasury;
+use crate::tools::{i18n_err, Caller, ConnectionSource, Registry, SourceTool};
+use crate::warehouse::Warehouse;
 use chrono::Utc;
 pub use feed::Endpoint;
 pub use mcp::McpInput;
-use schemars::JsonSchema;
+pub(crate) use prices::{classify_market_symbol, infer_symbol_market_and_currency};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -63,134 +64,9 @@ impl Bar {
         })
     }
 }
-type History = BTreeMap<String, Bar>;
+pub(crate) type History = BTreeMap<String, Bar>;
 type CacheEntry = (Instant, Arc<OnceCell<Result<History>>>);
-const SYMBOLS: [&str; 4] = ["MU", "NVDA", "AMD", "SPY"];
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Prices {
-    days: Window,
-    #[serde(default)]
-    #[schemars(length(min = 2, max = 6))]
-    symbols: Option<Vec<String>>,
-}
-#[derive(Deserialize, JsonSchema)]
-enum Window {
-    #[serde(rename = "5")]
-    Five = 5,
-    #[serde(rename = "20")]
-    Twenty = 20,
-    #[serde(rename = "60")]
-    Sixty = 60,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(untagged)]
-enum Period {
-    Count(#[schemars(range(min = 2, max = 252))] u16),
-    Label(
-        #[schemars(regex(pattern = r"^(?:[2-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-2]|1y)$"))]
-        String,
-    ),
-}
-impl Default for Period {
-    fn default() -> Self {
-        Self::Count(60)
-    }
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SingleStock {
-    #[schemars(
-        length(min = 1, max = 20),
-        regex(pattern = r"^(?:\^[A-Za-z0-9]{2,10}|[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z]{1,4})?)$")
-    )]
-    symbol: String,
-    #[serde(default)]
-    #[schemars(default)]
-    days: Period,
-}
-impl SingleStock {
-    fn parameters(self) -> Result<(String, Option<usize>)> {
-        let (symbol, _) = prices::classify_market_symbol(&self.symbol)?;
-        let limit = match self.days {
-            Period::Label(s) if s == "1y" => None,
-            other => {
-                let n = match other {
-                    Period::Count(n) => Some(n),
-                    Period::Label(s) => s.parse::<u16>().ok().filter(|n| n.to_string() == s),
-                };
-                Some(
-                    n.filter(|n| (2..=252).contains(n))
-                        .ok_or("error.sourceDaysRange")? as usize,
-                )
-            }
-        };
-        Ok((symbol, limit))
-    }
-}
-fn market() -> SourceTool {
-    SourceTool::new(
-        "market",
-        "比较任意 2 至 6 只股票、ETF、指数或大宗商品的真实收盘走势（支持美股/ETF、^VIX/^GSPC/^HSI 等指数、0700.HK/7203.JP 等全球股票以及 XAUUSD/CL.F 等商品）。symbols 为代码数组，省略时默认比较 MU、NVDA、AMD、SPY。列名按传入的大写代码和对应的 代码_MA5 返回。共同交易日首日收盘价归一为 100，MA5 为同尺度五日均线。",
-        SHARED,
-        json!({"asOf":"date","rows":[{"date":"date","day":"MM-DD","MU":"number","NVDA":"number","AMD":"number","SPY":"number","MU_MA5":"number","NVDA_MA5":"number","AMD_MA5":"number","SPY_MA5":"number"}]}),
-        |ctx, p: Prices| Box::pin(async move {
-            let connection=ctx.connection.ok_or("error.sourceMissingConnection")?;
-            let symbols=p.symbols.unwrap_or_else(||SYMBOLS.map(String::from).to_vec())
-                .into_iter().map(|symbol| SingleStock{symbol,days:Period::default()}.parameters().map(|p|p.0))
-                .collect::<Result<Vec<_>>>()?;
-            if !(2..=6).contains(&symbols.len()) || symbols.iter().collect::<BTreeSet<_>>().len()!=symbols.len(){
-                return Err("error.sourceMarketSymbols".into())
-            }
-            let futs = symbols
-                .iter()
-                .map(|sym| {
-                    let sources = ctx.sources;
-                    let epoch = ctx.epoch;
-                    let sym = sym.as_str();
-                    Box::pin(async move { sources.history(sym, epoch).await })
-                        as crate::warehouse::transport::BoxFuture<'_, Result<History>>
-                })
-                .collect();
-            let histories = crate::warehouse::transport::try_join_all(futs).await?;
-            let providers: BTreeSet<&'static str> = symbols
-                .iter()
-                .map(|s| ctx.sources.provider_for_symbol(s))
-                .collect();
-            let rows = comparison(&symbols,&histories, p.days as usize)?;
-            Ok(json!({
-                "asOf": rows.as_array().and_then(|r| r.last()).map(|r| &r["date"]),
-                "rows": rows,
-                "connection": connection.id,
-                "providers": providers.into_iter().collect::<Vec<_>>(),
-            }))
-        })
-    )
-}
-fn price_tools() -> Vec<SourceTool> {
-    vec![
-        SourceTool::new(
-            "price_history",
-            r#"统一的日线 OHLCV（open/high/low/close/volume）行情工具。支持美股与 ETF（如 NVDA、SPY、BRK-B）、主要指数（^VIX、^TNX、^GSPC、^NDX、^SOX、^HSI、^NKX、^DAX）、全球主要市场股票（如 0700.HK、7203.JP、AZN.UK、SAP.DE）及大宗商品/外汇（如 XAUUSD、CL.F、GC.F）。美股默认走 Yahoo Finance（失败时自动回退 Stooq），非美市场与商品自动路由 Stooq，统一落入本地 stock_daily。days 可选，默认 60 个交易日，支持 2 到 252 或 "1y"。可绘制 Candlestick K 线或 Chart("line", data.rows, "day", ["close"], "number", false, 210)。"#,
-            SHARED,
-            json!({"symbol":"string","currency":"string","asOf":"date",
-                  "quote":{"symbol":"string","currency":"string","close":"number","from":"date","changePct":"number","count":"integer","requested":"integer | null"},
-                  "rows":[{"date":"date","day":"MM-DD","open":"number | null","high":"number | null","low":"number | null","close":"number","volume":"integer | null","ma5":"number | null","ma20":"number | null"}]}),
-            |ctx, p: SingleStock| {
-                Box::pin(async move {
-                    let (symbol, limit) = p.parameters()?;
-                    let prices = ctx.sources.history(&symbol, ctx.epoch).await?;
-                    let mut out = price_window(&symbol, &prices, limit)?;
-                    let provider = ctx.sources.provider_for_symbol(&symbol);
-                    out["providers"] = json!([provider]);
-                    Ok(out)
-                })
-            },
-        ),
-        market(),
-    ]
-}
+pub(crate) const SYMBOLS: [&str; 4] = ["MU", "NVDA", "AMD", "SPY"];
 
 fn yahoo_finance(tools: Vec<SourceTool>) -> ConnectionSource {
     ConnectionSource {
@@ -215,16 +91,20 @@ impl Config {
         let yahoo_enabled = !self.disabled.contains("yahoo");
         let stooq_enabled = !self.disabled.contains("stooq");
         let mut sources = vec![
-            yahoo_finance(if yahoo_enabled { price_tools() } else { vec![] }),
-            crate::sec::source(),
-            crate::financials::source(),
-            crate::portfolio::source(),
-            crate::journal::source(),
-            fred::source(),
-            treasury::source(),
-            finnhub::source(),
+            yahoo_finance(if yahoo_enabled {
+                crate::tools::market::price_tools()
+            } else {
+                vec![]
+            }),
+            crate::tools::sec::source(),
+            crate::tools::financials::source(),
+            crate::tools::portfolio::source(),
+            crate::tools::journal::source(),
+            crate::tools::macro_data::fred_source(),
+            crate::tools::macro_data::treasury_source(),
+            crate::tools::macro_data::finnhub_source(),
             stooq::source(if !yahoo_enabled && stooq_enabled {
-                price_tools()
+                crate::tools::market::price_tools()
             } else {
                 vec![]
             }),
@@ -250,7 +130,7 @@ impl Config {
         );
         sources.retain(|s| !self.disabled.contains(&s.id));
         if !sources.is_empty() {
-            sources.push(query::source());
+            sources.push(crate::tools::sql::source());
         }
         (Arc::new(Registry::new(sources)), available)
     }
@@ -352,6 +232,9 @@ impl Sources {
     pub fn with_store(mut self, store: crate::store::Store) -> Self {
         self.store = Some(store);
         self
+    }
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.session.lock().unwrap().epoch
     }
     pub(crate) fn finnhub_configured(&self) -> bool {
         self.news
@@ -721,6 +604,7 @@ impl Sources {
             tables.insert("portfolio_holdings".into(), "持仓组合".into());
             tables.insert("portfolio_cash".into(), "持仓组合".into());
             tables.insert("portfolio_snapshots".into(), "持仓组合".into());
+            tables.insert("portfolio_plans".into(), "持仓组合".into());
         }
         if !s.config.disabled.contains("fred") {
             tables.insert("macro_series".into(), "FRED".into());
@@ -934,7 +818,7 @@ impl Sources {
         Ok(Value::Object(quotes))
     }
 }
-fn price_window(symbol: &str, history: &History, limit: Option<usize>) -> Result<Value> {
+pub(crate) fn price_window(symbol: &str, history: &History, limit: Option<usize>) -> Result<Value> {
     if history.len() < 2 {
         return Err(i18n_err(
             "error.sourceInsufficientBars",
@@ -990,7 +874,7 @@ fn price_window(symbol: &str, history: &History, limit: Option<usize>) -> Result
         "rows": rows
     }))
 }
-fn comparison(symbols: &[String], histories: &[History], n: usize) -> Result<Value> {
+pub(crate) fn comparison(symbols: &[String], histories: &[History], n: usize) -> Result<Value> {
     let dates: Vec<_> = histories[0]
         .keys()
         .filter(|d| histories.iter().all(|h| h.contains_key(*d)))

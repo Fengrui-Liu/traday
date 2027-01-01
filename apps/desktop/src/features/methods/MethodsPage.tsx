@@ -1,16 +1,19 @@
 import { listMethods } from "../../lib/ipc/methods"
+import { listEntityLinks } from "../../lib/ipc/journal"
 import { tagsOf } from "../../lib/tags"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Button, Input, IconButton, TextArea } from "@openuidev/react-ui"
 import {
   BookOpen,
   History,
+  Link2,
   ListChecks,
   MessageSquareText,
   Pencil,
   Plus,
   Quote,
+  Sparkles,
   Trash2,
   UserRound,
 } from "lucide-react"
@@ -23,6 +26,7 @@ import {
   Select,
 } from "../../components/Controls"
 import { getResolvedLocale } from "../../lib/i18n"
+import type { EntityLink } from "../../lib/ipc/generated"
 import {
   fresh,
   matchesMethod,
@@ -30,11 +34,15 @@ import {
   type Method,
   type MethodLibrary,
   type MethodEditorState,
+  type PolicyClause,
   type PortfolioConstraints,
 } from "./methods"
+import { normalizeClausesForSave, PolicyClausesEditor, PolicyClausesStrip } from "./PolicyClausesEditor"
+import { getStylePresets, type StylePreset } from "./presets"
 import { Modal } from "../../components/Modal"
 
 const CONSTRAINT_FIELDS = [
+  ["minCashWeightPct", "methods.constraints.minCash", false, "%"],
   ["minPositionWeightPct", "methods.constraints.minWeight", false, "%"],
   ["maxPositionWeightPct", "methods.constraints.maxWeight", false, "%"],
   ["maxHoldings", "methods.constraints.maxHoldings", true, ""],
@@ -46,6 +54,7 @@ const CONSTRAINT_FIELDS = [
 
 const EMPTY_CONSTRAINTS: PortfolioConstraints = {
   mode: "none",
+  minCashWeightPct: null,
   minPositionWeightPct: null,
   maxPositionWeightPct: null,
   maxHoldings: null,
@@ -88,32 +97,50 @@ export function MethodEditor({
   const [constraints, setConstraints] = useState<PortfolioConstraints>(
     () => state.value.constraints ?? EMPTY_CONSTRAINTS,
   )
+  const [clauses, setClauses] = useState<PolicyClause[]>(() => state.value.clauses ?? [])
+  const presets = useMemo(() => getStylePresets(), [])
   const sep = getResolvedLocale() === "en" ? ", " : "、"
   const [tags, tag] = useState(item.tags.join(sep))
   const [enableOnSave, setEnableOnSave] = useState(() => (original ? original.enabled : true))
   const [error, report] = useState("")
   const [discard, confirmDiscard] = useState(false)
   const profile = item.kind === "profile"
+  const supportsClauses = item.kind === "profile" || item.kind === "rule"
   const kindLabel = t(`methods.kind.${item.kind}`)
   const close = () => {
     if (!library.busy) library.edit(undefined)
   }
   const constraintsDirty =
     profile && JSON.stringify(constraints) !== JSON.stringify(state.value.constraints ?? EMPTY_CONSTRAINTS)
+  const clausesDirty =
+    supportsClauses && JSON.stringify(clauses) !== JSON.stringify(state.value.clauses ?? [])
   function cancel() {
     if (library.busy) return
-    if (item !== state.value || tags !== state.value.tags.join(sep) || constraintsDirty) confirmDiscard(true)
+    if (item !== state.value || tags !== state.value.tags.join(sep) || constraintsDirty || clausesDirty)
+      confirmDiscard(true)
     else close()
+  }
+  function applyPreset(preset: StylePreset) {
+    set((old) => ({
+      ...old,
+      title: !old.title.trim() || old.title.trim() === t("methods.kind.profile") ? preset.title : old.title,
+      body: old.body.trim() ? old.body : preset.body,
+    }))
+    setConstraints({ ...preset.constraints })
+    setClauses(preset.clauses.map((c) => ({ ...c })))
+    notify(t("methods.preset.appliedToast", { name: preset.title }))
   }
   const invalid = library.busy || !item.title.trim() || !item.body.trim()
   async function submit(enabled: boolean) {
     if (invalid) return
     try {
+      const cleanedClauses = supportsClauses ? normalizeClausesForSave(clauses) : []
       const saved = await library.persist({
         ...item,
         tags: tagsOf(tags),
         enabled,
         constraints: profile ? constraints : null,
+        clauses: cleanedClauses,
       })
       if (!saved) return
       library.select(saved.kind, saved.id)
@@ -155,18 +182,37 @@ export function MethodEditor({
             </details>
           )}
           {item.quote && <blockquote>“{item.quote}”</blockquote>}
-          {!profile && (
-            <label>
-              {t("methods.editor.titleLabel")}
-              <Input
-                autoFocus
-                aria-label={t("methods.editor.titleAria")}
-                maxLength={80}
-                value={item.title}
-                onChange={(e) => set({ ...item, title: e.target.value })}
-              />
-            </label>
+          {profile && (
+            <div className="method-presets-bar">
+              <div className="method-presets-head">
+                <Sparkles size={13} />
+                <span>{t("methods.preset.heading")}</span>
+              </div>
+              <div className="method-presets-grid">
+                {presets.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className="method-preset-btn"
+                    onClick={() => applyPreset(preset)}
+                  >
+                    <b>{preset.title}</b>
+                    <span>{preset.summary}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
+          <label>
+            {profile ? t("methods.editor.profileTitleLabel") : t("methods.editor.titleLabel")}
+            <Input
+              autoFocus={!profile}
+              aria-label={t("methods.editor.titleAria")}
+              maxLength={80}
+              value={item.title}
+              onChange={(e) => set({ ...item, title: e.target.value })}
+            />
+          </label>
           <label>
             {profile
               ? t("methods.editor.bodyProfile")
@@ -175,7 +221,7 @@ export function MethodEditor({
                 : t("methods.editor.bodyExp")}
             <TextArea
               autoFocus={profile}
-              rows={profile ? 9 : 5}
+              rows={profile ? 7 : 5}
               aria-label={t("methods.editor.bodyAria")}
               placeholder={t(`methods.empty.${item.kind}`)}
               maxLength={6000}
@@ -235,6 +281,7 @@ export function MethodEditor({
               </div>
             </details>
           )}
+          {supportsClauses && <PolicyClausesEditor clauses={clauses} onChange={setClauses} />}
           {!profile && (
             <>
               <label>
@@ -317,8 +364,24 @@ function Detail({
 }) {
   const { t } = useTranslation()
   const [history, show] = useState<Method[]>()
+  const [links, setLinks] = useState<EntityLink[]>([])
   const [confirm, setConfirm] = useState<"delete" | "enable">()
   const { busy, edit, reference } = library
+
+  useEffect(() => {
+    let cancelled = false
+    void listEntityLinks({ kind: "method", id: item.id, limit: 40 })
+      .then((rows) => {
+        if (!cancelled) setLinks(rows)
+      })
+      .catch(() => {
+        if (!cancelled) setLinks([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [item.id, item.revision])
+
   async function change(remove = false) {
     try {
       const saved = await library.persist({ ...item, enabled: !item.enabled }, remove)
@@ -411,6 +474,7 @@ function Detail({
           </div>
         </div>
       )}
+      <PolicyClausesStrip clauses={item.clauses ?? []} />
       {item.scope && (
         <>
           <h3>{t("methods.scopeHeading")}</h3>
@@ -422,6 +486,37 @@ function Detail({
           <h3>{t("methods.quoteHeading")}</h3>
           <blockquote>{item.quote}</blockquote>
         </>
+      )}
+      {links.length > 0 && (
+        <div className="method-links-panel">
+          <h3>
+            <Link2 size={12} /> {t("links.methodEvidenceHeading", { count: links.length })}
+          </h3>
+          <div className="method-links-list">
+            {links.map((l) => {
+              const otherKind = l.fromKind === "method" && l.fromId === item.id ? l.toKind : l.fromKind
+              const otherId = l.fromKind === "method" && l.fromId === item.id ? l.toId : l.fromId
+              const otherRev = l.fromKind === "method" && l.fromId === item.id ? l.toRev : l.fromRev
+              return (
+                <div key={l.id} className="method-link-row">
+                  <span
+                    className={
+                      "jm-pill " +
+                      (l.relation === "refutes" || l.relation === "ignores_method" ? "is-bronze" : "is-pine")
+                    }
+                  >
+                    {t(`links.relation.${l.relation}`)}
+                  </span>
+                  <span className="secondary">
+                    {t(`links.kind.${otherKind}`)} · {otherId.slice(0, 8)}
+                    {otherRev > 0 ? ` v${otherRev}` : ""}
+                  </span>
+                  {l.note && <span className="method-link-note">{l.note}</span>}
+                </div>
+              )
+            })}
+          </div>
+        </div>
       )}
       <div className="actions">
         <Button
@@ -519,6 +614,7 @@ export function MethodsPage({
   const { kind, term, search, filter, filterBy, items, loading, error, refer } = library
   const group = items.filter((m) => m.kind === kind)
   const profile = kind === "profile"
+  const singleProfile = profile && group.length <= 1
   const visible = group.filter(
     (m) => matchesMethod(m, term) && (filter === "all" || filter === (m.enabled ? "enabled" : "disabled")),
   )
@@ -535,13 +631,10 @@ export function MethodsPage({
     rule: items.filter((m) => m.kind === "rule").length,
     profile: items.filter((m) => m.kind === "profile").length,
   }
-  const subtitle = profile
-    ? group[0]
-      ? group[0].enabled
-        ? t("common.enabled")
-        : t("common.disabled")
-      : t("methods.profileEmptyHeading")
-    : t("methods.enabledRatio", { enabled: enabledCount, total: group.length })
+  const subtitle =
+    profile && group.length === 0
+      ? t("methods.profileEmptyHeading")
+      : t("methods.enabledRatio", { enabled: enabledCount, total: group.length })
 
   return (
     <div className="wp-page methods-page">
@@ -551,16 +644,14 @@ export function MethodsPage({
         title={t("methods.title")}
         subtitle={subtitle}
         actions={
-          !profile || !group.length ? (
-            <Button
-              size="small"
-              disabled={loading || !!error}
-              onClick={() => library.edit({ value: fresh(kind) })}
-              iconLeft={<Plus size={14} />}
-            >
-              {t(`methods.create.${kind}`)}
-            </Button>
-          ) : undefined
+          <Button
+            size="small"
+            disabled={loading || !!error}
+            onClick={() => library.edit({ value: fresh(kind) })}
+            iconLeft={<Plus size={14} />}
+          >
+            {t(`methods.create.${kind}`)}
+          </Button>
         }
       />
 
@@ -578,12 +669,12 @@ export function MethodsPage({
               onClick={() => library.select(k)}
             >
               {t(`methods.kind.${k}`)}
-              {k !== "profile" && <span>{countsByKind[k]}</span>}
+              <span>{countsByKind[k]}</span>
             </button>
           ))}
         </div>
 
-        {!profile && (
+        {!singleProfile && (
           <div className="wp-bar-tools">
             <Select
               aria-label={t("methods.filterAria")}
@@ -649,8 +740,8 @@ export function MethodsPage({
             }
           />
         ) : (
-          <div className={"method-layout" + (profile ? " single" : "")}>
-            {!profile && (
+          <div className={"method-layout" + (singleProfile ? " single" : "")}>
+            {!singleProfile && (
               <div className="method-index" ref={index}>
                 {visible.map((m) => (
                   <Button

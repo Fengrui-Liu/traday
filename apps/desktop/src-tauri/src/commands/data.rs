@@ -118,3 +118,11 @@ pub(crate) fn undo_portfolio_batch(
 ) -> Result<Value> {
     crate::portfolio::undo_batch(&sources.warehouse, &batch_id)
 }
+#[tauri::command]
+pub(crate) async fn save_portfolio_plan(
+    state: State<'_, store::Store>,
+    sources: State<'_, Arc<sources::Sources>>,
+    proposal: crate::portfolio::PortfolioPlanProposal,
+) -> Result<crate::portfolio::PortfolioPlan> {
+    crate::portfolio::save_portfolio_plan(&sources, &state, proposal).await
+}

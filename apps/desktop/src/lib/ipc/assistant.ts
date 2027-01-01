@@ -1,12 +1,6 @@
 import { invoke } from "./invoke"
 import type { Thread } from "@openuidev/react-headless"
-import type {
-  ApprovalChoice,
-  AssistantCapabilities,
-  Provider,
-  RemoteScope,
-  SlashCommandInfo,
-} from "./generated"
+import type { ApprovalChoice, AssistantCapabilities, Provider, RemoteScope } from "./generated"
 export type {
   ApprovalChoice,
   AssistantCapabilities,

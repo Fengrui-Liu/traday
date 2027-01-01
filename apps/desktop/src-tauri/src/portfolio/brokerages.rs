@@ -5,7 +5,7 @@
 //! - Strictly read-only: never modifies user CLI configs or triggers installs.
 //! - Never reads, logs, or forwards tokens, API keys, env vars, or auth headers to WebView.
 //! - Filters out non-brokerage MCP servers so only investment / portfolio integrations surface.
-use super::{antigravity, claude, cli, codex, Result};
+use crate::model::{antigravity, claude, cli, codex, Result};
 use codex::executable as codex_executable;
 use serde::Serialize;
 use serde_json::{json, Value};

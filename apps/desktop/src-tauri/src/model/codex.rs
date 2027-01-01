@@ -694,13 +694,8 @@ pub async fn read(db: &Store, key: &str, id: Uuid, title: Option<String>) -> Res
 }
 
 pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
-    tool_name: &str,
-    tool_desc: &str,
-    system: &str,
-    prompt: &str,
-    schema: Value,
+    spec: &super::StructuredToolSpec<'_>,
     stop: &mut watch::Receiver<bool>,
-    invalid_msg: &str,
 ) -> Result<T> {
     let mut rpc = tokio::select! {
         biased;
@@ -708,13 +703,14 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
         rpc = Rpc::open() => rpc?,
     };
     let tool_system = format!(
-        "{system}\nCall the `{tool_name}` tool directly to submit the final structured result strictly matching the schema. Do not call other tools; reply briefly once accepted."
+        "{}\nCall the `{}` tool directly to submit the final structured result strictly matching the schema. Do not call other tools; reply briefly once accepted.",
+        spec.system, spec.tool_name
     );
     let dynamic_tools = json!([{
         "type": "function",
-        "name": tool_name,
-        "description": tool_desc,
-        "inputSchema": schema,
+        "name": spec.tool_name,
+        "description": spec.tool_desc,
+        "inputSchema": spec.schema,
         "deferLoading": false
     }]);
     let outcome: Result<T> = async {
@@ -731,7 +727,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
                 return Err("error.chatBusy".into());
             }
             let turn_params =
-                json!({"threadId": thread, "input": [{"type": "text", "text": prompt}]});
+                json!({"threadId": thread, "input": [{"type": "text", "text": spec.prompt}]});
             let result = rpc.request("turn/start", turn_params).await?;
             let turn = result["turn"]["id"]
                 .as_str()
@@ -780,7 +776,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
                     let called = p["tool"].as_str().unwrap_or_default();
                     let outcome = accept_structured_call(
                         called,
-                        tool_name,
+                        spec.tool_name,
                         p["arguments"].clone(),
                         &mut submitted,
                     );
@@ -826,7 +822,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
                         return Err(codex_turn_error(&p["turn"]));
                     }
                     return serde_json::from_str::<T>(strip_fences(&body))
-                        .map_err(|_| invalid_msg.into());
+                        .map_err(|_| spec.invalid_msg.into());
                 }
                 _ => {}
             }

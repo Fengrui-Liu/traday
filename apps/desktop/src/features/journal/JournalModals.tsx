@@ -9,21 +9,25 @@ import { tagsOf } from "../../lib/tags"
 import {
   addDaysIso,
   convictionLabel,
+  directionLabel,
   evidenceLabel,
   formatSignedPct,
+  sameDayQuoteFor,
   stanceLabel,
   upsidePct,
   type CatalystKind,
   type Conviction,
   type EvidenceStatus,
+  type HorizonUnit,
   type JournalCatalyst,
   type JournalDay,
   type JournalEntry,
   type MacroJudgment,
+  type ResearchDirection,
   type SharedEvent,
   type Stance,
 } from "./index"
-import type { JournalEntryEditorState, JournalStore } from "./useJournal"
+import type { JournalDayEditorState, JournalEntryEditorState, JournalStore } from "./useJournal"
 
 function numOrNull(raw: string): number | null {
   const trimmed = raw.trim()
@@ -83,7 +87,12 @@ export function JournalEntryModal({
     setItem((old) => ({
       ...old,
       sessionDate: nextDate,
-      targetDate: old.targetHorizonDays ? addDaysIso(nextDate, old.targetHorizonDays) : old.targetDate,
+      targetDate:
+        old.targetHorizonDays && old.targetHorizonUnit === "calendar_days"
+          ? addDaysIso(nextDate, old.targetHorizonDays)
+          : old.targetHorizonUnit === "us_trading_days" && old.targetHorizonDays
+            ? ""
+            : old.targetDate,
     }))
   }
 
@@ -96,7 +105,29 @@ export function JournalEntryModal({
     setItem((old) => ({
       ...old,
       targetHorizonDays: days,
-      targetDate: addDaysIso(old.sessionDate, days),
+      targetDate: old.targetHorizonUnit === "calendar_days" ? addDaysIso(old.sessionDate, days) : "",
+    }))
+  }
+
+  function onHorizonUnitChange(unit: HorizonUnit) {
+    setItem((old) => ({
+      ...old,
+      targetHorizonUnit: unit,
+      targetDate:
+        old.targetHorizonDays && unit === "calendar_days"
+          ? addDaysIso(old.sessionDate, old.targetHorizonDays)
+          : old.targetHorizonDays && unit === "us_trading_days"
+            ? ""
+            : old.targetDate,
+    }))
+  }
+
+  function onDirectionChange(raw: string) {
+    const direction = (raw || null) as ResearchDirection | null
+    setItem((old) => ({
+      ...old,
+      direction,
+      conviction: direction === "no_consensus" ? null : old.conviction,
     }))
   }
 
@@ -112,7 +143,7 @@ export function JournalEntryModal({
   function onSymbolChange(raw: string) {
     const sym = raw.toUpperCase()
     const ticker = journal.bundle.tickers.find((t) => t.symbol === sym)
-    const live = journal.quotes[sym]
+    const live = sameDayQuoteFor(journal.quotes, sym, item.sessionDate)
     setItem((old) => ({
       ...old,
       symbol: sym,
@@ -127,7 +158,10 @@ export function JournalEntryModal({
   function addCatalyst() {
     setItem((old) => ({
       ...old,
-      catalysts: [...old.catalysts, { title: "", date: "", kind: "upcoming", note: "" }],
+      catalysts: [
+        ...old.catalysts,
+        { title: "", date: "", publishedDate: "", kind: "upcoming", note: "", sourceUrl: "" },
+      ],
     }))
   }
 
@@ -233,13 +267,40 @@ export function JournalEntryModal({
 
         <div className="jf-grid-4">
           <label>
+            {t("journal.modal.direction")}
+            <Select
+              size="md"
+              fullWidth
+              value={item.direction ?? ""}
+              onChange={(e) => onDirectionChange(e.target.value)}
+            >
+              <option value="">{t("journal.modal.optional")}</option>
+              {(Object.keys(directionLabel) as ResearchDirection[]).map((d) => (
+                <option key={d} value={d}>
+                  {t(`journal.direction.${d}`)}
+                </option>
+              ))}
+            </Select>
+          </label>
+          <label>
             {t("journal.modal.conviction")}
             <Select
               size="md"
               fullWidth
-              value={item.conviction}
-              onChange={(e) => setItem({ ...item, conviction: e.target.value as Conviction })}
+              disabled={item.direction === "no_consensus"}
+              value={item.direction === "no_consensus" ? "" : (item.conviction ?? "")}
+              onChange={(e) =>
+                setItem({
+                  ...item,
+                  conviction: (e.target.value || null) as Conviction | null,
+                })
+              }
             >
+              <option value="">
+                {item.direction === "no_consensus"
+                  ? t("journal.modal.noConsensusConvictionDisabled")
+                  : t("journal.modal.optional")}
+              </option>
               {(Object.keys(convictionLabel) as Conviction[]).map((c) => (
                 <option key={c} value={c}>
                   {t(`journal.conviction.${c}`)}
@@ -267,12 +328,24 @@ export function JournalEntryModal({
               onChange={(e) => setChgStr(e.target.value)}
             />
           </label>
+        </div>
+
+        <div className="jf-grid-2">
           <label>
             {t("journal.modal.reviewDate")}
             <Input
               type="date"
               value={item.reviewDate}
               onChange={(e) => setItem({ ...item, reviewDate: e.target.value })}
+            />
+          </label>
+          <label>
+            {t("journal.modal.tagsPlaceholder")}
+            <Input
+              maxLength={120}
+              placeholder={t("journal.modal.tagsPlaceholder")}
+              value={tagsStr}
+              onChange={(e) => setTagsStr(e.target.value)}
             />
           </label>
         </div>
@@ -285,47 +358,29 @@ export function JournalEntryModal({
             )}
           </div>
           <div className="jf-grid-3">
-            <label>
-              {t("journal.tier.bear")} ($)
-              {parsedPrice && parsedBear && (
-                <em className="jf-pct-hint">{formatSignedPct(upsidePct(parsedBear, parsedPrice))}</em>
-              )}
-              <Input
-                type="number"
-                step="0.01"
-                placeholder={t("journal.modal.optional")}
-                value={bearStr}
-                onChange={(e) => setBearStr(e.target.value)}
-              />
-            </label>
-            <label className="is-base">
-              {t("journal.tier.base")} ($)
-              {parsedPrice && parsedBase && (
-                <em className="jf-pct-hint">{formatSignedPct(upsidePct(parsedBase, parsedPrice))}</em>
-              )}
-              <Input
-                type="number"
-                step="0.01"
-                placeholder={t("journal.modal.optional")}
-                value={baseStr}
-                onChange={(e) => setBaseStr(e.target.value)}
-              />
-            </label>
-            <label>
-              {t("journal.tier.bull")} ($)
-              {parsedPrice && parsedBull && (
-                <em className="jf-pct-hint">{formatSignedPct(upsidePct(parsedBull, parsedPrice))}</em>
-              )}
-              <Input
-                type="number"
-                step="0.01"
-                placeholder={t("journal.modal.optional")}
-                value={bullStr}
-                onChange={(e) => setBullStr(e.target.value)}
-              />
-            </label>
+            {(
+              [
+                ["bear", t("journal.tier.bear"), bearStr, setBearStr, parsedBear],
+                ["base", t("journal.tier.base"), baseStr, setBaseStr, parsedBase],
+                ["bull", t("journal.tier.bull"), bullStr, setBullStr, parsedBull],
+              ] as const
+            ).map(([key, label, value, setValue, parsed]) => (
+              <label key={key} className={key === "base" ? "is-base" : undefined}>
+                {label} ($)
+                {parsedPrice && parsed && (
+                  <em className="jf-pct-hint">{formatSignedPct(upsidePct(parsed, parsedPrice))}</em>
+                )}
+                <Input
+                  type="number"
+                  step="0.01"
+                  placeholder={t("journal.modal.optional")}
+                  value={value}
+                  onChange={(e) => setValue(e.target.value)}
+                />
+              </label>
+            ))}
           </div>
-          <div className="jf-grid-2 jf-horizon-row">
+          <div className="jf-grid-3 jf-horizon-row">
             <label>
               {t("journal.modal.targetHorizon")}
               <Select
@@ -342,10 +397,27 @@ export function JournalEntryModal({
               </Select>
             </label>
             <label>
+              {t("journal.modal.horizonUnit")}
+              <Select
+                size="md"
+                fullWidth
+                value={item.targetHorizonUnit}
+                onChange={(e) => onHorizonUnitChange(e.target.value as HorizonUnit)}
+              >
+                <option value="calendar_days">{t("journal.horizonUnit.calendar_days")}</option>
+                <option value="us_trading_days">{t("journal.horizonUnit.us_trading_days")}</option>
+              </Select>
+            </label>
+            <label>
               {t("journal.modal.targetDate")}
               <Input
                 type="date"
                 min={item.sessionDate || undefined}
+                placeholder={
+                  item.targetHorizonUnit === "us_trading_days" && item.targetHorizonDays
+                    ? t("journal.modal.autoTradingDate")
+                    : undefined
+                }
                 value={item.targetDate}
                 onChange={(e) => setItem({ ...item, targetDate: e.target.value, targetHorizonDays: null })}
               />
@@ -385,21 +457,13 @@ export function JournalEntryModal({
             />
           </label>
           <label>
-            {t("journal.modal.reviewNoteTags")}
-            <div className="jf-grid-2-tight">
-              <Input
-                maxLength={80}
-                placeholder={t("journal.modal.reviewNotePlaceholder")}
-                value={item.reviewNote}
-                onChange={(e) => setItem({ ...item, reviewNote: e.target.value })}
-              />
-              <Input
-                maxLength={120}
-                placeholder={t("journal.modal.tagsPlaceholder")}
-                value={tagsStr}
-                onChange={(e) => setTagsStr(e.target.value)}
-              />
-            </div>
+            {t("journal.modal.reviewNote")}
+            <Input
+              maxLength={80}
+              placeholder={t("journal.modal.reviewNotePlaceholder")}
+              value={item.reviewNote}
+              onChange={(e) => setItem({ ...item, reviewNote: e.target.value })}
+            />
           </label>
         </div>
 
@@ -474,29 +538,59 @@ export function JournalEntryModal({
 }
 
 export function JournalDayModal({
-  initial,
+  state,
   journal,
   notify,
 }: {
-  initial: JournalDay
+  state: JournalDayEditorState
   journal: JournalStore
   notify: (msg: string) => void
 }) {
   const { t } = useTranslation()
-  const [day, setDay] = useState<JournalDay>(initial)
+  const [day, setDay] = useState<JournalDay>(state.value)
   const [error, setError] = useState("")
   const close = () => {
     if (!journal.busy) journal.setDayEditor(null)
   }
 
   function addEvent() {
-    const next: SharedEvent = { category: "宏观", title: "", date: "", impact: "" }
+    const next: SharedEvent = {
+      id: "",
+      category: "宏观",
+      title: "",
+      date: "",
+      publishedDate: "",
+      impact: "",
+      sourceUrl: "",
+    }
     setDay((d) => ({ ...d, sharedEvents: [...d.sharedEvents, next] }))
   }
 
   function addMacro() {
     const next: MacroJudgment = { title: "", rationale: "", evidence: "mixed" }
     setDay((d) => ({ ...d, macroJudgments: [...d.macroJudgments, next] }))
+  }
+
+  function updateEvent(idx: number, patch: Partial<SharedEvent>) {
+    setDay((d) => ({
+      ...d,
+      sharedEvents: d.sharedEvents.map((x, i) => (i === idx ? { ...x, ...patch } : x)),
+    }))
+  }
+
+  function removeEvent(idx: number) {
+    setDay((d) => ({ ...d, sharedEvents: d.sharedEvents.filter((_, i) => i !== idx) }))
+  }
+
+  function updateMacro(idx: number, patch: Partial<MacroJudgment>) {
+    setDay((d) => ({
+      ...d,
+      macroJudgments: d.macroJudgments.map((x, i) => (i === idx ? { ...x, ...patch } : x)),
+    }))
+  }
+
+  function removeMacro(idx: number) {
+    setDay((d) => ({ ...d, macroJudgments: d.macroJudgments.filter((_, i) => i !== idx) }))
   }
 
   async function submit() {
@@ -509,6 +603,7 @@ export function JournalDayModal({
           (m) => m.title.trim().length > 0 && m.rationale.trim().length > 0,
         ),
       })
+      state.after?.(saved)
       journal.setDayEditor(null)
       notify(t("journal.modal.daySaved", { date: saved.sessionDate }))
     } catch (e) {
@@ -562,14 +657,7 @@ export function JournalDayModal({
                 size="md"
                 fullWidth
                 value={ev.category}
-                onChange={(e) =>
-                  setDay((d) => ({
-                    ...d,
-                    sharedEvents: d.sharedEvents.map((x, idx) =>
-                      idx === i ? { ...x, category: e.target.value } : x,
-                    ),
-                  }))
-                }
+                onChange={(e) => updateEvent(i, { category: e.target.value })}
               >
                 <option value="宏观">{t("journal.day.catMacro")}</option>
                 <option value="行业">{t("journal.day.catSector")}</option>
@@ -577,46 +665,19 @@ export function JournalDayModal({
               <Input
                 placeholder={t("journal.modal.eventTitle")}
                 value={ev.title}
-                onChange={(e) =>
-                  setDay((d) => ({
-                    ...d,
-                    sharedEvents: d.sharedEvents.map((x, idx) =>
-                      idx === i ? { ...x, title: e.target.value } : x,
-                    ),
-                  }))
-                }
+                onChange={(e) => updateEvent(i, { title: e.target.value })}
               />
-              <Input
-                type="date"
-                value={ev.date}
-                onChange={(e) =>
-                  setDay((d) => ({
-                    ...d,
-                    sharedEvents: d.sharedEvents.map((x, idx) =>
-                      idx === i ? { ...x, date: e.target.value } : x,
-                    ),
-                  }))
-                }
-              />
+              <Input type="date" value={ev.date} onChange={(e) => updateEvent(i, { date: e.target.value })} />
               <Input
                 placeholder={t("journal.modal.eventImpact")}
                 value={ev.impact}
-                onChange={(e) =>
-                  setDay((d) => ({
-                    ...d,
-                    sharedEvents: d.sharedEvents.map((x, idx) =>
-                      idx === i ? { ...x, impact: e.target.value } : x,
-                    ),
-                  }))
-                }
+                onChange={(e) => updateEvent(i, { impact: e.target.value })}
               />
               <button
                 type="button"
                 className="jf-del-icon"
                 aria-label={t("journal.modal.deleteEvent")}
-                onClick={() =>
-                  setDay((d) => ({ ...d, sharedEvents: d.sharedEvents.filter((_, idx) => idx !== i) }))
-                }
+                onClick={() => removeEvent(i)}
               >
                 <Trash2 size={14} />
               </button>
@@ -637,27 +698,13 @@ export function JournalDayModal({
                 <Input
                   placeholder={t("journal.modal.judgmentTitle")}
                   value={item.title}
-                  onChange={(e) =>
-                    setDay((d) => ({
-                      ...d,
-                      macroJudgments: d.macroJudgments.map((x, idx) =>
-                        idx === i ? { ...x, title: e.target.value } : x,
-                      ),
-                    }))
-                  }
+                  onChange={(e) => updateMacro(i, { title: e.target.value })}
                 />
                 <Select
                   size="md"
                   fullWidth
                   value={item.evidence}
-                  onChange={(e) =>
-                    setDay((d) => ({
-                      ...d,
-                      macroJudgments: d.macroJudgments.map((x, idx) =>
-                        idx === i ? { ...x, evidence: e.target.value as EvidenceStatus } : x,
-                      ),
-                    }))
-                  }
+                  onChange={(e) => updateMacro(i, { evidence: e.target.value as EvidenceStatus })}
                 >
                   {(Object.keys(evidenceLabel) as EvidenceStatus[]).map((k) => (
                     <option key={k} value={k}>
@@ -669,9 +716,7 @@ export function JournalDayModal({
                   type="button"
                   className="jf-del-icon"
                   aria-label={t("journal.modal.deleteJudgment")}
-                  onClick={() =>
-                    setDay((d) => ({ ...d, macroJudgments: d.macroJudgments.filter((_, idx) => idx !== i) }))
-                  }
+                  onClick={() => removeMacro(i)}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -680,14 +725,7 @@ export function JournalDayModal({
                 rows={2}
                 placeholder={t("journal.modal.judgmentRationale")}
                 value={item.rationale}
-                onChange={(e) =>
-                  setDay((d) => ({
-                    ...d,
-                    macroJudgments: d.macroJudgments.map((x, idx) =>
-                      idx === i ? { ...x, rationale: e.target.value } : x,
-                    ),
-                  }))
-                }
+                onChange={(e) => updateMacro(i, { rationale: e.target.value })}
               />
             </div>
           ))}

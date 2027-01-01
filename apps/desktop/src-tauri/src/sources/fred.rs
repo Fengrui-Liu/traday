@@ -1,6 +1,6 @@
 //! FRED (Federal Reserve Economic Data) keyless public CSV time series.
 use super::*;
-use chrono::{Months, NaiveDate};
+use chrono::NaiveDate;
 use rusqlite::params;
 
 const HOST: &str = "fred.stlouisfed.org";
@@ -86,7 +86,7 @@ const CATALOG: &[SeriesMeta] = &[
     },
 ];
 
-fn meta_for(id: &str) -> (&'static str, &'static str) {
+pub(crate) fn meta_for(id: &str) -> (&'static str, &'static str) {
     CATALOG
         .iter()
         .find(|m| m.id == id)
@@ -109,183 +109,7 @@ pub(crate) fn validate_series_id(raw: &str) -> Result<String> {
     Ok(id)
 }
 
-fn default_series() -> Vec<String> {
-    vec!["DGS10".into(), "DGS2".into(), "T10Y2Y".into()]
-}
-
-fn default_snapshot_series() -> Vec<String> {
-    vec![
-        "DGS10".into(),
-        "DGS2".into(),
-        "T10Y2Y".into(),
-        "FEDFUNDS".into(),
-        "BAMLH0A0HYM2".into(),
-        "UNRATE".into(),
-    ]
-}
-
-#[derive(Deserialize, JsonSchema, Default, Clone, Copy)]
-enum MacroRange {
-    #[serde(rename = "90d")]
-    Days90,
-    #[serde(rename = "1y")]
-    #[default]
-    Year1,
-    #[serde(rename = "3y")]
-    Years3,
-    #[serde(rename = "5y")]
-    Years5,
-    #[serde(rename = "10y")]
-    Years10,
-    #[serde(rename = "max")]
-    Max,
-}
-
-impl MacroRange {
-    fn since(self, today: NaiveDate) -> Option<NaiveDate> {
-        match self {
-            Self::Days90 => Some(today - chrono::Days::new(90)),
-            Self::Year1 => Some(today - Months::new(12)),
-            Self::Years3 => Some(today - Months::new(36)),
-            Self::Years5 => Some(today - Months::new(60)),
-            Self::Years10 => Some(today - Months::new(120)),
-            Self::Max => None,
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SeriesArgs {
-    #[serde(default = "default_series")]
-    #[schemars(length(min = 1, max = 6))]
-    series: Vec<String>,
-    #[serde(default)]
-    range: MacroRange,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SnapshotArgs {
-    #[serde(default = "default_snapshot_series")]
-    #[schemars(length(min = 1, max = 10))]
-    series: Vec<String>,
-}
-
-pub fn source() -> ConnectionSource {
-    ConnectionSource {
-        id: "fred".into(),
-        name: "FRED".into(),
-        kind: "fred",
-        external: true,
-        summary: "圣路易斯联储宏观序列 · 利率 / 利差 / 通胀 / 非农 / 流动性",
-        probe: json!({"name": "macro_snapshot", "arguments": {"series": ["DGS10", "T10Y2Y"]}}),
-        tools: vec![
-            SourceTool::new(
-                "macro_series",
-                "查询 1 到 6 条 FRED 官方宏观时间序列（如 DGS10、DGS2、T10Y2Y、FEDFUNDS、CPIAUCSL、PCEPILFE、PAYEMS、UNRATE、WALCL、M2SL、BAMLH0A0HYM2、VIXCLS），按日期对齐返回，缺测为 null。支持 90d、1y、3y、5y、10y、max 范围。",
-                SHARED,
-                json!({
-                    "asOf": "date",
-                    "rows": [{"date": "date", "DGS10": "number | null", "DGS2": "number | null", "T10Y2Y": "number | null"}],
-                    "series": [{"series_id": "string", "name": "string", "unit": "string", "latestDate": "date", "latestValue": "number"}]
-                }),
-                |ctx, args: SeriesArgs| {
-                    Box::pin(async move {
-                        let ids = dedup_ids(args.series, 6)?;
-                        let futs = ids
-                            .iter()
-                            .map(|id| {
-                                let sources = ctx.sources;
-                                let epoch = ctx.epoch;
-                                let id = id.clone();
-                                Box::pin(async move {
-                                    let obs = sync_series(sources, &id, epoch).await?;
-                                    Ok((id, obs))
-                                })
-                                    as crate::warehouse::transport::BoxFuture<
-                                        '_,
-                                        Result<(String, BTreeMap<String, f64>)>,
-                                    >
-                            })
-                            .collect();
-                        let data = crate::warehouse::transport::try_join_all(futs).await?;
-                        let cutoff = parse_cutoff(ctx.date)?;
-                        let since = args.range.since(cutoff);
-                        Ok(build_aligned(&data, since, cutoff))
-                    })
-                },
-            ),
-            SourceTool::new(
-                "macro_snapshot",
-                "获取一组 FRED 核心宏观指标的最新读数及较上一期变化（默认 DGS10、DGS2、T10Y2Y、FEDFUNDS、BAMLH0A0HYM2、UNRATE），适合宏观温度计或每日宏观判断。",
-                SHARED,
-                json!({
-                    "asOf": "date",
-                    "rows": [{"series_id": "string", "name": "string", "date": "date", "value": "number", "prev_date": "date | null", "prev_value": "number | null", "change": "number | null", "unit": "string"}]
-                }),
-                |ctx, args: SnapshotArgs| {
-                    Box::pin(async move {
-                        let ids = dedup_ids(args.series, 10)?;
-                        let cutoff = parse_cutoff(ctx.date)?;
-                        let futs = ids
-                            .iter()
-                            .map(|id| {
-                                let sources = ctx.sources;
-                                let epoch = ctx.epoch;
-                                let id = id.clone();
-                                Box::pin(async move {
-                                    let obs = sync_series(sources, &id, epoch).await?;
-                                    Ok((id, obs))
-                                })
-                                    as crate::warehouse::transport::BoxFuture<
-                                        '_,
-                                        Result<(String, BTreeMap<String, f64>)>,
-                                    >
-                            })
-                            .collect();
-                        let fetched = crate::warehouse::transport::try_join_all(futs).await?;
-                        let cutoff_s = cutoff.to_string();
-                        let mut rows = Vec::with_capacity(fetched.len());
-                        let mut as_of = String::new();
-                        for (id, obs) in &fetched {
-                            let filtered: Vec<(&String, &f64)> = obs
-                                .iter()
-                                .filter(|(d, _)| d.as_str() <= cutoff_s.as_str())
-                                .collect();
-                            let Some(&(date, value)) = filtered.last() else {
-                                continue;
-                            };
-                            if date.as_str() > as_of.as_str() {
-                                as_of = date.clone();
-                            }
-                            let prev = filtered.len().checked_sub(2).map(|i| filtered[i]);
-                            let (name, unit) = meta_for(id);
-                            let round = |v: f64| (v * 10_000.0).round() / 10_000.0;
-                            let change = prev.map(|(_, pv)| round(*value - *pv));
-                            rows.push(json!({
-                                "series_id": id,
-                                "name": name,
-                                "date": date,
-                                "value": round(*value),
-                                "prev_date": prev.map(|(pd, _)| pd),
-                                "prev_value": prev.map(|(_, pv)| round(*pv)),
-                                "change": change,
-                                "unit": unit,
-                            }));
-                        }
-                        if rows.is_empty() {
-                            return Err("所选截止日前没有可用的 FRED 宏观数据".into());
-                        }
-                        Ok(json!({"asOf": as_of, "rows": rows}))
-                    })
-                },
-            ),
-        ],
-    }
-}
-
-fn dedup_ids(raw: Vec<String>, max: usize) -> Result<Vec<String>> {
+pub(crate) fn dedup_ids(raw: Vec<String>, max: usize) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
     for item in raw {
@@ -300,7 +124,7 @@ fn dedup_ids(raw: Vec<String>, max: usize) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-fn parse_cutoff(raw: &str) -> Result<NaiveDate> {
+pub(crate) fn parse_cutoff(raw: &str) -> Result<NaiveDate> {
     if raw.is_empty() {
         return Ok(Utc::now().date_naive());
     }
@@ -433,7 +257,7 @@ fn read_local(w: &crate::warehouse::Warehouse, series_id: &str) -> Result<BTreeM
     })
 }
 
-fn build_aligned(
+pub(crate) fn build_aligned(
     data: &[(String, BTreeMap<String, f64>)],
     since: Option<NaiveDate>,
     cutoff: NaiveDate,

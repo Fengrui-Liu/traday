@@ -1,5 +1,29 @@
-//! Local variant of OpenDashboards' source runner. The IPC route supplies
-//! the caller, the host owns open connections, and only descriptors leave it.
+//! Unified AI & OpenUI tool framework and catalog.
+//!
+//! All built-in static tool definitions live under `src/tools/`:
+//! - `tools::market` & `tools::indicators` — price history, comparison, technical/liquidity indicators
+//! - `tools::sec` — SEC EDGAR reports, filings list, XBRL company facts, Form 4 insiders
+//! - `tools::macro_data` — FRED macro series/snapshots, US Treasury, Finnhub fundamentals/calendar/ratings
+//! - `tools::financials` — structured company financials read & batch save
+//! - `tools::portfolio` — holdings, snapshots, EWMA risk, rebalance check, plan diff, sync, plan proposal
+//! - `tools::journal` — journal entries, provenance links, read/propose entry & daily review
+//! - `tools::context` — research methods & financial news context tools
+//! - `tools::sql` — local SQLite warehouse discovery & bounded read-only SQL
+//! - `tools::agent` — `traday_present`, `openui_create_script`, `request_connection`
+//!
+//! Dynamic user-configured HTTP feeds & MCP tools are synthesized at runtime by `sources::{feed, mcp}`,
+//! and dashboard CRUD tools come from the upstream manifest in `model::dashboards`.
+pub(crate) mod agent;
+pub(crate) mod context;
+pub(crate) mod financials;
+pub(crate) mod indicators;
+pub(crate) mod journal;
+pub(crate) mod macro_data;
+pub(crate) mod market;
+pub(crate) mod portfolio;
+pub(crate) mod sec;
+pub(crate) mod sql;
+
 use crate::{model::Result, sources::Sources};
 use schemars::{generate::SchemaSettings, JsonSchema};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -497,11 +521,43 @@ mod tests {
         let descriptors = sources.descriptors(Caller::Agent, 0).unwrap();
         let arr = descriptors.as_array().unwrap();
         assert!(!arr.is_empty());
+        let mut names = BTreeSet::new();
         for desc in arr {
             let name = desc["name"].as_str().unwrap_or("<unnamed>");
             assert!(
+                names.insert(name.to_owned()),
+                "duplicate source tool '{name}'"
+            );
+            assert!(
                 compile_validator(&desc["parameters"]).is_ok(),
                 "tool schema for '{name}' failed to compile with jsonschema"
+            );
+        }
+
+        // Also validate every static agent-only ToolSpec defined across `tools/*`.
+        let mut agent_specs = vec![
+            agent::traday_present_spec(false),
+            agent::request_connection_spec(false),
+            agent::openui_create_script_spec(),
+            context::propose_method_spec(),
+            context::read_research_methods_spec(),
+            context::read_news_spec(),
+            financials::save_company_financials_spec(),
+            portfolio::sync_portfolio_spec(),
+            portfolio::propose_portfolio_plan_spec(),
+        ];
+        agent_specs.extend(journal::agent_specs());
+        agent_specs.extend(crate::model::dashboards::definitions());
+        for spec in agent_specs {
+            assert!(
+                names.insert(spec.name.clone()),
+                "duplicate static tool '{}'",
+                spec.name
+            );
+            assert!(
+                compile_validator(&spec.parameters).is_ok(),
+                "agent tool schema for '{}' failed to compile with jsonschema",
+                spec.name
             );
         }
 

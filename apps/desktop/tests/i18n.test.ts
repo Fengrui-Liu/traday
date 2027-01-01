@@ -181,5 +181,49 @@ describe("bilingual i18n dictionary and locale switching", () => {
     expect(localizeIpcMessage("artifact.approval.fallback.mcp")).toBe("MCP 服务确认")
     expect(localizeIpcMessage(fileActionApprovalPayload)).toBe("文件操作 · Edit")
     expect(localizeIpcMessage("Allow reading ~/.config/traday")).toBe("Allow reading ~/.config/traday")
+
+    const strictPolicyPayload = JSON.stringify({
+      key: "error.portfolioStrictPolicyViolation",
+      params: {
+        violations: [
+          { key: "error.policyViolation.minCash", params: { actual: "10.00", min: "15.00" } },
+          {
+            key: "error.policyViolation.groupWeight",
+            params: {
+              label: "HK cap",
+              filterKey: "methods.clauses.filter.market",
+              filterValue: "HK",
+              actual: "35.00",
+              bound: "≤ 30.00%",
+            },
+          },
+          {
+            key: "error.policyViolation.groupMetadataMissing",
+            params: {
+              label: "ETF cap",
+              filterKey: "methods.clauses.filter.asset_class",
+              filterValue: "etf",
+              symbols: "QQQ",
+            },
+          },
+          {
+            key: "error.policyViolation.researchClaimMissing",
+            params: {
+              label: "Invalidation",
+              symbol: "0700.HK",
+              claimKind: "methods.clauses.claimKind.condition_invalidation",
+            },
+          },
+        ],
+      },
+    })
+    syncAppLocale("en")
+    expect(localizeIpcMessage(strictPolicyPayload)).toBe(
+      "Strict policy violation(s) cannot be waived: Target cash weight 10.00% is below minimum 15.00%; [HK cap] Market=HK weight 35.00% violates ≤ 30.00%; [ETF cap] cannot verify Asset Class=etf because Asset Class metadata is unavailable for: QQQ; [Invalidation] 0700.HK is missing required research claim (Invalidation Condition).",
+    )
+    syncAppLocale("zh-CN")
+    expect(localizeIpcMessage(strictPolicyPayload)).toBe(
+      "触发了严格限制策略，无法自动豁免或保存：目标现金仓位 10.00% 低于下限 15.00%；[HK cap] 市场=HK 合计仓位 35.00% 违反约束 ≤ 30.00%；[ETF cap] 无法校验 资产类别=etf，以下标的缺少资产类别属性：QQQ；[Invalidation] 0700.HK 缺少必备研究断言（证伪条件）。",
+    )
   })
 })

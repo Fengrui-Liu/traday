@@ -1,4 +1,8 @@
 use super::*;
+use crate::tools::{
+    market::{price_tools, Period, SingleStockArgs},
+    SHARED,
+};
 use chrono::{Days, NaiveDate};
 
 #[tokio::test]
@@ -7,7 +11,7 @@ async fn caller_and_network_permissions_are_enforced_in_the_registry() {
     let name = uuid::Uuid::new_v4().simple().to_string();
     s.session.get_mut().unwrap().registry = Arc::new(Registry::new(vec![
         yahoo_finance(price_tools()),
-        crate::sec::source(),
+        crate::tools::sec::source(),
         fixture(name.clone()),
     ]));
     assert_eq!(
@@ -307,7 +311,7 @@ async fn public_quotes_obey_scope() {
             .await
             .is_err())
     }
-    let symbol = SingleStock {
+    let symbol = SingleStockArgs {
         symbol: "brk-b".into(),
         days: Period::Count(60),
     }
@@ -434,13 +438,17 @@ async fn dynamic_comparison_and_per_connection_revocation() {
     assert_eq!(opened.catalog()["connections"][0]["id"], "sec");
     assert!(s.set_source(&db, 0, "yahoo".into(), Some(true)).is_err());
 
-    // Disabling Stooq as well removes both unified price tools completely.
+    // Disabling Stooq as well removes all three unified price tools completely
+    // (`price_history`, `market`, and `stock_indicators`).
     let no_prices = s.set_source(&db, 1, "stooq".into(), Some(false)).unwrap();
     assert_eq!(
         no_prices["tools"].as_array().unwrap().len(),
-        before_tools - 2
+        before_tools - 3
     );
     assert!(!no_prices["tools"].to_string().contains("\"price_history\""));
+    assert!(!no_prices["tools"]
+        .to_string()
+        .contains("\"stock_indicators\""));
     assert!(s
         .run(
             Caller::Agent,

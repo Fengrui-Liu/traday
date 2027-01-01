@@ -4,7 +4,7 @@
 
 If a public HTTPS endpoint already returns rows, try Connections → JSON table. If a trusted service exposes read-only Streamable HTTP tools, try MCP. A built-in source is useful when the app needs custom parsing, sync or provenance.
 
-For a new built-in source, follow [SEC EDGAR](../apps/desktop/src-tauri/src/sec.rs) and [the registry](../apps/desktop/src-tauri/src/sources.rs).
+For a new built-in source, follow [SEC EDGAR](../apps/desktop/src-tauri/src/sources/sec.rs) and [the registry](../apps/desktop/src-tauri/src/sources.rs).
 
 1. Define a stable source ID, a `ConnectionSource` and a typed input with `Deserialize` and `JsonSchema`. Reject unknown arguments. Choose the minimum set of callers. Reserve `SHARED` for tools usable by both a board and the assistant.
 2. Keep network access in Rust. Use `net.rs` for user-configured endpoints. Check the active epoch and public-data permission. Use the warehouse download gate for caching, quotas and backoff. Report missing values explicitly.

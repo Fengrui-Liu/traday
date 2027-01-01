@@ -4,7 +4,6 @@ use crate::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, OptionalExtension};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1144,7 +1143,7 @@ pub fn needs_translation(title: &str, summary: &str, target_locale: &str) -> boo
 
 pub async fn translate_stories(
     store: &Store,
-    translator: Option<crate::model::Translator>,
+    translator: Option<crate::translate::Translator>,
     input: NewsTranslateInput,
 ) -> Result<NewsTranslateOutput> {
     let locale = normalize_locale(&input.locale);
@@ -1215,7 +1214,7 @@ pub async fn translate_stories(
             let src = src_lang.to_owned();
             let dst = dst_lang.to_owned();
             let res = tokio::task::spawn_blocking(move || {
-                crate::macos_translate::translate_batch(&src, &dst, &batch_items)
+                crate::translate::macos::translate_batch(&src, &dst, &batch_items)
             })
             .await;
             match res {
@@ -1299,18 +1298,6 @@ pub async fn translate_stories(
 // AI Assistant News Context & read_news Tool
 // =========================================================================
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ReadNewsArgs {
-    #[serde(default)]
-    symbol: Option<String>,
-    #[serde(default)]
-    saved_only: bool,
-    #[serde(default)]
-    #[schemars(range(min = 1, max = 40))]
-    limit: Option<usize>,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct NewsContext {
@@ -1340,14 +1327,11 @@ impl NewsContext {
         if self.recent.is_empty() && self.saved.is_empty() && self.quoted.is_empty() {
             return vec![];
         }
-        vec![ToolSpec::agent::<ReadNewsArgs>(
-            "read_news",
-            "读取当前资讯流中已拉取或用户收藏的财经新闻标题、摘要、发布时间、来源和关联标的。可按 symbol 或 savedOnly 筛选，用于结合投资日记和研究方法解读催化事件。",
-        )]
+        vec![crate::tools::context::read_news_spec()]
     }
 
     pub fn read(&self, args: Value) -> Result<Value> {
-        let q: ReadNewsArgs = parse_validated(args)?;
+        let q: crate::tools::context::ReadNewsArgs = parse_validated(args)?;
         let sym = q
             .symbol
             .as_deref()

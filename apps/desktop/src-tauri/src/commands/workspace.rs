@@ -53,12 +53,22 @@ pub(crate) fn save_journal_day(
     state.save_journal_day(day)
 }
 #[tauri::command]
-pub(crate) fn save_journal_ticker(
+pub(crate) fn list_entity_links(
     state: State<store::Store>,
-    ticker: journal::JournalTicker,
-    remove: bool,
-) -> Result<Option<journal::JournalTicker>> {
-    state.save_journal_ticker(ticker, remove)
+    query: Option<links::EntityLinkQuery>,
+) -> Result<Vec<links::EntityLink>> {
+    state.list_entity_links(&query.unwrap_or_default())
+}
+#[tauri::command]
+pub(crate) fn create_entity_link(
+    state: State<store::Store>,
+    input: links::CreateEntityLinkInput,
+) -> Result<links::EntityLink> {
+    state.create_entity_link(input)
+}
+#[tauri::command]
+pub(crate) fn delete_entity_link(state: State<store::Store>, id: String) -> Result<bool> {
+    state.delete_entity_link(&id)
 }
 #[tauri::command]
 pub(crate) async fn journal_quotes(
@@ -107,12 +117,12 @@ pub(crate) async fn translate_news(
         match input.provider {
             Some(model::Provider::Http) => {
                 let endpoint = connections.select(&dir, input.http_id.as_deref())?;
-                Some(model::Translator {
+                Some(crate::translate::Translator {
                     provider: model::Provider::Http,
                     endpoint: Some(endpoint),
                 })
             }
-            Some(provider) => Some(model::Translator {
+            Some(provider) => Some(crate::translate::Translator {
                 provider,
                 endpoint: None,
             }),

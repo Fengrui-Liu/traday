@@ -5,86 +5,56 @@
 //! Host security boundary: Traday never stores brokerage credentials, cookies, or OAuth
 //! tokens. The user's local AI CLI reads balances/positions via its own authorized
 //! brokerage MCP/Connector and calls `sync_portfolio` with structured snapshot data.
+pub mod brokerages;
+mod plan;
+pub mod risk;
+
+pub use plan::{
+    build_portfolio_plan_proposal, portfolio_context_fingerprint, save_portfolio_plan,
+    PortfolioPlan, PortfolioPlanProposal,
+};
+pub(crate) use plan::{
+    evaluate_target_portfolio, query_plan_diff, validate_rebalance_current,
+    ProposePortfolioPlanArgs, PLAN_DIFF_COLUMNS,
+};
+#[cfg(test)]
+pub use plan::{list_portfolio_plans, PlanAllocation, PlanDiffRow, ScenarioBridge};
+
 use crate::{
-    methods::ConstraintMode,
     model::Result,
-    portfolio_risk::{
-        calculate_portfolio_risk, evaluate_constraints, PortfolioRiskReport, PositionWeight,
-        ANNUALIZATION_FACTOR, DECAY_FACTOR, MIN_OBSERVATIONS, REBALANCE_COLUMNS, RISK_COLUMNS,
+    tools::{
+        i18n_err,
+        portfolio::{QueryHoldingsArgs, QuerySnapshotsArgs},
+        Caller,
     },
-    tools::{i18n_err, Caller, ConnectionSource, SourceTool, ToolSpec, SHARED},
-    warehouse::Warehouse,
+    warehouse::{mapped::mapped_row, Warehouse},
 };
 use chrono::{NaiveDate, Utc};
+use risk::PositionWeight;
 use rusqlite::{params, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Public columns exposed by `portfolio_holdings` view (excludes internal `batch_id`).
-pub(crate) const PUBLIC_HOLDING_COLUMNS: &[&str] = &[
-    "account_key",
-    "position_key",
-    "broker",
-    "account_id",
-    "symbol",
-    "underlying",
-    "name",
-    "asset_class",
-    "market",
-    "currency",
-    "quantity",
-    "avg_cost",
-    "market_price",
-    "cost_basis",
-    "market_value",
-    "unrealized_pnl",
-    "unrealized_pnl_pct",
-    "day_pnl",
-    "weight_pct",
-    "expiry",
-    "strike",
-    "put_call",
-    "as_of",
-    "observed_at",
+/// Public columns exposed by `portfolio_plans` view.
+pub(crate) const PUBLIC_PLAN_COLUMNS: &[&str] = &[
+    "id",
+    "revision",
+    "account_scope",
+    "title",
+    "base_as_of",
+    "context_fingerprint",
+    "cash_target_weight_pct",
+    "allocations_json",
+    "rationale",
+    "risk_snapshot_json",
+    "policy_eval_json",
+    "status",
+    "created_at",
 ];
 
-/// Public columns exposed by `portfolio_cash` view (excludes internal `batch_id`).
-pub(crate) const PUBLIC_CASH_COLUMNS: &[&str] = &[
-    "account_key",
-    "currency",
-    "broker",
-    "account_id",
-    "amount",
-    "base_equivalent",
-    "as_of",
-    "observed_at",
-];
-
-/// Public columns exposed by `portfolio_snapshots` view (excludes internal `batch_id`).
-pub(crate) const PUBLIC_SNAPSHOT_COLUMNS: &[&str] = &[
-    "account_key",
-    "as_of",
-    "broker",
-    "account_id",
-    "account_name",
-    "account_type",
-    "base_currency",
-    "net_liquidation",
-    "total_cash",
-    "market_value",
-    "unrealized_pnl",
-    "realized_pnl",
-    "day_pnl",
-    "buying_power",
-    "positions_count",
-    "source_provider",
-    "notes",
-    "observed_at",
-];
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "lowercase")]
 pub enum Broker {
     Ibkr,
@@ -439,406 +409,7 @@ struct PortfolioBatchSnapshot {
     prior_cash: Vec<StoredCash>,
 }
 
-pub fn save_tool_definition() -> ToolSpec {
-    ToolSpec::agent::<SyncPortfolioInput>(
-        "sync_portfolio",
-        "将从用户券商 MCP 或 Connector 只读获取的真实账户净值、多币种现金和当前持仓（股票/ETF/期权/基金等）标准化写入 Traday 本地持仓仓（portfolio_holdings、portfolio_cash、portfolio_snapshots），自动与上次同步对比新增/清仓/调仓差异，并生成可一键撤销的同步回执。请务必只传入券商返回的真实持仓数据，绝不编造数字，也不传递密码、Cookie 或 Token；必须显式传入 positions 数组，若某账号当前全部清仓请显式传空数组 []，数量为 0 的已平仓行会被自动忽略。",
-    )
-}
-
-fn default_holdings_limit() -> usize {
-    200
-}
-fn default_snapshots_limit() -> usize {
-    90
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct QueryHoldingsArgs {
-    #[serde(default)]
-    broker: Option<Broker>,
-    #[serde(default)]
-    account_id: Option<String>,
-    #[serde(default)]
-    symbol: Option<String>,
-    #[serde(default)]
-    asset_class: Option<AssetClass>,
-    #[serde(default = "default_holdings_limit")]
-    #[schemars(range(min = 1, max = 500))]
-    limit: usize,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct QuerySnapshotsArgs {
-    #[serde(default)]
-    broker: Option<Broker>,
-    #[serde(default)]
-    account_id: Option<String>,
-    #[serde(default = "default_snapshots_limit")]
-    #[schemars(range(min = 1, max = 365))]
-    limit: usize,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PortfolioRiskArgs {
-    #[serde(default)]
-    broker: Option<Broker>,
-    #[serde(default)]
-    account_id: Option<String>,
-    #[serde(default)]
-    #[schemars(length(max = 80))]
-    positions: Vec<PositionWeight>,
-    #[serde(default)]
-    #[schemars(length(max = 80))]
-    previous_positions: Vec<PositionWeight>,
-    #[serde(default)]
-    previous_volatility_pct: Option<f64>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TargetAllocationInput {
-    #[schemars(length(min = 1, max = 36))]
-    symbol: String,
-    #[schemars(range(min = 0.0, max = 100.0))]
-    target_weight_pct: f64,
-    #[serde(default)]
-    #[schemars(length(max = 600))]
-    rationale: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RebalanceCheckArgs {
-    #[serde(default)]
-    broker: Option<Broker>,
-    #[serde(default)]
-    account_id: Option<String>,
-    #[schemars(range(min = 0.0, max = 100.0))]
-    cash_target_weight_pct: f64,
-    #[schemars(length(max = 100))]
-    target_allocations: Vec<TargetAllocationInput>,
-    #[serde(default)]
-    constraints: Option<crate::methods::PortfolioConstraints>,
-}
-
-pub fn source() -> ConnectionSource {
-    ConnectionSource {
-        id: "portfolio".into(),
-        name: "持仓组合".into(),
-        kind: "portfolio",
-        external: true,
-        summary: "本地券商持仓仓 · 多账户持仓、多币种现金与历史净值快照",
-        probe: Value::Null,
-        tools: vec![
-            SourceTool::new(
-                "portfolio_holdings",
-                "读取本地已同步的券商最新持仓明细、账户净值汇总与多币种现金余额，支持按券商 broker、账号 accountId、标的 symbol 或资产类别 assetClass 筛选。",
-                SHARED,
-                json!({
-                    "asOf": "date",
-                    "accounts": [{
-                        "account_key": "string", "broker": "string", "account_id": "string",
-                        "account_name": "string", "base_currency": "string", "as_of": "date",
-                        "net_liquidation": "number | null", "total_cash": "number | null",
-                        "market_value": "number | null", "unrealized_pnl": "number | null",
-                        "day_pnl": "number | null", "positions_count": "integer"
-                    }],
-                    "cashBalances": [{
-                        "account_key": "string", "broker": "string", "currency": "string",
-                        "amount": "number", "base_equivalent": "number | null"
-                    }],
-                    "columns": ["string"],
-                    "rows": [{
-                        "account_key": "string", "broker": "string", "account_id": "string",
-                        "symbol": "string", "underlying": "string", "name": "string",
-                        "asset_class": "string", "market": "string", "currency": "string",
-                        "quantity": "number", "avg_cost": "number | null",
-                        "market_price": "number | null", "cost_basis": "number | null",
-                        "market_value": "number | null", "unrealized_pnl": "number | null",
-                        "unrealized_pnl_pct": "number | null", "day_pnl": "number | null",
-                        "weight_pct": "number | null", "expiry": "string | null",
-                        "strike": "number | null", "put_call": "string | null",
-                        "as_of": "date"
-                    }],
-                    "truncated": false
-                }),
-                |ctx, args: QueryHoldingsArgs| {
-                    Box::pin(async move {
-                        query_holdings(&ctx.sources.warehouse, args, ctx.caller)
-                    })
-                },
-            ),
-            SourceTool::new(
-                "portfolio_snapshots",
-                "读取本地已同步的账户历史净值、现金与浮盈快照曲线（按日期升序排列），支持按 broker、accountId 筛选，适用于组合净值走势图与仓位变化复盘。",
-                SHARED,
-                json!({
-                    "asOf": "date",
-                    "columns": ["string"],
-                    "rows": [{
-                        "account_key": "string", "as_of": "date", "broker": "string",
-                        "account_id": "string", "account_name": "string", "account_type": "string",
-                        "base_currency": "string", "net_liquidation": "number | null",
-                        "total_cash": "number | null", "market_value": "number | null",
-                        "unrealized_pnl": "number | null", "realized_pnl": "number | null",
-                        "day_pnl": "number | null", "buying_power": "number | null",
-                        "positions_count": "integer"
-                    }],
-                    "truncated": false
-                }),
-                |ctx, args: QuerySnapshotsArgs| {
-                    Box::pin(async move {
-                        query_snapshots(&ctx.sources.warehouse, args, ctx.caller)
-                    })
-                },
-            ),
-            SourceTool::new(
-                "portfolio_risk",
-                "基于 EWMA 对数收益协方差矩阵（λ=0.94，至少 120 个共同交易日且 80% 仓位覆盖）计算当前持仓（或传入 positions）的组合年化波动率、单股边际风险贡献占比、两两相关性，并支持对照 previousPositions 拆解市场效应与调仓效应。数据不足时诚实返回 insufficient_data 与缺口说明，绝不编造数字。",
-                SHARED,
-                json!({
-                    "asOf": "date",
-                    "status": "available | insufficient_data",
-                    "annualizedVolatilityPct": "number | null",
-                    "observationCount": "integer",
-                    "coveragePct": "number",
-                    "dominantSymbol": "string | null",
-                    "changePctPoint": "number | null",
-                    "marketEffectPctPoint": "number | null",
-                    "allocationEffectPctPoint": "number | null",
-                    "correlations": [{"left": "string", "right": "string", "correlation": "number", "observations": "integer"}],
-                    "issues": ["string"],
-                    "columns": RISK_COLUMNS,
-                    "rows": [{
-                        "symbol": "string", "weight_pct": "number",
-                        "annualized_contribution_pct": "number", "share_pct": "number",
-                        "share_change_pct_point": "number | null"
-                    }],
-                    "truncated": false
-                }),
-                |ctx, args: PortfolioRiskArgs| {
-                    Box::pin(async move {
-                        let positions = if !args.positions.is_empty() {
-                            args.positions
-                        } else {
-                            let current = current_position_weights(
-                                &ctx.sources.warehouse,
-                                args.broker,
-                                args.account_id.as_deref(),
-                            )?;
-                            if !current.unweighted_symbols.is_empty()
-                                || !current.unsupported_option_symbols.is_empty()
-                            {
-                                let risky_weight_pct = round2(
-                                    current
-                                        .weights
-                                        .iter()
-                                        .map(|p| p.weight_pct.abs())
-                                        .sum::<f64>(),
-                                );
-                                let mut issues = Vec::new();
-                                if !current.unweighted_symbols.is_empty() {
-                                    issues.push(format!(
-                                        "Portfolio weights are unavailable for active holding(s): {} (for example, multi-currency accounts without a common base NAV or missing market value). Filter by broker/accountId or pass explicit positions.",
-                                        current.unweighted_symbols.join(", ")
-                                    ));
-                                }
-                                if !current.unsupported_option_symbols.is_empty() {
-                                    issues.push(format!(
-                                        "Option position(s) are not supported by linear EWMA equity covariance: {}. Filter to an equity-only account or pass explicit positions.",
-                                        current.unsupported_option_symbols.join(", ")
-                                    ));
-                                }
-                                let report = PortfolioRiskReport {
-                                    as_of_date: current
-                                        .latest_as_of
-                                        .unwrap_or_else(|| Utc::now().date_naive().to_string()),
-                                    status: "insufficient_data",
-                                    model: "EWMA_LOG_RETURN",
-                                    decay_factor: DECAY_FACTOR,
-                                    annualization_factor: ANNUALIZATION_FACTOR,
-                                    minimum_observations: MIN_OBSERVATIONS,
-                                    risky_weight_pct,
-                                    coverage_pct: 0.0,
-                                    issues,
-                                    ..Default::default()
-                                };
-                                return Ok(report.into_tool_value());
-                            }
-                            current.weights
-                        };
-                        let prev = (!args.previous_positions.is_empty())
-                            .then_some(args.previous_positions.as_slice());
-                        let (closes, as_of) = load_risk_closes(
-                            ctx.sources,
-                            ctx.epoch,
-                            positions
-                                .iter()
-                                .chain(prev.into_iter().flatten())
-                                .map(|p| p.symbol.clone()),
-                        )
-                        .await;
-                        let report = calculate_portfolio_risk(
-                            &as_of,
-                            &positions,
-                            &closes,
-                            prev,
-                            args.previous_volatility_pct,
-                        );
-                        Ok(report.into_tool_value())
-                    })
-                },
-            ),
-            SourceTool::new(
-                "portfolio_rebalance_check",
-                "对照当前已同步持仓与用户投资画像中的结构化组合约束（最小/最大单股权重、持仓数、新建/调整数、单边换手上限、单股变化上限），评估目标配置方案（股票目标权重 + 现金目标权重 = 100%）的合规性、调仓明细，并对比调仓前后的 EWMA 组合年化波动率。严格限制（strict）下超限必须返回 passed=false 且不可自行豁免。",
-                SHARED,
-                json!({
-                    "asOf": "date",
-                    "mode": "none | guidance | strict",
-                    "passed": "boolean",
-                    "metrics": {
-                        "holdings": "integer", "newPositions": "integer",
-                        "adjustedPositions": "integer", "oneWayTurnoverPct": "number",
-                        "largestWeightChangePctPoints": "number", "cashTargetWeightPct": "number"
-                    },
-                    "violations": ["string"],
-                    "currentVolatilityPct": "number | null",
-                    "proposedVolatilityPct": "number | null",
-                    "volatilityDeltaPp": "number | null",
-                    "riskIssues": ["string"],
-                    "columns": REBALANCE_COLUMNS,
-                    "rows": [{
-                        "symbol": "string", "current_weight_pct": "number",
-                        "target_weight_pct": "number", "weight_delta_pp": "number",
-                        "action": "string", "rationale": "string"
-                    }],
-                    "truncated": false
-                }),
-                |ctx, args: RebalanceCheckArgs| {
-                    Box::pin(async move {
-                        let current = current_position_weights(
-                            &ctx.sources.warehouse,
-                            args.broker,
-                            args.account_id.as_deref(),
-                        )?;
-                        if !current.unsupported_option_symbols.is_empty() {
-                            return Err(i18n_err(
-                                "error.portfolioUnsupportedOptionPositions",
-                                json!({"symbols": current.unsupported_option_symbols.join(", ")}),
-                            ));
-                        }
-                        if !current.unweighted_symbols.is_empty() {
-                            return Err(i18n_err(
-                                "error.portfolioWeightsUnavailable",
-                                json!({"symbols": current.unweighted_symbols.join(", ")}),
-                            ));
-                        }
-                        let saved_constraints = if let Some(store) = ctx.sources.store.as_ref() {
-                            store.profile_constraints()?
-                        } else {
-                            None
-                        };
-                        let saved_strict = saved_constraints
-                            .as_ref()
-                            .filter(|c| c.mode == ConstraintMode::Strict);
-                        let (constraints, had_override) = match args.constraints {
-                            Some(override_c) => {
-                                override_c.validate()?;
-                                (override_c, true)
-                            }
-                            None => (saved_constraints.clone().unwrap_or_default(), false),
-                        };
-                        let targets: Vec<(String, f64, String)> = args
-                            .target_allocations
-                            .into_iter()
-                            .map(|t| (t.symbol, t.target_weight_pct, t.rationale))
-                            .collect();
-                        let mut eval = evaluate_constraints(
-                            &constraints,
-                            &current.weights,
-                            &targets,
-                            args.cash_target_weight_pct,
-                        )?;
-                        // Saved enabled strict profile constraints can never be waived or loosened by tool arguments.
-                        let enforced_strict = if had_override {
-                            if let Some(strict_policy) = saved_strict {
-                                let strict_eval = evaluate_constraints(
-                                    strict_policy,
-                                    &current.weights,
-                                    &targets,
-                                    args.cash_target_weight_pct,
-                                )?;
-                                eval.mode = ConstraintMode::Strict;
-                                eval.passed = eval.passed && strict_eval.passed;
-                                let mut merged = strict_eval.violations;
-                                for v in eval.violations {
-                                    if !merged.contains(&v) {
-                                        merged.push(v);
-                                    }
-                                }
-                                eval.violations = merged;
-                                Some(strict_policy)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        let proposed_weights: Vec<PositionWeight> = eval
-                            .rows
-                            .iter()
-                            .filter(|r| r.target_weight_pct > 0.0)
-                            .map(|r| PositionWeight {
-                                symbol: r.symbol.clone(),
-                                weight_pct: r.target_weight_pct,
-                            })
-                            .collect();
-                        let (closes, as_of) = load_risk_closes(
-                            ctx.sources,
-                            ctx.epoch,
-                            eval.rows.iter().map(|r| r.symbol.clone()),
-                        )
-                        .await;
-                        let proposed_risk = calculate_portfolio_risk(
-                            &as_of,
-                            &proposed_weights,
-                            &closes,
-                            (!current.weights.is_empty()).then_some(current.weights.as_slice()),
-                            None,
-                        );
-                        let mut out = json!({
-                            "asOf": as_of,
-                            "mode": eval.mode,
-                            "passed": eval.passed,
-                            "constraints": constraints,
-                            "metrics": eval.metrics,
-                            "violations": eval.violations,
-                            "currentVolatilityPct": proposed_risk.previous_annualized_volatility_pct,
-                            "proposedVolatilityPct": proposed_risk.annualized_volatility_pct,
-                            "volatilityDeltaPp": proposed_risk.allocation_effect_pct_point,
-                            "riskStatus": proposed_risk.status,
-                            "riskIssues": proposed_risk.issues,
-                            "columns": REBALANCE_COLUMNS,
-                            "rows": eval.rows,
-                            "truncated": false
-                        });
-                        if let Some(strict_policy) = enforced_strict {
-                            out["savedStrictConstraints"] = json!(strict_policy);
-                        }
-                        Ok(out)
-                    })
-                },
-            ),
-        ],
-    }
-}
-
-async fn load_risk_closes(
+pub(crate) async fn load_risk_closes(
     sources: &crate::sources::Sources,
     epoch: u64,
     symbols: impl IntoIterator<Item = String>,
@@ -872,129 +443,135 @@ fn holdings_summary(
     broker: Option<Broker>,
     account_id: Option<&str>,
 ) -> Result<Vec<crate::journal::JournalHolding>> {
+    warehouse.with(|db| holdings_summary_with_conn(db, broker, account_id))
+}
+
+fn holdings_summary_with_conn(
+    db: &rusqlite::Connection,
+    broker: Option<Broker>,
+    account_id: Option<&str>,
+) -> rusqlite::Result<Vec<crate::journal::JournalHolding>> {
     let broker_filter = broker.map(enum_str);
     let account_filter = trim_opt(account_id).map(str::to_owned);
-    warehouse.with(|db| {
-        let mut stmt = db.prepare(&format!(
-            "SELECT {HOLDING_COLS}
-             FROM _portfolio_holdings
-             WHERE asset_class != 'option'
-               AND (?1 IS NULL OR broker = ?1)
-               AND (?2 IS NULL OR account_id = ?2)
-             ORDER BY symbol ASC, account_key ASC"
-        ))?;
-        let holdings: Vec<StoredHolding> = stmt
-            .query_map(params![broker_filter, account_filter], holding_from_row)?
-            .collect::<rusqlite::Result<_>>()?;
-        if holdings.is_empty() {
-            return Ok(Vec::new());
-        }
+    let mut stmt = db.prepare(&format!(
+        "SELECT {HOLDING_COLS}
+         FROM _portfolio_holdings
+         WHERE asset_class != 'option'
+           AND (?1 IS NULL OR broker = ?1)
+           AND (?2 IS NULL OR account_id = ?2)
+         ORDER BY symbol ASC, account_key ASC"
+    ))?;
+    let holdings: Vec<StoredHolding> = stmt
+        .query_map(params![broker_filter, account_filter], holding_from_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    if holdings.is_empty() {
+        return Ok(Vec::new());
+    }
 
-        // Gather latest NAV per matching account (for multi-account weight aggregation).
-        let mut s_stmt = db.prepare(
-            "SELECT account_key, base_currency, net_liquidation
-             FROM (
-               SELECT account_key, base_currency, net_liquidation,
-                      ROW_NUMBER() OVER (PARTITION BY account_key ORDER BY as_of DESC, observed_at DESC) AS rn
-               FROM _portfolio_snapshots
-               WHERE (?1 IS NULL OR broker = ?1)
-                 AND (?2 IS NULL OR account_id = ?2)
-             ) WHERE rn = 1",
-        )?;
-        let acct_navs: Vec<(String, String, Option<f64>)> = s_stmt
-            .query_map(params![broker_filter, account_filter], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let single_currency_total_nav: Option<(String, f64)> = acct_navs
-            .first()
-            .filter(|(_, first_cur, _)| {
-                acct_navs
-                    .iter()
-                    .all(|(_, c, nav)| c == first_cur && nav.is_some_and(|v| v > 0.0))
-            })
-            .map(|(_, first_cur, _)| {
-                (
-                    first_cur.clone(),
-                    acct_navs.iter().filter_map(|(_, _, nav)| *nav).sum(),
-                )
-            });
+    // Gather latest NAV per matching account (for multi-account weight aggregation).
+    let mut s_stmt = db.prepare(
+        "SELECT account_key, base_currency, net_liquidation
+         FROM (
+           SELECT account_key, base_currency, net_liquidation,
+                  ROW_NUMBER() OVER (PARTITION BY account_key ORDER BY as_of DESC, observed_at DESC) AS rn
+           FROM _portfolio_snapshots
+           WHERE (?1 IS NULL OR broker = ?1)
+             AND (?2 IS NULL OR account_id = ?2)
+         ) WHERE rn = 1",
+    )?;
+    let acct_navs: Vec<(String, String, Option<f64>)> = s_stmt
+        .query_map(params![broker_filter, account_filter], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let single_currency_total_nav: Option<(String, f64)> = acct_navs
+        .first()
+        .filter(|(_, first_cur, _)| {
+            acct_navs
+                .iter()
+                .all(|(_, c, nav)| c == first_cur && nav.is_some_and(|v| v > 0.0))
+        })
+        .map(|(_, first_cur, _)| {
+            (
+                first_cur.clone(),
+                acct_navs.iter().filter_map(|(_, _, nav)| *nav).sum(),
+            )
+        });
 
-        let mut by_sym: BTreeMap<String, Vec<StoredHolding>> = BTreeMap::new();
-        for h in holdings {
-            by_sym.entry(h.symbol.clone()).or_default().push(h);
-        }
+    let mut by_sym: BTreeMap<String, Vec<StoredHolding>> = BTreeMap::new();
+    for h in holdings {
+        by_sym.entry(h.symbol.clone()).or_default().push(h);
+    }
 
-        let nav_weight = |cur: &str, mv: Option<f64>| -> Option<f64> {
-            match (&single_currency_total_nav, mv) {
-                (Some((nav_cur, total_nav)), Some(m)) if nav_cur == cur && *total_nav > 0.0 => {
-                    Some(round2((m / total_nav) * 100.0))
-                }
-                _ => None,
+    let nav_weight = |cur: &str, mv: Option<f64>| -> Option<f64> {
+        match (&single_currency_total_nav, mv) {
+            (Some((nav_cur, total_nav)), Some(m)) if nav_cur == cur && *total_nav > 0.0 => {
+                Some(round2((m / total_nav) * 100.0))
             }
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity(by_sym.len());
+    for (symbol, rows) in by_sym {
+        let accounts: BTreeSet<&str> = rows.iter().map(|r| r.account_key.as_str()).collect();
+        let brokers: BTreeSet<&str> = rows.iter().map(|r| r.broker.as_str()).collect();
+        let broker = brokers.into_iter().collect::<Vec<_>>().join("+");
+        let quantity: f64 = rows.iter().map(|r| r.quantity).sum();
+        let as_of = rows
+            .iter()
+            .map(|r| r.as_of.as_str())
+            .max()
+            .unwrap_or("")
+            .to_owned();
+        let first_cur = rows[0].currency.clone();
+        let same_cur = rows.iter().all(|r| r.currency == first_cur);
+
+        let (market_value, unrealized_pnl, unrealized_pnl_pct, weight_pct) = if rows.len() == 1 {
+            let r = &rows[0];
+            let w = if acct_navs.len() <= 1 {
+                r.weight_pct
+            } else {
+                nav_weight(&r.currency, r.market_value)
+            };
+            (r.market_value, r.unrealized_pnl, r.unrealized_pnl_pct, w)
+        } else if same_cur {
+            let mv = sum_if_complete(&rows, |r| r.market_value);
+            let pnl = sum_if_complete(&rows, |r| r.unrealized_pnl);
+            let cb = sum_if_complete(&rows, |r| r.cost_basis);
+            let pnl_pct = match (pnl, cb) {
+                (Some(p), Some(c)) if c.abs() > 1e-6 => Some(round2((p / c.abs()) * 100.0)),
+                _ => None,
+            };
+            (mv, pnl, pnl_pct, nav_weight(&first_cur, mv))
+        } else {
+            (None, None, None, None)
         };
 
-        let mut out = Vec::with_capacity(by_sym.len());
-        for (symbol, rows) in by_sym {
-            let accounts: BTreeSet<&str> = rows.iter().map(|r| r.account_key.as_str()).collect();
-            let brokers: BTreeSet<&str> = rows.iter().map(|r| r.broker.as_str()).collect();
-            let broker = brokers.into_iter().collect::<Vec<_>>().join("+");
-            let quantity: f64 = rows.iter().map(|r| r.quantity).sum();
-            let as_of = rows
-                .iter()
-                .map(|r| r.as_of.as_str())
-                .max()
-                .unwrap_or("")
-                .to_owned();
-            let first_cur = rows[0].currency.clone();
-            let same_cur = rows.iter().all(|r| r.currency == first_cur);
-
-            let (market_value, unrealized_pnl, unrealized_pnl_pct, weight_pct) = if rows.len() == 1 {
-                let r = &rows[0];
-                let w = if acct_navs.len() <= 1 {
-                    r.weight_pct
-                } else {
-                    nav_weight(&r.currency, r.market_value)
-                };
-                (r.market_value, r.unrealized_pnl, r.unrealized_pnl_pct, w)
-            } else if same_cur {
-                let mv = sum_if_complete(&rows, |r| r.market_value);
-                let pnl = sum_if_complete(&rows, |r| r.unrealized_pnl);
-                let cb = sum_if_complete(&rows, |r| r.cost_basis);
-                let pnl_pct = match (pnl, cb) {
-                    (Some(p), Some(c)) if c.abs() > 1e-6 => Some(round2((p / c.abs()) * 100.0)),
-                    _ => None,
-                };
-                (mv, pnl, pnl_pct, nav_weight(&first_cur, mv))
-            } else {
-                (None, None, None, None)
-            };
-
-            out.push(crate::journal::JournalHolding {
-                symbol,
-                broker,
-                account_count: accounts.len() as u32,
-                quantity,
-                currency: if same_cur { first_cur } else { "MULTI".into() },
-                market_value,
-                weight_pct,
-                unrealized_pnl,
-                unrealized_pnl_pct,
-                as_of,
-            });
-        }
-        Ok(out)
-    })
+        out.push(crate::journal::JournalHolding {
+            symbol,
+            broker,
+            account_count: accounts.len() as u32,
+            quantity,
+            currency: if same_cur { first_cur } else { "MULTI".into() },
+            market_value,
+            weight_pct,
+            unrealized_pnl,
+            unrealized_pnl_pct,
+            as_of,
+        });
+    }
+    Ok(out)
 }
 
-struct CurrentWeights {
-    weights: Vec<PositionWeight>,
-    unweighted_symbols: Vec<String>,
-    unsupported_option_symbols: Vec<String>,
-    latest_as_of: Option<String>,
+pub(crate) struct CurrentWeights {
+    pub(crate) weights: Vec<PositionWeight>,
+    pub(crate) unweighted_symbols: Vec<String>,
+    pub(crate) unsupported_option_symbols: Vec<String>,
+    pub(crate) latest_as_of: Option<String>,
 }
 
-fn current_position_weights(
+pub(crate) fn current_position_weights(
     warehouse: &Warehouse,
     broker: Option<Broker>,
     account_id: Option<&str>,
@@ -1060,13 +637,9 @@ fn current_position_weights(
     })
 }
 
-const HOLDING_COLS: &str = "account_key, position_key, broker, account_id, symbol, underlying, name, asset_class, market, currency, quantity, avg_cost, market_price, cost_basis, market_value, unrealized_pnl, unrealized_pnl_pct, day_pnl, weight_pct, expiry, strike, put_call, as_of, batch_id, observed_at";
-const SNAPSHOT_COLS: &str = "account_key, as_of, broker, account_id, account_name, account_type, base_currency, net_liquidation, total_cash, market_value, unrealized_pnl, realized_pnl, day_pnl, buying_power, positions_count, source_provider, notes, batch_id, observed_at";
-const CASH_COLS: &str = "account_key, currency, broker, account_id, amount, base_equivalent, as_of, batch_id, observed_at";
-
 const QTY_EPSILON: f64 = 1e-9;
 
-fn round2(v: f64) -> f64 {
+pub(crate) fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
@@ -1727,7 +1300,11 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
 
 const AGENT_ROW_BYTE_BUDGET: usize = 44 * 1024;
 
-fn query_holdings(warehouse: &Warehouse, args: QueryHoldingsArgs, caller: Caller) -> Result<Value> {
+pub(crate) fn query_holdings(
+    warehouse: &Warehouse,
+    args: QueryHoldingsArgs,
+    caller: Caller,
+) -> Result<Value> {
     let broker_filter = args.broker.map(enum_str);
     let account_filter = trim_opt(args.account_id.as_deref()).map(str::to_owned);
     let symbol_filter = trim_opt(args.symbol.as_deref()).map(str::to_ascii_uppercase);
@@ -1823,7 +1400,7 @@ fn query_holdings(warehouse: &Warehouse, args: QueryHoldingsArgs, caller: Caller
     })
 }
 
-fn query_snapshots(
+pub(crate) fn query_snapshots(
     warehouse: &Warehouse,
     args: QuerySnapshotsArgs,
     caller: Caller,
@@ -1877,73 +1454,88 @@ fn query_snapshots(
     })
 }
 
-fn snapshot_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSnapshot> {
-    Ok(StoredSnapshot {
-        account_key: r.get(0)?,
-        as_of: r.get(1)?,
-        broker: r.get(2)?,
-        account_id: r.get(3)?,
-        account_name: r.get(4)?,
-        account_type: r.get(5)?,
-        base_currency: r.get(6)?,
-        net_liquidation: r.get(7)?,
-        total_cash: r.get(8)?,
-        market_value: r.get(9)?,
-        unrealized_pnl: r.get(10)?,
-        realized_pnl: r.get(11)?,
-        day_pnl: r.get(12)?,
-        buying_power: r.get(13)?,
-        positions_count: r.get(14)?,
-        source_provider: r.get(15)?,
-        notes: r.get(16)?,
-        batch_id: r.get(17)?,
-        observed_at: r.get(18)?,
-    })
-}
+mapped_row!(
+    StoredSnapshot,
+    "_portfolio_snapshots",
+    PUBLIC_SNAPSHOT_COLUMNS,
+    SNAPSHOT_COLS,
+    snapshot_from_row,
+    upsert_snapshot,
+    [account_key, as_of],
+    {
+        account_key,
+        as_of,
+        broker,
+        account_id,
+        account_name,
+        account_type,
+        base_currency,
+        net_liquidation,
+        total_cash,
+        market_value,
+        unrealized_pnl,
+        realized_pnl,
+        day_pnl,
+        buying_power,
+        positions_count,
+        source_provider,
+        notes,
+    }
+);
 
-fn holding_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredHolding> {
-    Ok(StoredHolding {
-        account_key: r.get(0)?,
-        position_key: r.get(1)?,
-        broker: r.get(2)?,
-        account_id: r.get(3)?,
-        symbol: r.get(4)?,
-        underlying: r.get(5)?,
-        name: r.get(6)?,
-        asset_class: r.get(7)?,
-        market: r.get(8)?,
-        currency: r.get(9)?,
-        quantity: r.get(10)?,
-        avg_cost: r.get(11)?,
-        market_price: r.get(12)?,
-        cost_basis: r.get(13)?,
-        market_value: r.get(14)?,
-        unrealized_pnl: r.get(15)?,
-        unrealized_pnl_pct: r.get(16)?,
-        day_pnl: r.get(17)?,
-        weight_pct: r.get(18)?,
-        expiry: r.get(19)?,
-        strike: r.get(20)?,
-        put_call: r.get(21)?,
-        as_of: r.get(22)?,
-        batch_id: r.get(23)?,
-        observed_at: r.get(24)?,
-    })
-}
+mapped_row!(
+    StoredHolding,
+    "_portfolio_holdings",
+    PUBLIC_HOLDING_COLUMNS,
+    HOLDING_COLS,
+    holding_from_row,
+    insert_holding,
+    [],
+    {
+        account_key,
+        position_key,
+        broker,
+        account_id,
+        symbol,
+        underlying,
+        name,
+        asset_class,
+        market,
+        currency,
+        quantity,
+        avg_cost,
+        market_price,
+        cost_basis,
+        market_value,
+        unrealized_pnl,
+        unrealized_pnl_pct,
+        day_pnl,
+        weight_pct,
+        expiry,
+        strike,
+        put_call,
+        as_of,
+    }
+);
 
-fn cash_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredCash> {
-    Ok(StoredCash {
-        account_key: r.get(0)?,
-        currency: r.get(1)?,
-        broker: r.get(2)?,
-        account_id: r.get(3)?,
-        amount: r.get(4)?,
-        base_equivalent: r.get(5)?,
-        as_of: r.get(6)?,
-        batch_id: r.get(7)?,
-        observed_at: r.get(8)?,
-    })
-}
+mapped_row!(
+    StoredCash,
+    "_portfolio_cash",
+    PUBLIC_CASH_COLUMNS,
+    CASH_COLS,
+    cash_from_row,
+    insert_cash,
+    [],
+    {
+        account_key,
+        currency,
+        broker,
+        account_id,
+        amount,
+        base_equivalent,
+        as_of,
+    }
+);
 
 fn read_account_holdings(
     c: &rusqlite::Connection,
@@ -2021,1174 +1613,5 @@ fn replace_account_state(
     Ok(())
 }
 
-fn upsert_snapshot(c: &rusqlite::Connection, s: &StoredSnapshot) -> rusqlite::Result<()> {
-    c.execute(
-        &format!(
-            "INSERT INTO _portfolio_snapshots({SNAPSHOT_COLS})
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
-             ON CONFLICT(account_key, as_of) DO UPDATE SET
-               broker=excluded.broker, account_id=excluded.account_id, account_name=excluded.account_name,
-               account_type=excluded.account_type, base_currency=excluded.base_currency,
-               net_liquidation=excluded.net_liquidation, total_cash=excluded.total_cash,
-               market_value=excluded.market_value, unrealized_pnl=excluded.unrealized_pnl,
-               realized_pnl=excluded.realized_pnl, day_pnl=excluded.day_pnl,
-               buying_power=excluded.buying_power, positions_count=excluded.positions_count,
-               source_provider=excluded.source_provider, notes=excluded.notes,
-               batch_id=excluded.batch_id, observed_at=excluded.observed_at"
-        ),
-        params![
-            s.account_key,
-            s.as_of,
-            s.broker,
-            s.account_id,
-            s.account_name,
-            s.account_type,
-            s.base_currency,
-            s.net_liquidation,
-            s.total_cash,
-            s.market_value,
-            s.unrealized_pnl,
-            s.realized_pnl,
-            s.day_pnl,
-            s.buying_power,
-            s.positions_count,
-            s.source_provider,
-            s.notes,
-            s.batch_id,
-            s.observed_at,
-        ],
-    )?;
-    Ok(())
-}
-
-fn insert_holding(c: &rusqlite::Connection, h: &StoredHolding) -> rusqlite::Result<()> {
-    c.execute(
-        &format!(
-            "INSERT INTO _portfolio_holdings({HOLDING_COLS})
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"
-        ),
-        params![
-            h.account_key,
-            h.position_key,
-            h.broker,
-            h.account_id,
-            h.symbol,
-            h.underlying,
-            h.name,
-            h.asset_class,
-            h.market,
-            h.currency,
-            h.quantity,
-            h.avg_cost,
-            h.market_price,
-            h.cost_basis,
-            h.market_value,
-            h.unrealized_pnl,
-            h.unrealized_pnl_pct,
-            h.day_pnl,
-            h.weight_pct,
-            h.expiry,
-            h.strike,
-            h.put_call,
-            h.as_of,
-            h.batch_id,
-            h.observed_at,
-        ],
-    )?;
-    Ok(())
-}
-
-fn insert_cash(c: &rusqlite::Connection, cash: &StoredCash) -> rusqlite::Result<()> {
-    c.execute(
-        &format!("INSERT INTO _portfolio_cash({CASH_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"),
-        params![
-            cash.account_key,
-            cash.currency,
-            cash.broker,
-            cash.account_id,
-            cash.amount,
-            cash.base_equivalent,
-            cash.as_of,
-            cash.batch_id,
-            cash.observed_at,
-        ],
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{sources::Sources, tools::Caller};
-
-    fn query_all_holdings(
-        w: &Warehouse,
-        broker: Option<Broker>,
-        account_id: Option<&str>,
-    ) -> Value {
-        query_holdings(
-            w,
-            QueryHoldingsArgs {
-                broker,
-                account_id: account_id.map(str::to_owned),
-                symbol: None,
-                asset_class: None,
-                limit: 50,
-            },
-            Caller::Agent,
-        )
-        .unwrap()
-    }
-
-    fn sync_account(
-        w: &Warehouse,
-        broker: &str,
-        account_id: &str,
-        as_of: &str,
-        nav: f64,
-        cash: f64,
-        positions: Value,
-    ) -> Value {
-        sync_batch(
-            w,
-            json!({
-                "broker": broker,
-                "accountId": account_id,
-                "asOf": as_of,
-                "netLiquidation": nav,
-                "totalCash": cash,
-                "positions": positions,
-            }),
-            "codex",
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn sync_computes_derived_metrics_diffs_and_lifo_undo_atomically() {
-        let w = Warehouse::temporary();
-
-        // 1. Initial sync (strict enum schema, auto-derived cost/mv/pnl/weight, zero-qty skipped).
-        let first = sync_batch(
-            &w,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***1234",
-                "accountName": "IBKR Margin",
-                "accountType": "margin",
-                "baseCurrency": "USD",
-                "asOf": "2026-03-01",
-                "totalCash": 20000,
-                "positions": [
-                    {"symbol": "nvda", "name": "NVIDIA", "market": "US", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0},
-                    {"symbol": "SPY", "assetClass": "etf", "market": "US", "quantity": 50, "avgCost": 500.0, "marketPrice": 520.0},
-                    {"symbol": "CLOSED", "quantity": 0, "avgCost": 10.0, "marketPrice": 12.0}
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        assert_eq!(first["broker"], "ibkr");
-        assert_eq!(first["accountKey"], "ibkr:U***1234");
-        assert_eq!(first["isInitialSync"], true);
-        // Market value = 15000 + 26000 = 41000; NAV = 41000 + 20000 = 61000.
-        assert_eq!(first["summary"]["marketValue"], 41000.0);
-        assert_eq!(first["summary"]["netLiquidation"], 61000.0);
-        assert_eq!(first["summary"]["unrealizedPnl"], 4000.0);
-        assert_eq!(first["summary"]["positionsCount"], 2);
-        assert_eq!(first["diff"]["addedCount"], 2);
-        let batch1 = first["batchId"].as_str().unwrap().to_owned();
-
-        // 2. Second sync on next day: NVDA increased, SPY closed, HK stock & option added.
-        let second = sync_batch(
-            &w,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***1234",
-                "accountType": "margin",
-                "baseCurrency": "USD",
-                "asOf": "2026-03-02",
-                "netLiquidation": 68000,
-                "cashBalances": [
-                    {"currency": "USD", "amount": 12000, "baseEquivalent": 12000},
-                    {"currency": "HKD", "amount": 7800, "baseEquivalent": 1000}
-                ],
-                "positions": [
-                    {"symbol": "NVDA", "name": "NVIDIA", "market": "US", "quantity": 120, "avgCost": 125.0, "marketPrice": 160.0},
-                    {"symbol": "0700.HK", "name": "Tencent", "market": "HK", "currency": "HKD", "quantity": 100, "avgCost": 380.0, "marketPrice": 420.0},
-                    {
-                        "symbol": "NVDA 20260619 180 C",
-                        "underlying": "NVDA",
-                        "assetClass": "option",
-                        "market": "US",
-                        "quantity": 2,
-                        "costBasis": 1400.0,
-                        "marketValue": 1800.0,
-                        "expiry": "2026-06-19",
-                        "strike": 180.0,
-                        "putCall": "C"
-                    }
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        assert_eq!(second["isInitialSync"], false);
-        assert_eq!(second["summary"]["totalCash"], 13000.0);
-        assert_eq!(second["summary"]["netLiquidationDelta"], 7000.0);
-        assert_eq!(second["summary"]["totalCashDelta"], -7000.0);
-        assert_eq!(second["diff"]["addedCount"], 2); // 0700.HK + NVDA option
-        assert_eq!(second["diff"]["removedCount"], 1); // SPY
-        assert_eq!(second["diff"]["changedCount"], 1); // NVDA +20
-        assert_eq!(second["diff"]["changed"][0]["quantityDelta"], 20.0);
-        let hk_row = query_all_holdings(&w, Some(Broker::Ibkr), None)["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["symbol"] == "0700.HK")
-            .cloned()
-            .unwrap();
-        assert_eq!(hk_row["market"], "HK");
-        let batch2 = second["batchId"].as_str().unwrap().to_owned();
-
-        // Out-of-order undo of batch1 must fail closed.
-        assert!(undo_batch(&w, &batch1)
-            .unwrap_err()
-            .contains("portfolioBatchSuperseded"));
-
-        // Undo batch2 restores exact batch1 holdings, cash, and removes 2026-03-02 snapshot.
-        let undone2 = undo_batch(&w, &batch2).unwrap();
-        assert_eq!(undone2["undone"], true);
-        assert_eq!(undone2["restoredHoldings"], 2);
-        assert_eq!(undone2["restoredCash"], 1);
-        assert_eq!(undone2["restoredSnapshot"], false);
-
-        let after_undo2 = query_all_holdings(&w, Some(Broker::Ibkr), None);
-        assert_eq!(after_undo2["rows"].as_array().unwrap().len(), 2);
-        assert_eq!(after_undo2["cashBalances"][0]["amount"], 20000.0);
-
-        // Now batch1 can be undone cleanly, leaving the account empty.
-        assert_eq!(undo_batch(&w, &batch1).unwrap()["restoredHoldings"], 0);
-        assert!(undo_batch(&w, &batch1)
-            .unwrap_err()
-            .contains("portfolioBatchAlreadyUndone"));
-
-        let empty = query_snapshots(
-            &w,
-            QuerySnapshotsArgs {
-                broker: None,
-                account_id: None,
-                limit: 30,
-            },
-            Caller::Agent,
-        )
-        .unwrap();
-        assert!(empty["rows"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn rejects_invalid_inputs_and_option_mismatches() {
-        let w = Warehouse::temporary();
-        for bad in [
-            json!({"broker": "Interactive Brokers", "positions": []}),
-            json!({"broker": "ibkr", "positions": [{"symbol": "AAPL", "assetClass": "STK", "quantity": 10}]}),
-            json!({"broker": "ibkr", "positions": [{"symbol": "AAPL", "quantity": 10, "expiry": "2026-06-19"}]}),
-            json!({"broker": "ibkr", "baseCurrency": "US", "positions": []}),
-            json!({"broker": "ibkr", "baseCurrency": "123", "positions": []}),
-            json!({"broker": "ibkr", "positions": [{"symbol": "AAPL", "assetClass": "option", "quantity": 1, "strike": 0.0}]}),
-            json!({"broker": "ibkr", "notes": "x".repeat(601), "positions": []}),
-            json!({"broker": "ibkr", "accountId": "Bearer secret-token", "positions": []}),
-            // Omitting `positions` must be rejected rather than silently liquidating holdings.
-            json!({"broker": "ibkr", "totalCash": 50_000.0}),
-        ] {
-            assert!(sync_batch(&w, bad, "codex").is_err());
-        }
-        // Verify JSON Schema publishes strict enum + pattern + range constraints and requires `positions`.
-        let schema = save_tool_definition().parameters;
-        let text = schema.to_string();
-        assert!(text.contains("\"ibkr\"") && text.contains("\"other\""));
-        assert!(text.contains("exclusiveMinimum") && text.contains("^[A-Za-z]{3}$"));
-        let required = schema["required"].as_array().unwrap();
-        assert!(required.iter().any(|v| v == "broker"));
-        assert!(required.iter().any(|v| v == "positions"));
-
-        // Validation errors emit localized keys/payloads rather than raw language-specific text.
-        let bad_date = sync_batch(
-            &w,
-            json!({"broker": "ibkr", "asOf": "2026-02-30", "positions": []}),
-            "codex",
-        )
-        .unwrap_err();
-        let bad_date_json: Value = serde_json::from_str(&bad_date).unwrap();
-        assert_eq!(bad_date_json["key"], "error.portfolioInvalidDate");
-        assert_eq!(bad_date_json["params"]["field"], "asOf");
-        assert_eq!(bad_date_json["params"]["value"], "2026-02-30");
-
-        let bad_account = sync_batch(
-            &w,
-            json!({"broker": "ibkr", "accountId": "Bearer secret", "positions": []}),
-            "codex",
-        )
-        .unwrap_err();
-        assert_eq!(bad_account, "error.portfolioInvalidAccountId");
-    }
-
-    #[test]
-    fn multi_account_isolation_and_same_day_resync_undo() {
-        let w = Warehouse::temporary();
-        let a1_batch = sync_account(
-            &w,
-            "ibkr",
-            "U***1111",
-            "2026-03-15",
-            100_000.0,
-            20_000.0,
-            json!([{"symbol": "NVDA", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0}]),
-        )["batchId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        sync_account(
-            &w,
-            "ibkr",
-            "U***2222",
-            "2026-03-15",
-            50_000.0,
-            10_000.0,
-            json!([{"symbol": "AAPL", "quantity": 200, "avgCost": 190.0, "marketPrice": 200.0}]),
-        );
-
-        // Re-sync Account A on the same day with an extra position.
-        let a2 = sync_account(
-            &w,
-            "ibkr",
-            "U***1111",
-            "2026-03-15",
-            105_000.0,
-            15_000.0,
-            json!([
-                {"symbol": "NVDA", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0},
-                {"symbol": "GOOG", "quantity": 50, "avgCost": 170.0, "marketPrice": 180.0}
-            ]),
-        );
-        assert_eq!(a2["summary"]["netLiquidationDelta"], 5000.0);
-        assert_eq!(a2["diff"]["addedCount"], 1);
-        assert_eq!(a2["diff"]["unchangedCount"], 1);
-        let a2_batch = a2["batchId"].as_str().unwrap().to_owned();
-
-        // Syncing another broker later must not block Account A's LIFO undo.
-        sync_account(
-            &w,
-            "futu",
-            "HK-88",
-            "2026-03-16",
-            300_000.0,
-            100_000.0,
-            json!([{"symbol": "0700.HK", "market": "HK", "quantity": 500, "avgCost": 360.0, "marketPrice": 400.0}]),
-        );
-
-        let undone = undo_batch(&w, &a2_batch).unwrap();
-        assert_eq!(undone["restoredSnapshot"], true);
-        assert_eq!(undone["restoredHoldings"], 1);
-
-        let a_snaps = query_snapshots(
-            &w,
-            QuerySnapshotsArgs {
-                broker: Some(Broker::Ibkr),
-                account_id: Some("U***1111".into()),
-                limit: 10,
-            },
-            Caller::Agent,
-        )
-        .unwrap();
-        assert_eq!(a_snaps["rows"][0]["net_liquidation"], 100_000.0);
-        assert_eq!(
-            query_all_holdings(&w, Some(Broker::Ibkr), Some("U***2222"))["rows"][0]["symbol"],
-            "AAPL"
-        );
-        assert_eq!(undo_batch(&w, &a1_batch).unwrap()["restoredHoldings"], 0);
-    }
-
-    #[test]
-    fn short_positions_negative_margin_cash_and_full_liquidation() {
-        let w = Warehouse::temporary();
-        let synced = sync_batch(
-            &w,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***7777",
-                "accountType": "margin",
-                "baseCurrency": "USD",
-                "asOf": "2026-03-20T14:30:00Z",
-                "netLiquidation": 84_507.05,
-                "totalCash": -5492.95,
-                "notes": "x".repeat(600),
-                "positions": [
-                    {"symbol": "tsla", "assetClass": "equity", "market": "US", "quantity": -100, "avgCost": 250.0, "marketPrice": 225.0},
-                    {
-                        "symbol": "NVDA 20260619 120 P",
-                        "underlying": "nvda",
-                        "assetClass": "option",
-                        "market": "US",
-                        "quantity": -2,
-                        "costBasis": -1200.0,
-                        "marketValue": -800.0,
-                        "expiry": "2026-06-19",
-                        "strike": 120.0,
-                        "putCall": "P"
-                    }
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        assert_eq!(synced["broker"], "ibkr");
-        assert_eq!(synced["accountType"], "margin");
-        assert_eq!(synced["summary"]["totalCash"], -5492.95);
-
-        let holdings = query_all_holdings(&w, Some(Broker::Ibkr), Some("U***7777"));
-        let tsla = holdings["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["symbol"] == "TSLA")
-            .unwrap();
-        // Short 100 @ 250 -> now 225 => cost_basis=-25000, market_value=-22500, pnl=+2500 (+10%)
-        assert_eq!(tsla["cost_basis"], -25_000.0);
-        assert_eq!(tsla["market_value"], -22_500.0);
-        assert_eq!(tsla["unrealized_pnl"], 2500.0);
-        assert_eq!(tsla["unrealized_pnl_pct"], 10.0);
-
-        // Full liquidation (positions: []) removes all open positions and can be undone cleanly.
-        let liquidated = sync_account(
-            &w,
-            "ibkr",
-            "U***7777",
-            "2026-03-21",
-            90_000.0,
-            90_000.0,
-            json!([]),
-        );
-        assert_eq!(liquidated["summary"]["positionsCount"], 0);
-        assert_eq!(liquidated["diff"]["removedCount"], 2);
-        let liq_batch = liquidated["batchId"].as_str().unwrap();
-        assert_eq!(undo_batch(&w, liq_batch).unwrap()["restoredHoldings"], 2);
-    }
-
-    #[tokio::test]
-    async fn sources_tools_enforce_agent_byte_budget_and_serve_full_dashboard_and_snapshots() {
-        let s = Sources::default();
-        let positions: Vec<Value> = (0..250)
-            .map(|i| {
-                json!({
-                    "symbol": format!("SYM{i:03}"),
-                    "name": format!("Example Holdings Corporation #{i:03}"),
-                    "assetClass": "equity",
-                    "quantity": (i + 1) as f64 * 10.0,
-                    "avgCost": 50.0,
-                    "marketPrice": 55.0 + (i % 10) as f64
-                })
-            })
-            .collect();
-
-        let receipt = sync_batch(
-            &s.warehouse,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***BIG",
-                "asOf": "2026-03-25",
-                "totalCash": 100_000,
-                "positions": positions
-            }),
-            "codex",
-        )
-        .unwrap();
-        assert_eq!(receipt["summary"]["positionsCount"], 250);
-        assert!(receipt.to_string().len() < 32 * 1024);
-
-        // Agent caller gets byte-budget truncated rows; Dashboard gets all 250 rows intact.
-        let agent_out = s
-            .run(
-                Caller::Agent,
-                "portfolio_holdings",
-                json!({"connection": "portfolio", "limit": 500}),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(agent_out["truncated"], true);
-        assert!(agent_out.to_string().len() < 60 * 1024);
-        assert!(!agent_out["rows"].as_array().unwrap().is_empty());
-
-        let dash_out = s
-            .run(
-                Caller::Dashboard,
-                "portfolio_holdings",
-                json!({"connection": "portfolio", "limit": 500}),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(dash_out["truncated"], false);
-        assert_eq!(dash_out["rows"].as_array().unwrap().len(), 250);
-
-        let snapshots = s
-            .run(
-                Caller::Agent,
-                "portfolio_snapshots",
-                json!({"connection": "portfolio"}),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(snapshots["rows"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn sync_preserves_high_precision_fractional_quantities_and_diffs() {
-        let w = Warehouse::temporary();
-
-        let first = sync_batch(
-            &w,
-            json!({
-                "broker": "robinhood",
-                "accountId": "crypto-1",
-                "asOf": "2026-03-10",
-                "positions": [
-                    {
-                        "symbol": "BTC",
-                        "name": "Bitcoin",
-                        "assetClass": "crypto",
-                        "market": "GLOBAL",
-                        "quantity": 0.00001,
-                        "avgCost": 95000.0,
-                        "marketPrice": 100000.0
-                    }
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        assert_eq!(first["diff"]["added"][0]["quantity"], 0.00001);
-        assert_eq!(first["topHoldings"][0]["quantity"], 0.00001);
-        assert_eq!(first["topHoldings"][0]["marketValue"], 1.0);
-
-        let stored_first = query_all_holdings(&w, Some(Broker::Robinhood), None);
-        assert_eq!(stored_first["rows"][0]["quantity"], 0.00001);
-        assert_eq!(stored_first["rows"][0]["market_value"], 1.0);
-
-        let second = sync_batch(
-            &w,
-            json!({
-                "broker": "robinhood",
-                "accountId": "crypto-1",
-                "asOf": "2026-03-11",
-                "positions": [
-                    {
-                        "symbol": "BTC",
-                        "name": "Bitcoin",
-                        "assetClass": "crypto",
-                        "market": "GLOBAL",
-                        "quantity": 0.000025,
-                        "avgCost": 96000.0,
-                        "marketPrice": 100000.0
-                    }
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        assert_eq!(second["diff"]["changedCount"], 1);
-        assert_eq!(second["diff"]["unchangedCount"], 0);
-        assert_eq!(second["diff"]["changed"][0]["previousQuantity"], 0.00001);
-        assert_eq!(second["diff"]["changed"][0]["quantity"], 0.000025);
-        let delta = second["diff"]["changed"][0]["quantityDelta"]
-            .as_f64()
-            .unwrap();
-        assert!((delta - 0.000015).abs() < 1e-12);
-        assert_eq!(second["topHoldings"][0]["quantity"], 0.000025);
-        assert_eq!(second["topHoldings"][0]["marketValue"], 2.5);
-
-        let third = sync_batch(
-            &w,
-            json!({
-                "broker": "robinhood",
-                "accountId": "crypto-1",
-                "asOf": "2026-03-12",
-                "positions": [
-                    {
-                        "symbol": "BTC",
-                        "name": "Bitcoin",
-                        "assetClass": "crypto",
-                        "market": "GLOBAL",
-                        "quantity": 0.000025,
-                        "avgCost": 96000.0,
-                        "marketPrice": 100000.0
-                    }
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        assert_eq!(third["diff"]["changedCount"], 0);
-        assert_eq!(third["diff"]["unchangedCount"], 1);
-
-        // Low-priced crypto unit prices (< 0.0001) must also preserve full precision.
-        let micro = sync_batch(
-            &w,
-            json!({
-                "broker": "robinhood",
-                "accountId": "crypto-micro",
-                "asOf": "2026-03-12",
-                "positions": [
-                    {
-                        "symbol": "PEPE",
-                        "name": "Pepe",
-                        "assetClass": "crypto",
-                        "market": "GLOBAL",
-                        "quantity": 1_000_000.0,
-                        "avgCost": 0.000008,
-                        "marketPrice": 0.00001
-                    }
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-        assert_eq!(micro["topHoldings"][0]["avgCost"], 0.000008);
-        assert_eq!(micro["topHoldings"][0]["marketPrice"], 0.00001);
-        assert_eq!(micro["topHoldings"][0]["marketValue"], 10.0);
-
-        let stored_micro = query_all_holdings(&w, Some(Broker::Robinhood), Some("crypto-micro"));
-        assert_eq!(stored_micro["rows"][0]["avg_cost"], 0.000008);
-        assert_eq!(stored_micro["rows"][0]["market_price"], 0.00001);
-        assert_eq!(stored_micro["rows"][0]["cost_basis"], 8.0);
-        assert_eq!(stored_micro["rows"][0]["market_value"], 10.0);
-    }
-
-    #[test]
-    fn rejects_stale_as_of_and_missing_positions_without_mutating_state() {
-        let w = Warehouse::temporary();
-
-        let latest = sync_account(
-            &w,
-            "ibkr",
-            "U***5555",
-            "2026-03-30",
-            120_000.0,
-            20_000.0,
-            json!([{"symbol": "NVDA", "quantity": 100, "avgCost": 120.0, "marketPrice": 150.0}]),
-        );
-        let latest_batch = latest["batchId"].as_str().unwrap().to_owned();
-
-        // Syncing an older asOf must fail atomically and leave 2026-03-30 holdings/cash intact.
-        let stale_err = sync_batch(
-            &w,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***5555",
-                "asOf": "2026-03-29",
-                "netLiquidation": 110_000.0,
-                "totalCash": 10_000.0,
-                "positions": [
-                    {"symbol": "AAPL", "quantity": 50, "avgCost": 190.0, "marketPrice": 200.0}
-                ]
-            }),
-            "codex",
-        )
-        .unwrap_err();
-        let err_json: Value = serde_json::from_str(&stale_err).unwrap();
-        assert_eq!(err_json["key"], "error.portfolioStaleSnapshot");
-        assert_eq!(err_json["params"]["asOf"], "2026-03-29");
-        assert_eq!(err_json["params"]["latest"], "2026-03-30");
-
-        // Omitting `positions` on an account with holdings must also fail without clearing holdings.
-        assert!(sync_batch(
-            &w,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***5555",
-                "asOf": "2026-03-31",
-                "netLiquidation": 125_000.0,
-                "totalCash": 25_000.0
-            }),
-            "codex",
-        )
-        .is_err());
-
-        // Account holdings, cash, and snapshots remain untouched at 2026-03-30.
-        let holdings = query_all_holdings(&w, Some(Broker::Ibkr), Some("U***5555"));
-        assert_eq!(holdings["asOf"], "2026-03-30");
-        assert_eq!(holdings["rows"].as_array().unwrap().len(), 1);
-        assert_eq!(holdings["rows"][0]["symbol"], "NVDA");
-        assert_eq!(holdings["cashBalances"][0]["amount"], 20_000.0);
-
-        let snapshots = query_snapshots(
-            &w,
-            QuerySnapshotsArgs {
-                broker: Some(Broker::Ibkr),
-                account_id: Some("U***5555".into()),
-                limit: 10,
-            },
-            Caller::Agent,
-        )
-        .unwrap();
-        assert_eq!(snapshots["rows"].as_array().unwrap().len(), 1);
-        assert_eq!(snapshots["rows"][0]["as_of"], "2026-03-30");
-
-        // After undoing 2026-03-30, syncing 2026-03-29 succeeds cleanly.
-        assert_eq!(undo_batch(&w, &latest_batch).unwrap()["undone"], true);
-        let backfilled = sync_account(
-            &w,
-            "ibkr",
-            "U***5555",
-            "2026-03-29",
-            110_000.0,
-            10_000.0,
-            json!([{"symbol": "AAPL", "quantity": 50, "avgCost": 190.0, "marketPrice": 200.0}]),
-        );
-        assert_eq!(backfilled["asOf"], "2026-03-29");
-    }
-
-    #[test]
-    fn distinguishes_dual_listed_positions_by_market_and_currency() {
-        let w = Warehouse::temporary();
-
-        // One IBKR account holding both SAP US ADR (USD) and SAP German ordinary shares (EUR).
-        let first = sync_batch(
-            &w,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***7777",
-                "baseCurrency": "USD",
-                "asOf": "2026-03-28",
-                "netLiquidation": 50_000.0,
-                "totalCash": 5_000.0,
-                "positions": [
-                    {
-                        "symbol": "SAP",
-                        "assetClass": "equity",
-                        "market": "US",
-                        "currency": "USD",
-                        "quantity": 100.0,
-                        "avgCost": 250.0,
-                        "marketPrice": 260.0
-                    },
-                    {
-                        "symbol": "SAP",
-                        "assetClass": "equity",
-                        "market": "GLOBAL",
-                        "currency": "EUR",
-                        "quantity": 80.0,
-                        "avgCost": 220.0,
-                        "marketPrice": 230.0
-                    }
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-        assert_eq!(first["summary"]["positionsCount"], 2);
-
-        // Changing only the EUR ordinary shares must diff independently without conflating the US ADR.
-        let second = sync_batch(
-            &w,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***7777",
-                "baseCurrency": "USD",
-                "asOf": "2026-03-29",
-                "netLiquidation": 55_000.0,
-                "totalCash": 5_000.0,
-                "positions": [
-                    {
-                        "symbol": "SAP",
-                        "assetClass": "equity",
-                        "market": "US",
-                        "currency": "USD",
-                        "quantity": 100.0,
-                        "avgCost": 250.0,
-                        "marketPrice": 265.0
-                    },
-                    {
-                        "symbol": "SAP",
-                        "assetClass": "equity",
-                        "market": "GLOBAL",
-                        "currency": "EUR",
-                        "quantity": 95.0,
-                        "avgCost": 222.0,
-                        "marketPrice": 235.0
-                    }
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-        assert_eq!(second["diff"]["changedCount"], 1);
-        assert_eq!(second["diff"]["unchangedCount"], 1);
-        assert_eq!(second["diff"]["changed"][0]["quantityDelta"], 15.0);
-
-        // Duplicate entries for the exact same listing (same symbol, class, market, currency) still fail.
-        let dup_err = sync_batch(
-            &w,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U***7777",
-                "baseCurrency": "USD",
-                "asOf": "2026-03-30",
-                "positions": [
-                    {"symbol": "SAP", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 10.0},
-                    {"symbol": "SAP", "assetClass": "equity", "market": "US", "currency": "USD", "quantity": 20.0}
-                ]
-            }),
-            "codex",
-        )
-        .unwrap_err();
-        let dup_json: Value = serde_json::from_str(&dup_err).unwrap();
-        assert_eq!(dup_json["key"], "error.portfolioDuplicatePosition");
-    }
-
-    #[tokio::test]
-    async fn portfolio_risk_and_rebalance_check_enforce_profile_constraints() {
-        let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
-        let wh = Warehouse::temporary();
-        let dir = wh.test_directory().to_owned();
-
-        // Save enabled Profile with STRICT constraints.
-        let profile: crate::methods::Method = serde_json::from_value(json!({
-            "id": uuid::Uuid::new_v4().to_string(),
-            "revision": 0,
-            "kind": "profile",
-            "title": "投资画像",
-            "body": "控制单股集中度与换手",
-            "group": "",
-            "tags": [],
-            "scope": "",
-            "quote": "",
-            "enabled": true,
-            "constraints": {
-                "mode": "strict",
-                "maxPositionWeightPct": 40.0,
-                "maxOneWayTurnoverPct": 25.0
-            },
-            "updatedAt": ""
-        }))
-        .unwrap();
-        db.change_method(profile, false).unwrap();
-
-        // Sync current portfolio: AAPL 60%, NVDA 40%.
-        sync_batch(
-            &wh,
-            json!({
-                "broker": "ibkr",
-                "accountId": "U1",
-                "baseCurrency": "USD",
-                "asOf": "2026-06-01",
-                "netLiquidation": 100_000.0,
-                "positions": [
-                    {"symbol": "AAPL", "assetClass": "equity", "market": "US", "quantity": 300.0, "marketPrice": 200.0, "marketValue": 60_000.0},
-                    {"symbol": "NVDA", "assetClass": "equity", "market": "US", "quantity": 400.0, "marketPrice": 100.0, "marketValue": 40_000.0}
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        // Seed 140 days of synthetic stock_daily closes for AAPL and NVDA.
-        let start = NaiveDate::from_ymd_opt(2025, 11, 1).unwrap();
-        wh.with(|conn| {
-            let mut stmt = conn.prepare(
-                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source) VALUES(?1,?2,?3,'2026-06-01T21:00:00Z','yahoo')",
-            )?;
-            let (mut pa, mut pn) = (180.0_f64, 90.0_f64);
-            for i in 0..145u64 {
-                let d = (start + chrono::Days::new(i)).to_string();
-                pa *= (0.0005 + 0.012 * ((i as f64) * 0.2).sin()).exp();
-                pn *= (0.0008 + 0.025 * ((i as f64) * 0.25 + 1.0).sin()).exp();
-                stmt.execute(params!["AAPL", d, pa])?;
-                stmt.execute(params!["NVDA", d, pn])?;
-            }
-            Ok(())
-        })
-        .unwrap();
-
-        let summary = journal_holdings_summary(&wh).unwrap();
-        assert_eq!(summary.len(), 2);
-        assert_eq!(summary[0].symbol, "AAPL");
-        assert_eq!(summary[0].weight_pct, Some(60.0));
-
-        let cfg: crate::sources::Config =
-            serde_json::from_value(json!({"disabled": ["yahoo", "stooq"], "feeds": []})).unwrap();
-        let sources = crate::sources::Sources::with_warehouse(true, cfg, wh, &dir)
-            .unwrap()
-            .with_store(db);
-
-        let risk = sources
-            .run(
-                Caller::Dashboard,
-                "portfolio_risk",
-                json!({"connection": "portfolio"}),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(risk["status"], "available");
-        assert!(risk["annualizedVolatilityPct"].as_f64().unwrap() > 0.0);
-        assert_eq!(risk["rows"].as_array().unwrap().len(), 2);
-
-        // Violates strict constraints: NVDA target 55% > 40%, turnover 30% > 25%.
-        let bad_plan = sources
-            .run(
-                Caller::Agent,
-                "portfolio_rebalance_check",
-                json!({
-                    "connection": "portfolio",
-                    "cashTargetWeightPct": 15.0,
-                    "targetAllocations": [
-                        {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
-                        {"symbol": "NVDA", "targetWeightPct": 55.0, "rationale": "add"}
-                    ]
-                }),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(bad_plan["mode"], "strict");
-        assert_eq!(bad_plan["passed"], false);
-        assert!(bad_plan["violations"].as_array().unwrap().len() >= 2);
-        assert!(bad_plan["proposedVolatilityPct"].as_f64().is_some());
-
-        // Caller overrides (`mode: none` or looser strict limits) must never waive saved strict limits.
-        let waived_attempt = sources
-            .run(
-                Caller::Agent,
-                "portfolio_rebalance_check",
-                json!({
-                    "connection": "portfolio",
-                    "cashTargetWeightPct": 15.0,
-                    "constraints": {"mode": "none"},
-                    "targetAllocations": [
-                        {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
-                        {"symbol": "NVDA", "targetWeightPct": 55.0, "rationale": "add"}
-                    ]
-                }),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(waived_attempt["mode"], "strict");
-        assert_eq!(waived_attempt["passed"], false);
-        assert!(waived_attempt["violations"].as_array().unwrap().len() >= 2);
-        assert_eq!(
-            waived_attempt["savedStrictConstraints"]["maxPositionWeightPct"],
-            40.0
-        );
-
-        let loosened_attempt = sources
-            .run(
-                Caller::Agent,
-                "portfolio_rebalance_check",
-                json!({
-                    "connection": "portfolio",
-                    "cashTargetWeightPct": 15.0,
-                    "constraints": {"mode": "strict", "maxPositionWeightPct": 90.0},
-                    "targetAllocations": [
-                        {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
-                        {"symbol": "NVDA", "targetWeightPct": 55.0, "rationale": "add"}
-                    ]
-                }),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(loosened_attempt["mode"], "strict");
-        assert_eq!(loosened_attempt["passed"], false);
-        assert!(loosened_attempt["violations"].as_array().unwrap().len() >= 2);
-
-        // Compliant plan: AAPL 40%, NVDA 40%, Cash 20% (turnover 20% <= 25%, max 40% <= 40%).
-        let ok_plan = sources
-            .run(
-                Caller::Agent,
-                "portfolio_rebalance_check",
-                json!({
-                    "connection": "portfolio",
-                    "cashTargetWeightPct": 20.0,
-                    "targetAllocations": [
-                        {"symbol": "AAPL", "targetWeightPct": 40.0, "rationale": "rebalance"},
-                        {"symbol": "NVDA", "targetWeightPct": 40.0, "rationale": "hold"}
-                    ]
-                }),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok_plan["passed"], true);
-        assert!(ok_plan["violations"].as_array().unwrap().is_empty());
-
-        // Alias symbol inputs (`NVDA.US`) must match canonical `NVDA` history in `portfolio_risk`.
-        let alias_risk = sources
-            .run(
-                Caller::Agent,
-                "portfolio_risk",
-                json!({
-                    "connection": "portfolio",
-                    "positions": [
-                        {"symbol": "AAPL.US", "weightPct": 60.0},
-                        {"symbol": "NVDA.US", "weightPct": 40.0}
-                    ]
-                }),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(alias_risk["status"], "available");
-        assert_eq!(alias_risk["coveragePct"], 100.0);
-
-        // Full liquidation to 100% cash preserves before/after volatility comparison.
-        let cash_plan = sources
-            .run(
-                Caller::Agent,
-                "portfolio_rebalance_check",
-                json!({
-                    "connection": "portfolio",
-                    "cashTargetWeightPct": 100.0,
-                    "targetAllocations": []
-                }),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(cash_plan["proposedVolatilityPct"], 0.0);
-        assert!(cash_plan["currentVolatilityPct"].as_f64().unwrap() > 0.0);
-        assert!(cash_plan["volatilityDeltaPp"].as_f64().unwrap() < 0.0);
-
-        // Add a second account in HKD so aggregate weights across accounts cannot be computed.
-        sync_batch(
-            &sources.warehouse,
-            json!({
-                "broker": "futu",
-                "accountId": "HK1",
-                "baseCurrency": "HKD",
-                "asOf": "2026-06-01",
-                "netLiquidation": 500_000.0,
-                "positions": [
-                    {"symbol": "0700.HK", "assetClass": "equity", "market": "HK", "currency": "HKD", "quantity": 1000.0, "marketPrice": 400.0, "marketValue": 400_000.0}
-                ]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        let multi_cur_risk = sources
-            .run(
-                Caller::Agent,
-                "portfolio_risk",
-                json!({"connection": "portfolio"}),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(multi_cur_risk["status"], "insufficient_data");
-        assert!(multi_cur_risk["annualizedVolatilityPct"].is_null());
-        assert_eq!(multi_cur_risk["coveragePct"], 0.0);
-        assert!(!multi_cur_risk["issues"].as_array().unwrap().is_empty());
-
-        let multi_cur_rebal = sources
-            .run(
-                Caller::Agent,
-                "portfolio_rebalance_check",
-                json!({
-                    "connection": "portfolio",
-                    "cashTargetWeightPct": 20.0,
-                    "targetAllocations": [
-                        {"symbol": "AAPL", "targetWeightPct": 40.0},
-                        {"symbol": "NVDA", "targetWeightPct": 40.0}
-                    ]
-                }),
-                "",
-                0,
-            )
-            .await
-            .unwrap_err();
-        let err_json: Value = serde_json::from_str(&multi_cur_rebal).unwrap();
-        assert_eq!(err_json["key"], "error.portfolioWeightsUnavailable");
-
-        // An options-only account must report insufficient_data rather than 0% cash volatility.
-        sync_batch(
-            &sources.warehouse,
-            json!({
-                "broker": "robinhood",
-                "accountId": "OPT1",
-                "baseCurrency": "USD",
-                "asOf": "2026-06-01",
-                "netLiquidation": 25_000.0,
-                "positions": [{
-                    "symbol": "NVDA260918C00150000",
-                    "underlying": "NVDA",
-                    "assetClass": "option",
-                    "market": "US",
-                    "currency": "USD",
-                    "quantity": 5.0,
-                    "marketPrice": 12.0,
-                    "marketValue": 6_000.0,
-                    "expiry": "2026-09-18",
-                    "strike": 150.0,
-                    "putCall": "C"
-                }]
-            }),
-            "codex",
-        )
-        .unwrap();
-
-        let opt_risk = sources
-            .run(
-                Caller::Agent,
-                "portfolio_risk",
-                json!({"connection": "portfolio", "broker": "robinhood", "accountId": "OPT1"}),
-                "",
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(opt_risk["status"], "insufficient_data");
-        assert!(opt_risk["annualizedVolatilityPct"].is_null());
-        assert_eq!(opt_risk["coveragePct"], 0.0);
-        assert!(!opt_risk["issues"].as_array().unwrap().is_empty());
-
-        let opt_rebal = sources
-            .run(
-                Caller::Agent,
-                "portfolio_rebalance_check",
-                json!({
-                    "connection": "portfolio",
-                    "broker": "robinhood",
-                    "accountId": "OPT1",
-                    "cashTargetWeightPct": 100.0,
-                    "targetAllocations": []
-                }),
-                "",
-                0,
-            )
-            .await
-            .unwrap_err();
-        let opt_err: Value = serde_json::from_str(&opt_rebal).unwrap();
-        assert_eq!(opt_err["key"], "error.portfolioUnsupportedOptionPositions");
-    }
-}
+mod tests;

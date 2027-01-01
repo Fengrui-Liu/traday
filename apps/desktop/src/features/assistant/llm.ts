@@ -9,7 +9,8 @@ import type { Workspace } from "../../lib/workspace"
 import { codexRunId } from "./ChatStorage"
 import { preview } from "../boards/dashboardPlan"
 import { getResolvedLocale, tr } from "../../lib/i18n"
-import type { JournalFocus, JournalProposal } from "../journal"
+import type { JournalDayProposal, JournalFocus, JournalProposal } from "../journal"
+import type { PortfolioPlanProposal } from "../../lib/ipc"
 import type { Method, Review, Suggestion } from "../methods/methods"
 import type { NewsStory } from "../news/types"
 import type { DataContext } from "../boards/Surface"
@@ -213,6 +214,14 @@ export function createChatLLM(getRun: () => Run): ChatLLM {
               if (event.toolCallId === runId + "-journal") {
                 const journalDraft: JournalProposal = JSON.parse(event.content!)
                 return { ...event, content: JSON.stringify({ ...journalDraft, key: runId }) }
+              }
+              if (event.toolCallId === runId + "-journal-day") {
+                const dayDraft: JournalDayProposal = JSON.parse(event.content!)
+                return { ...event, content: JSON.stringify({ ...dayDraft, key: runId }) }
+              }
+              if (event.toolCallId === runId + "-portfolio-plan") {
+                const planDraft: PortfolioPlanProposal = JSON.parse(event.content!)
+                return { ...event, content: JSON.stringify({ ...planDraft, key: runId }) }
               }
               if (event.toolCallId === runId + "-preview") {
                 try {

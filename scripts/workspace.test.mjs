@@ -124,3 +124,52 @@ test("desktop tags validate the desktop manifests independently of the site", (t
   write("apps/desktop/src-tauri/Cargo.toml", '[package]\nversion = "1.2.4"')
   assert.throws(verify, /Tag differs from Cargo.toml/)
 })
+
+test("renaming or deleting a linked file triggers Markdown link checks on pre-push", (t) => {
+  const { cwd, write } = fixture(t)
+  mkdirSync(join(cwd, "scripts"))
+  copyFileSync(new URL("./check-links.mjs", import.meta.url), join(cwd, "scripts/check-links.mjs"))
+  const env = { PATH: process.env.PATH, HOME: cwd, TMPDIR: tmpdir() }
+  const git = (...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim()
+  git("init", "-q")
+  write("docs/GUIDE.md", "See [src](../src/foo.rs).\n")
+  write("src/foo.rs", "fn main() {}\n")
+  git("add", "-A")
+  const baseSha = git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "commit-tree",
+    git("write-tree"),
+    "-m",
+    "base",
+  )
+  // Move src/foo.rs -> src/bar.rs without updating docs/GUIDE.md
+  rmSync(join(cwd, "src/foo.rs"))
+  write("src/bar.rs", "fn main() {}\n")
+  git("add", "-A")
+  const headSha = git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "commit-tree",
+    git("write-tree"),
+    "-p",
+    baseSha,
+    "-m",
+    "move",
+  )
+  const input = `refs/heads/main ${headSha} refs/heads/main ${baseSha}\n`
+  assert.throws(
+    () =>
+      execFileSync("bash", [join(import.meta.dirname, "../.githooks/pre-push")], {
+        cwd,
+        env,
+        input,
+        stdio: "pipe",
+      }),
+    /docs\/GUIDE\.md: broken link -> \.\.\/src\/foo\.rs/,
+  )
+})

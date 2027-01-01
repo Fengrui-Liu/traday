@@ -2,60 +2,6 @@ use rusqlite::types::FromSqlError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Single source of truth for public columns exposed by `company_financials`
-/// (shared with `warehouse::query::PIT_VIEWS`; excludes internal `batch_id`).
-pub(crate) const PUBLIC_FINANCIAL_COLUMNS: &[&str] = &[
-    "symbol",
-    "fiscal_year",
-    "fiscal_period",
-    "basis",
-    "period_start",
-    "period_end",
-    "filed_date",
-    "currency",
-    "form",
-    "revenue",
-    "cost_of_revenue",
-    "gross_profit",
-    "r_and_d",
-    "sga",
-    "operating_income",
-    "ebitda",
-    "net_income",
-    "eps_basic",
-    "eps_diluted",
-    "sbc",
-    "operating_cash_flow",
-    "capex",
-    "free_cash_flow",
-    "share_buybacks",
-    "dividends_paid",
-    "cash_and_short_term_investments",
-    "total_debt",
-    "accounts_receivable",
-    "inventory",
-    "deferred_revenue",
-    "total_assets",
-    "total_liabilities",
-    "stockholders_equity",
-    "shares_diluted",
-    "gross_margin_pct",
-    "operating_margin_pct",
-    "net_margin_pct",
-    "fcf_margin_pct",
-    "guidance_revenue_low",
-    "guidance_revenue_high",
-    "guidance_eps_low",
-    "guidance_eps_high",
-    "accession",
-    "source_url",
-    "source_type",
-    "reported_by",
-    "verification",
-    "notes",
-    "observed_at",
-];
-
 pub(super) const FINANCIAL_NUMERIC_COLUMNS: &[&str] = &[
     "revenue",
     "cost_of_revenue",
@@ -99,24 +45,6 @@ pub(super) const FINANCIAL_PROVENANCE_COLUMNS: &[&str] = &[
     "reported_by",
     "verification",
     "notes",
-    "observed_at",
-];
-
-/// Single source of truth for public columns exposed by `company_financial_metrics`
-/// (shared with `warehouse::query::PIT_VIEWS`; excludes internal `batch_id`).
-pub(crate) const PUBLIC_METRIC_COLUMNS: &[&str] = &[
-    "symbol",
-    "fiscal_year",
-    "fiscal_period",
-    "basis",
-    "metric_key",
-    "filed_date",
-    "metric_label",
-    "metric_group",
-    "value",
-    "unit",
-    "source_url",
-    "note",
     "observed_at",
 ];
 
@@ -565,7 +493,7 @@ pub(super) struct BatchSnapshot {
 
 #[derive(Deserialize, JsonSchema, Default, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum PeriodFilter {
+pub(crate) enum PeriodFilter {
     #[default]
     Quarterly,
     Annual,
@@ -581,7 +509,7 @@ fn default_true() -> bool {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct QueryFinancialsArgs {
+pub(crate) struct QueryFinancialsArgs {
     #[schemars(length(min = 1, max = 6))]
     pub symbols: Vec<String>,
     #[serde(default)]

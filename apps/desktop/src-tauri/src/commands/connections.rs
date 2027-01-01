@@ -33,7 +33,7 @@ pub(crate) fn connections(
 }
 #[tauri::command]
 pub(crate) async fn cli_brokerages() -> Result<Value> {
-    model::brokerages::detect_all().await
+    crate::portfolio::brokerages::detect_all().await
 }
 #[tauri::command]
 pub(crate) fn save_http_connection(

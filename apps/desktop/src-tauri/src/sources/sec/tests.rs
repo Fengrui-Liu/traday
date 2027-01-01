@@ -2,6 +2,7 @@ use super::facts::extract_company_facts;
 use super::insiders::{parse_form4_xml, strip_xslt_prefix};
 use super::submissions::parse_submissions_json;
 use super::*;
+use crate::tools::sec::example_symbols;
 use crate::tools::Caller;
 // Subset of Company Facts for the three accessions below. No test data in the app.
 const MU: u32 = 723125;
@@ -123,7 +124,7 @@ fn accepts_other_issuers_and_rejects_ambiguous_tickers() {
     assert!(data["rows"][3].get("MU").is_none());
 }
 fn facts() -> Value {
-    serde_json::from_str(include_str!("../../tests/fixtures/sec-facts.json")).unwrap()
+    serde_json::from_str(include_str!("../../../tests/fixtures/sec-facts.json")).unwrap()
 }
 #[test]
 fn direct_and_derived_margins_follow_real_filing_dates() {

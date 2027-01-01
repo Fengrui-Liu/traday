@@ -15,7 +15,7 @@ import { useTranslation } from "react-i18next"
 import { MessageCircle } from "lucide-react"
 import { ThemeProvider, useSystemThemeMode } from "@openuidev/react-ui"
 import { tradayDarkTheme, tradayLightTheme } from "../styles/theme"
-import type { TableInput } from "../lib/ipc"
+import { savePortfolioPlan, type TableInput } from "../lib/ipc"
 import { getResolvedLocale } from "../lib/i18n"
 import type { Setup } from "./workspaceSession"
 import { useBoardSession } from "./useBoardSession"
@@ -24,12 +24,18 @@ import { uid, type Filters } from "../features/boards/board"
 import type { Program } from "../lib/workspace"
 import { BoardView } from "../features/boards/BoardView"
 import { Chat } from "../features/assistant/Chat"
+import { applyAssistantPrefill, findVisibleAssistantInput } from "../features/assistant/composerInput"
 import { buildBrokerSyncPrompt } from "../features/assistant/portfolioSync"
 import { runtimeCopy } from "../features/settings/runtime"
 import type { BrokerSyncRequest } from "../features/settings/brokerages"
 import { cardsOf, type CardInfo } from "../features/boards/layout"
 import { JournalPage } from "../features/journal/JournalPage"
-import { entryFromNewsStory, groupJournalTickers, proposalToEntry } from "../features/journal"
+import {
+  buildNewsJournalPrefill,
+  dayProposalToDay,
+  groupJournalTickers,
+  proposalToEntry,
+} from "../features/journal"
 import { useJournal } from "../features/journal/useJournal"
 import { useMethods, reviewDraft } from "../features/methods/methods"
 import { MethodsPage } from "../features/methods/MethodsPage"
@@ -68,6 +74,7 @@ export function App({ setup }: { setup: Setup }) {
   const consumeQueuedPrompt = useCallback((id: string) => {
     setQueuedPrompt((prev) => (prev?.id === id ? null : prev))
   }, [])
+  const pendingPrefill = useRef<string | null>(null)
   const onBoard = page === "boards"
   const chrome = useWindowChrome()
   const [overlay, open] = useState<Overlay>(null)
@@ -140,15 +147,51 @@ export function App({ setup }: { setup: Setup }) {
   }, [message])
   const [focusRequest, requestFocus] = useReducer((n: number) => n + 1, 0)
   function focus() {
+    pendingPrefill.current = null
     chrome.assistant(true)
     requestFocus()
   }
-  // Wait for React to remove inert. OpenUI can mount both the welcome and thread composers.
+  // Wait for React to remove inert and OpenUI to mount the visible composer.
+  // OpenUI can mount both hidden welcome (width 0) and active thread composers.
   useLayoutEffect(() => {
     if (!focusRequest) return
-    const inputs = document.querySelectorAll<HTMLElement>(".agent textarea, .agent [contenteditable=true]")
-    const input = Array.from(inputs).find((el) => el.offsetWidth && el.offsetHeight && !el.closest("[inert]"))
-    input?.focus({ preventScroll: true })
+    const apply = () => {
+      const input = findVisibleAssistantInput()
+      if (!input) return false
+      const draft = pendingPrefill.current
+      if (draft) {
+        pendingPrefill.current = null
+        applyAssistantPrefill(input, draft)
+      } else {
+        input.focus({ preventScroll: true })
+      }
+      return true
+    }
+    if (apply()) return
+    const root =
+      document.querySelector(".assistant-slot") ?? document.querySelector(".agent") ?? document.body
+    if (!root) return
+    let done = false
+    let raf = 0
+    const finish = () => {
+      if (done) return
+      done = true
+      observer.disconnect()
+      resizeObserver?.disconnect()
+      window.clearTimeout(timer)
+      if (raf) window.cancelAnimationFrame(raf)
+    }
+    const tryLater = () => {
+      if (done) return
+      if (apply()) finish()
+    }
+    const observer = new MutationObserver(tryLater)
+    observer.observe(root, { childList: true, subtree: true, attributes: true })
+    const resizeObserver = typeof ResizeObserver !== "undefined" ? new ResizeObserver(tryLater) : null
+    resizeObserver?.observe(root)
+    raf = window.requestAnimationFrame(tryLater)
+    const timer = window.setTimeout(finish, 2500)
+    return finish
   }, [focusRequest])
   function create() {
     session.create(text)
@@ -190,11 +233,13 @@ export function App({ setup }: { setup: Setup }) {
     focus()
   }
   function addStoryToJournal(story: NewsStory) {
-    const draft = entryFromNewsStory(story, journal.bundle, journal.quotes, (publisher, link) =>
-      t("news.sourcePrefix", { publisher, link }),
-    )
-    navigate("journal")
-    journal.setEntryEditor({ value: draft, isNew: true })
+    news.quoteStory(story)
+    pendingPrefill.current = buildNewsJournalPrefill(story, {
+      withSymbols: (symbols) => t("news.journalPrefillWithSymbols", { symbols }),
+      noSymbols: () => t("news.journalPrefillNoSymbols"),
+    })
+    chrome.assistant(true)
+    requestFocus()
   }
   useAppShortcuts({
     page,
@@ -341,12 +386,31 @@ export function App({ setup }: { setup: Setup }) {
                 reviewJournal={(value, done, editFirst) => {
                   const draft = proposalToEntry(value, journal.bundle, journal.quotes)
                   const isNew = draft.revision === 0
+                  const attachLinks = async (saved: { id: string; revision: number }) => {
+                    for (const link of value.methodLinks ?? []) {
+                      try {
+                        await journal.linkEntity({
+                          fromKind: "journal_entry",
+                          fromId: saved.id,
+                          fromRev: saved.revision,
+                          toKind: "method",
+                          toId: link.methodId,
+                          toRev: link.methodRevision,
+                          relation: link.relation,
+                          note: link.note ?? "",
+                        })
+                      } catch {
+                        // Keep saved journal entry intact even if a referenced method changed.
+                      }
+                    }
+                  }
                   if (editFirst) {
                     navigate("journal")
                     journal.setEntryEditor({
                       value: draft,
                       isNew,
                       after: (saved) => {
+                        void attachLinks(saved)
                         done(saved)
                         journal.openDetail(saved)
                       },
@@ -355,8 +419,9 @@ export function App({ setup }: { setup: Setup }) {
                   }
                   void journal
                     .persistEntry(draft, false)
-                    .then((saved) => {
+                    .then(async (saved) => {
                       if (!saved) return
+                      await attachLinks(saved)
                       done(saved)
                       notify(
                         t("modals.journalWritten", {
@@ -366,6 +431,33 @@ export function App({ setup }: { setup: Setup }) {
                       )
                     })
                     .catch((e) => notify(String(e)))
+                }}
+                reviewJournalDay={(value, done, editFirst) => {
+                  const draft = dayProposalToDay(value, journal.bundle)
+                  if (editFirst) {
+                    navigate("journal")
+                    journal.setDayEditor({
+                      value: draft,
+                      after: (saved) => {
+                        done(saved)
+                        journal.openDay(saved.sessionDate)
+                      },
+                    })
+                    return
+                  }
+                  void journal
+                    .persistDay(draft)
+                    .then((saved) => {
+                      done(saved)
+                      notify(t("journal.modal.daySaved", { date: saved.sessionDate }))
+                    })
+                    .catch((e) => notify(String(e)))
+                }}
+                confirmPortfolioPlan={async (value, done) => {
+                  const { key: _key, ...proposal } = value
+                  const saved = await savePortfolioPlan(proposal)
+                  done(saved)
+                  notify(t("modals.portfolioPlanSaved", { title: saved.title, rev: saved.revision }))
                 }}
                 methodKind={page === "methods" ? methods.kind : undefined}
                 startThread={startThread}

@@ -13,19 +13,19 @@ import {
 import { EmptyState, LoadingPanel, PageHeader, SearchInput, Select } from "../../components/Controls"
 import {
   cellKey,
+  DEFAULT_MATRIX_FILTERS,
   formatDateSlash,
   formatPrice,
   formatRatio,
   formatShortMonthDay,
   formatSignedPct,
   formatTargetPrice,
-  hasPendingReview,
   isCarriedJudgment,
-  todayIso,
   upsidePct,
   type JournalEntry,
   type JournalQuote,
   type MatrixColumn,
+  type MatrixScope,
 } from "./index"
 import type { JournalStore } from "./useJournal"
 
@@ -74,8 +74,9 @@ function TickerHeader({
   hideWeight: boolean
 }) {
   const { t } = useTranslation()
-  const price = quote?.close ?? col.latest?.anchorPrice ?? null
-  const change = quote?.changePct ?? col.latest?.anchorChangePct ?? null
+  const price = quote?.close ?? null
+  const change = quote?.changePct ?? null
+  const quoteAsOf = quote?.asOf ?? ""
   const positive = (change ?? 0) >= 0
   const spark = quote?.sparkline ?? []
   const stanceText = t(`journal.stance.${col.stance}`)
@@ -117,7 +118,9 @@ function TickerHeader({
 
       <div className="jm-spark-row">
         <Sparkline points={spark} positive={positive} />
-        <span className="jm-spark-label">60D</span>
+        <span className="jm-spark-label">
+          {quoteAsOf ? `${formatShortMonthDay(quoteAsOf)} · 60D` : "60D"}
+        </span>
       </div>
 
       <div className="jm-val-row">
@@ -180,12 +183,18 @@ export function JournalMatrix({
   const { t } = useTranslation()
   const { matrix, quotes, filters, setFilters, hideWeight, setHideWeight, selectedCell, setSelectedCell } =
     journal
-  const today = useMemo(() => todayIso(), [])
   const isEmpty = journal.bundle.entries.length === 0 && journal.bundle.tickers.length === 0
   const hasWeights = useMemo(
     () => matrix.columns.some((col) => (col.holding?.weightPct ?? col.ticker.weightPct) != null),
     [matrix.columns],
   )
+  const scopeTabs: { id: MatrixScope; label: string; count: number; alwaysShow?: boolean }[] = [
+    { id: "all", label: t("common.all"), count: journal.bundle.entries.length, alwaysShow: true },
+    { id: "review", label: t("journal.matrix.dueFilter"), count: matrix.dueCount, alwaysShow: true },
+    { id: "held", label: t("journal.matrix.heldFilter"), count: matrix.heldCount },
+    { id: "exited", label: t("journal.matrix.exitedFilter"), count: matrix.exitedCount },
+    { id: "abandoned", label: t("journal.matrix.abandonedFilter"), count: matrix.abandonedCount },
+  ]
 
   return (
     <div className="wp-page jm-root">
@@ -213,35 +222,23 @@ export function JournalMatrix({
       <div className="wp-bar" aria-label={t("journal.matrix.toolbarAria")}>
         <div className="wp-bar-left">
           <div className="wp-bar-left" role="tablist" aria-label={t("journal.matrix.toolbarAria")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={!filters.onlyReview && !filters.onlyHeld}
-              className={"wp-tab" + (!filters.onlyReview && !filters.onlyHeld ? " is-active" : "")}
-              onClick={() => setFilters((f) => ({ ...f, onlyReview: false, onlyHeld: false }))}
-            >
-              {t("common.all")} <span>{journal.bundle.entries.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filters.onlyReview}
-              className={"wp-tab" + (filters.onlyReview ? " is-active" : "")}
-              onClick={() => setFilters((f) => ({ ...f, onlyReview: true, onlyHeld: false }))}
-            >
-              {t("journal.matrix.dueFilter")} <span>{matrix.dueCount}</span>
-            </button>
-            {matrix.heldCount > 0 && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={Boolean(filters.onlyHeld)}
-                className={"wp-tab" + (filters.onlyHeld ? " is-active" : "")}
-                onClick={() => setFilters((f) => ({ ...f, onlyReview: false, onlyHeld: true }))}
-              >
-                {t("journal.matrix.heldFilter")} <span>{matrix.heldCount}</span>
-              </button>
-            )}
+            {scopeTabs
+              .filter((tab) => tab.alwaysShow || tab.count > 0)
+              .map((tab) => {
+                const active = filters.scope === tab.id
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={"wp-tab" + (active ? " is-active" : "")}
+                    onClick={() => setFilters((f) => ({ ...f, scope: tab.id }))}
+                  >
+                    {tab.label} <span>{tab.count}</span>
+                  </button>
+                )
+              })}
           </div>
 
           <span className="wp-bar-sep" aria-hidden="true" />
@@ -323,19 +320,7 @@ export function JournalMatrix({
           title={t("journal.matrix.filteredEmptyTitle")}
           description={t("journal.matrix.filteredEmptyDesc")}
           actions={
-            <Button
-              variant="secondary"
-              onClick={() =>
-                setFilters({
-                  query: "",
-                  fromDate: "",
-                  toDate: "",
-                  sort: "stance",
-                  onlyReview: false,
-                  onlyHeld: false,
-                })
-              }
-            >
+            <Button variant="secondary" onClick={() => setFilters(DEFAULT_MATRIX_FILTERS)}>
               {t("journal.matrix.resetFilters")}
             </Button>
           }
@@ -373,7 +358,7 @@ export function JournalMatrix({
                   const rowEntries = matrix.columns
                     .map((c) => matrix.cells.get(cellKey(c.symbol, sessionDate)))
                     .filter((e): e is JournalEntry => Boolean(e))
-                  const reviewCount = rowEntries.filter((e) => hasPendingReview(e, today)).length
+                  const reviewCount = rowEntries.filter((e) => matrix.latestDueIds.has(e.id)).length
                   const macroCount = day?.macroJudgments.length ?? 0
                   const eventCount = day?.sharedEvents.length ?? 0
                   const upcomingMacro = day?.sharedEvents[0]
@@ -451,10 +436,10 @@ export function JournalMatrix({
                           )
                         }
 
-                        const refPrice = entry.anchorPrice ?? quotes[col.symbol]?.close ?? null
+                        const anchorPrice = entry.anchorPrice ?? null
                         const chg = entry.anchorChangePct ?? null
                         const isCarried = isCarriedJudgment(entry)
-                        const pendingRev = hasPendingReview(entry, today)
+                        const pendingRev = matrix.latestDueIds.has(entry.id)
                         const realization = journal.bundle.realizations?.[entry.id]
 
                         return (
@@ -484,12 +469,17 @@ export function JournalMatrix({
                                       {t(`journal.stance.${entry.stance}`)}
                                     </span>
                                   )}
+                                  {entry.direction === "no_consensus" && (
+                                    <span className="jm-pill is-bronze">
+                                      {t("journal.direction.no_consensus")}
+                                    </span>
+                                  )}
                                   <span className="jm-detail-hint">
                                     {t("journal.matrix.detailHint")} <ArrowUpRight size={11} />
                                   </span>
                                 </div>
                                 <div className="jm-cell-price">
-                                  <b>{formatPrice(refPrice)}</b>
+                                  <b>{formatPrice(anchorPrice)}</b>
                                   {chg !== null && (
                                     <span className={chg >= 0 ? "is-up" : "is-down"}>
                                       {formatSignedPct(chg, 2)}
@@ -498,7 +488,7 @@ export function JournalMatrix({
                                 </div>
                               </div>
 
-                              <TargetStrip entry={entry} refPrice={refPrice} />
+                              <TargetStrip entry={entry} refPrice={anchorPrice} />
 
                               <p className={"jm-cell-summary" + (isCarried ? " is-carried" : "")}>
                                 {entry.summary}
