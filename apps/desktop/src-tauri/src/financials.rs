@@ -4,9 +4,8 @@
 mod schema;
 mod store;
 
-pub(crate) use schema::{
-    QueryFinancialsArgs, SaveBatchInput, PUBLIC_FINANCIAL_COLUMNS, PUBLIC_METRIC_COLUMNS,
-};
+pub(crate) use schema::{QueryFinancialsArgs, SaveBatchInput};
+pub(crate) use store::{PUBLIC_FINANCIAL_COLUMNS, PUBLIC_METRIC_COLUMNS};
 
 use crate::{model::Result, sources::Sources, tools::parse_validated, warehouse::Warehouse};
 use chrono::{NaiveDate, Utc};

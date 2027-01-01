@@ -1,5 +1,6 @@
 //! Separate, host-owned data store. Never accepts a database path or DDL from a tool.
 pub mod dataset;
+pub(crate) mod mapped;
 pub mod query;
 pub mod transport;
 use crate::model::Result;

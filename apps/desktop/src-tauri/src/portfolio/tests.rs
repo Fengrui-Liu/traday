@@ -128,6 +128,26 @@ fn sync_computes_derived_metrics_diffs_and_lifo_undo_atomically() {
         .unwrap();
     assert_eq!(hk_row["market"], "HK");
     let batch2 = second["batchId"].as_str().unwrap().to_owned();
+    w.with(|c| {
+        let holdings = read_account_holdings(c, "ibkr:U***1234")?;
+        let opt = holdings
+            .iter()
+            .find(|h| h.asset_class == "option")
+            .expect("option holding");
+        assert_eq!(
+            (opt.expiry.as_deref(), opt.strike, opt.put_call.as_deref()),
+            (Some("2026-06-19"), Some(180.0), Some("C"))
+        );
+        assert_eq!(opt.batch_id, batch2);
+        assert!(insert_holding(c, opt).is_err());
+
+        let cash = read_account_cash(c, "ibkr:U***1234")?;
+        assert_eq!(cash.len(), 2);
+        assert_eq!(cash[0].batch_id, batch2);
+        assert!(insert_cash(c, &cash[0]).is_err());
+        Ok(())
+    })
+    .unwrap();
 
     // Out-of-order undo of batch1 must fail closed.
     assert!(undo_batch(&w, &batch1)
@@ -253,6 +273,19 @@ fn multi_account_isolation_and_same_day_resync_undo() {
     assert_eq!(a2["diff"]["addedCount"], 1);
     assert_eq!(a2["diff"]["unchangedCount"], 1);
     let a2_batch = a2["batchId"].as_str().unwrap().to_owned();
+    w.with(|c| {
+        let snap = read_snapshot(c, "ibkr:U***1111", "2026-03-15")?.expect("updated snapshot");
+        assert_eq!(snap.net_liquidation, Some(105_000.0));
+        assert_eq!(snap.batch_id, a2_batch);
+        let rows: i64 = c.query_row(
+            "SELECT COUNT(*) FROM _portfolio_snapshots WHERE account_key='ibkr:U***1111' AND as_of='2026-03-15'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rows, 1);
+        Ok(())
+    })
+    .unwrap();
 
     // Syncing another broker later must not block Account A's LIFO undo.
     sync_account(

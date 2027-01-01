@@ -521,30 +521,9 @@ pub(crate) async fn run_structured_tool<T: serde::de::DeserializeOwned>(
     let (_stop, mut stop) = watch::channel(false);
     let fut = async {
         match provider {
-            Provider::Claude => {
-                claude::structured_tool(
-                    spec.tool_name,
-                    spec.tool_desc,
-                    spec.system,
-                    spec.prompt,
-                    spec.schema,
-                    &mut stop,
-                    spec.invalid_msg,
-                )
-                .await
-            }
+            Provider::Claude => claude::structured_tool(&spec, &mut stop).await,
             Provider::Antigravity => {
-                acp::structured_tool(
-                    &antigravity::PROFILE,
-                    spec.tool_name,
-                    spec.tool_desc,
-                    spec.system,
-                    spec.prompt,
-                    spec.schema,
-                    &mut stop,
-                    spec.invalid_msg,
-                )
-                .await
+                acp::structured_tool(&antigravity::PROFILE, &spec, &mut stop).await
             }
             Provider::Http => {
                 let endpoint = endpoint.ok_or(spec.missing_endpoint_msg)?;
@@ -552,31 +531,9 @@ pub(crate) async fn run_structured_tool<T: serde::de::DeserializeOwned>(
                     .timeout
                     .saturating_sub(Duration::from_secs(5))
                     .max(Duration::from_secs(30));
-                endpoint
-                    .complete_json(
-                        spec.tool_name,
-                        spec.tool_desc,
-                        spec.system,
-                        spec.prompt,
-                        spec.schema,
-                        http_timeout,
-                        spec.invalid_msg,
-                        &check,
-                    )
-                    .await
+                endpoint.complete_json(&spec, http_timeout, &check).await
             }
-            Provider::Codex => {
-                codex::structured_tool(
-                    spec.tool_name,
-                    spec.tool_desc,
-                    spec.system,
-                    spec.prompt,
-                    spec.schema,
-                    &mut stop,
-                    spec.invalid_msg,
-                )
-                .await
-            }
+            Provider::Codex => codex::structured_tool(&spec, &mut stop).await,
         }
     };
     let result = tokio::time::timeout(spec.timeout, fut)

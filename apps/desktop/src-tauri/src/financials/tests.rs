@@ -208,6 +208,19 @@ fn cross_verifies_against_sec_filings_and_restores_previous_row_on_undo() {
     .unwrap();
     assert_eq!(second["updated"], 1);
     let second_id = second["batchId"].as_str().unwrap().to_owned();
+    w.with(|c| {
+        let fin = read_one_financial(c, "NVDA", 2027, FiscalPeriod::Q2, Basis::Gaap, "2026-08-26")?
+            .expect("overwritten financial row");
+        assert_eq!(fin.verification, Verification::SecMatched);
+        assert_eq!(fin.source_type, super::schema::SourceType::SecFiling);
+        assert_eq!(fin.eps_diluted, Some(1.45));
+        assert_eq!(fin.batch_id, second_id);
+        let rows: i64 =
+            c.query_row("SELECT COUNT(*) FROM _company_financials", [], |r| r.get(0))?;
+        assert_eq!(rows, 1);
+        Ok(())
+    })
+    .unwrap();
     let undone = undo_batch(&w, &second_id).unwrap();
     assert_eq!(undone["restoredRows"], 1);
 
@@ -261,6 +274,27 @@ fn rejects_out_of_order_undo_for_financials_and_metrics_without_corrupting_newer
     let batch_a = submit(90_000.0, 80_000.0, "batch A");
     let batch_b = submit(95_000.0, 85_000.0, "batch B");
     let batch_c = submit(98_000.0, 88_000.0, "batch C");
+    w.with(|c| {
+        let metric = read_one_metric(
+            c,
+            "NVDA",
+            2027,
+            FiscalPeriod::Q2,
+            Basis::Gaap,
+            "data_center_revenue",
+            "2026-08-26",
+        )?
+        .expect("overwritten metric row");
+        assert_eq!(metric.value, 88_000.0);
+        assert_eq!(metric.batch_id, batch_c);
+        let rows: i64 =
+            c.query_row("SELECT COUNT(*) FROM _company_financial_metrics", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(rows, 1);
+        Ok(())
+    })
+    .unwrap();
 
     // Disjoint batch on another symbol can still be undone independently.
     let batch_d = save_batch(

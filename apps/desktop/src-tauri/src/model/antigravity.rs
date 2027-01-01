@@ -58,12 +58,13 @@ mod tests {
             approvals::ApprovalHub,
             chat_links::{links_for, Scope},
             cli::{self, CliChat},
-            Provider, Request,
+            Provider, Request, StructuredToolSpec,
         },
         sources::Sources,
         store,
         warehouse::dataset::Plan,
     };
+    use std::time::Duration;
     use tokio::{sync::watch, time::Instant};
 
     #[test]
@@ -107,18 +108,20 @@ mod tests {
         ])
         .to_string();
         let (_tx, mut stop) = watch::channel(false);
-        let plan: Plan = acp::structured_tool(
-            &PROFILE,
-            "submit_table_schema",
-            "提交设计好的本机 SQLite 表结构方案。所有字段必须严格符合参数 schema。",
-            &system,
-            &prompt,
-            output,
-            &mut stop,
-            "模型返回的表结构无效，未接入数据",
-        )
-        .await
-        .unwrap();
+        let spec = StructuredToolSpec {
+            tool_name: "submit_table_schema",
+            tool_desc: "提交设计好的本机 SQLite 表结构方案。所有字段必须严格符合参数 schema。",
+            system: &system,
+            prompt: &prompt,
+            schema: output,
+            timeout: Duration::from_secs(75),
+            timeout_msg: "error.schemaDesignTimeout",
+            invalid_msg: "模型返回的表结构无效，未接入数据",
+            missing_endpoint_msg: "error.reverifyApiSettings",
+        };
+        let plan: Plan = acp::structured_tool(&PROFILE, &spec, &mut stop)
+            .await
+            .unwrap();
         assert_eq!(plan.columns.len(), 3);
         assert_eq!(plan.time_column, "date");
         assert!(plan.history);

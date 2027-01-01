@@ -837,27 +837,23 @@ pub(super) async fn reply(
 /// Isolated single-turn structured tool call via Claude Code + local MCP bridge
 /// with all built-in tools, slash commands, hooks, and external MCP servers disabled.
 pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
-    tool_name: &str,
-    tool_desc: &str,
-    system: &str,
-    prompt: &str,
-    schema: Value,
+    spec: &super::StructuredToolSpec<'_>,
     stop: &mut watch::Receiver<bool>,
-    invalid_msg: &str,
 ) -> Result<T> {
     let exe = executable().ok_or_else(|| cli::cli_not_installed_err(DISPLAY_NAME, LOGIN_CMD))?;
     let temp_dir = tempfile::tempdir().map_err(|_| "error.cliTempDirFailed")?;
     let tool_defs = json!([{
-        "name": tool_name,
-        "description": tool_desc,
-        "inputSchema": schema
+        "name": spec.tool_name,
+        "description": spec.tool_desc,
+        "inputSchema": spec.schema
     }]);
     let bridge = McpBridge::start(tool_defs.clone()).await?;
     let (mut mcp_rx, _turn_guard) = bridge.activate(tool_defs.clone());
     let mcp_config = write_secure_json(temp_dir.path(), "mcp.json", &bridge.claude_config())?;
     let allowed = allowed_tools_arg(&tool_defs, false);
     let tool_system = format!(
-        "{system}\nCall the MCP tool `{tool_name}` directly to submit the final structured result strictly matching the schema, then reply briefly once accepted."
+        "{}\nCall the MCP tool `{}` directly to submit the final structured result strictly matching the schema, then reply briefly once accepted.",
+        spec.system, spec.tool_name
     );
 
     let mut cmd = base_command(&exe, temp_dir.path(), &tool_system, &mcp_config);
@@ -870,7 +866,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
         .arg(&allowed)
         .arg("--no-chrome");
 
-    let (mut child, mut lines, stderr_tail) = spawn_with_prompt(cmd, prompt).await?;
+    let (mut child, mut lines, stderr_tail) = spawn_with_prompt(cmd, spec.prompt).await?;
     let mut state = StreamState::default();
     let mut submitted: Option<T> = None;
     loop {
@@ -879,7 +875,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
             _ = stop.changed() => return Err("Stopped".into()),
             maybe_call = mcp_rx.recv() => {
                 if let Some(call) = maybe_call {
-                    let outcome = accept_structured_call(&call.name, tool_name, call.args, &mut submitted);
+                    let outcome = accept_structured_call(&call.name, spec.tool_name, call.args, &mut submitted);
                     let _ = call.reply.send(outcome);
                 }
             }
@@ -912,7 +908,7 @@ pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
         return Err(map_claude_error(Some(err), &stderr_hint));
     }
     let text = state.final_result.unwrap_or_default();
-    serde_json::from_str::<T>(strip_fences(&text)).map_err(|_| invalid_msg.into())
+    serde_json::from_str::<T>(strip_fences(&text)).map_err(|_| spec.invalid_msg.into())
 }
 
 #[cfg(test)]

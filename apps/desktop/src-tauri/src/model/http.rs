@@ -307,31 +307,17 @@ impl Endpoint {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn complete_json<T: serde::de::DeserializeOwned>(
         &self,
-        tool_name: &str,
-        tool_desc: &str,
-        system: &str,
-        prompt: &str,
-        schema: Value,
+        spec: &super::StructuredToolSpec<'_>,
         timeout: Duration,
-        invalid_msg: &str,
         check: impl Fn() -> Result<()>,
     ) -> Result<T> {
         let client = Self::build_client()?;
         let noop = |_: Value| {};
-        structured_with_tool(
-            &self.model,
-            tool_name,
-            tool_desc,
-            system,
-            prompt,
-            schema,
-            invalid_msg,
-            check,
-            |body| self.post(&client, body, &noop, String::new(), timeout),
-        )
+        structured_with_tool(&self.model, spec, check, |body| {
+            self.post(&client, body, &noop, String::new(), timeout)
+        })
         .await
     }
 
@@ -580,15 +566,9 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn structured_with_tool<T, F>(
     model: &str,
-    tool_name: &str,
-    tool_desc: &str,
-    system: &str,
-    prompt: &str,
-    schema: Value,
-    invalid_msg: &str,
+    spec: &super::StructuredToolSpec<'_>,
     check: impl Fn() -> Result<()>,
     mut post: impl FnMut(Value) -> F,
 ) -> Result<T>
@@ -596,18 +576,20 @@ where
     T: serde::de::DeserializeOwned,
     F: Future<Output = Result<(StatusCode, Vec<u8>)>>,
 {
-    let instructions =
-        format!("{system}\nCall the `{tool_name}` tool to submit the structured result; do not call other tools.");
+    let instructions = format!(
+        "{}\nCall the `{}` tool to submit the structured result; do not call other tools.",
+        spec.system, spec.tool_name
+    );
     let mut messages = vec![
         json!({"role":"system","content":instructions}),
-        json!({"role":"user","content":prompt}),
+        json!({"role":"user","content":spec.prompt}),
     ];
     let tools = json!([{
         "type": "function",
         "function": {
-            "name": tool_name,
-            "description": tool_desc,
-            "parameters": schema
+            "name": spec.tool_name,
+            "description": spec.tool_desc,
+            "parameters": spec.schema
         }
     }]);
     for _ in 0..4 {
@@ -636,14 +618,14 @@ where
                 let mut submitted: Option<T> = None;
                 let outcome = super::accept_structured_call(
                     name,
-                    tool_name,
+                    spec.tool_name,
                     function["arguments"].clone(),
                     &mut submitted,
                 );
                 if let Some(val) = submitted {
                     return Ok(val);
                 }
-                if name != tool_name {
+                if name != spec.tool_name {
                     return Err("error.httpToolNotAllowed".into());
                 }
                 messages.push(json!({
@@ -655,9 +637,10 @@ where
             continue;
         }
         let content = message["content"].as_str().unwrap_or_default();
-        return serde_json::from_str(super::strip_fences(content)).map_err(|_| invalid_msg.into());
+        return serde_json::from_str(super::strip_fences(content))
+            .map_err(|_| spec.invalid_msg.into());
     }
-    Err(invalid_msg.into())
+    Err(spec.invalid_msg.into())
 }
 
 #[cfg(test)]
@@ -1037,18 +1020,20 @@ mod tests {
 
     #[tokio::test]
     async fn http_schema_design_uses_submit_table_schema_with_autofix() {
-        let schema = crate::tools::parameters::<crate::warehouse::dataset::Plan>();
+        let spec = super::super::StructuredToolSpec {
+            tool_name: "submit_table_schema",
+            tool_desc: "提交最终的 SQLite 表结构设计，参数必须严格符合给定 JSON Schema。",
+            system: "schema",
+            prompt: "{\"columns\":[]}",
+            schema: crate::tools::parameters::<crate::warehouse::dataset::Plan>(),
+            timeout: Duration::from_secs(75),
+            timeout_msg: "error.schemaDesignTimeout",
+            invalid_msg: "模型返回的表结构无效，未接入数据",
+            missing_endpoint_msg: "error.reverifyApiSettings",
+        };
         let mut step = 0;
-        let plan: crate::warehouse::dataset::Plan = structured_with_tool(
-            "local",
-            "submit_table_schema",
-            "提交最终的 SQLite 表结构设计，参数必须严格符合给定 JSON Schema。",
-            "schema",
-            "{\"columns\":[]}",
-            schema,
-            "模型返回的表结构无效，未接入数据",
-            || Ok(()),
-            |body| {
+        let plan: crate::warehouse::dataset::Plan =
+            structured_with_tool("local", &spec, || Ok(()), |body| {
                 step += 1;
                 assert_eq!(body["tools"].as_array().unwrap().len(), 1);
                 assert_eq!(body["tools"][0]["function"]["name"], "submit_table_schema");
@@ -1068,10 +1053,9 @@ mod tests {
                     _ => panic!("unexpected step {step}"),
                 };
                 ready(Ok(response))
-            },
-        )
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
         assert_eq!(step, 2);
         assert_eq!(plan.primary_key, vec!["date"]);
         assert!(plan.history);

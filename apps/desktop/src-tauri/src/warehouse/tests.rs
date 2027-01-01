@@ -916,16 +916,17 @@ async fn schema_contract_matches_datasets_sql_and_pit_views() {
 
     // 1. Every PIT view must match its backing table in datasets.sql with 100% column parity.
     for v in query::PIT_VIEWS {
-        let actual_cols: BTreeSet<String> = s
+        let actual_col_order: Vec<String> = s
             .warehouse
             .with(|c| {
                 let mut stmt = c.prepare(&format!("PRAGMA table_info({})", v.internal))?;
                 let rows = stmt
                     .query_map([], |r| r.get::<_, String>(1))?
-                    .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
             .unwrap();
+        let actual_cols: BTreeSet<String> = actual_col_order.iter().cloned().collect();
         assert!(
             !actual_cols.is_empty(),
             "PIT backing table {} missing from datasets.sql",
@@ -966,6 +967,18 @@ async fn schema_contract_matches_datasets_sql_and_pit_views() {
                 combined, actual_cols,
                 "column drift detected between datasets.sql({}) and PIT_VIEWS({})",
                 v.internal, v.public
+            );
+            let expected_order: Vec<&str> = actual_col_order
+                .iter()
+                .map(String::as_str)
+                .filter(|col| !hidden.contains(*col))
+                .collect();
+            assert_eq!(
+                cols,
+                expected_order.as_slice(),
+                "public column order drift between datasets.sql({}) and PIT_VIEWS({})",
+                v.internal,
+                v.public
             );
         }
     }

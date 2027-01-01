@@ -27,7 +27,7 @@ use crate::{
         portfolio::{QueryHoldingsArgs, QuerySnapshotsArgs},
         Caller,
     },
-    warehouse::Warehouse,
+    warehouse::{mapped::mapped_row, Warehouse},
 };
 use chrono::{NaiveDate, Utc};
 use risk::PositionWeight;
@@ -36,68 +36,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Public columns exposed by `portfolio_holdings` view (excludes internal `batch_id`).
-pub(crate) const PUBLIC_HOLDING_COLUMNS: &[&str] = &[
-    "account_key",
-    "position_key",
-    "broker",
-    "account_id",
-    "symbol",
-    "underlying",
-    "name",
-    "asset_class",
-    "market",
-    "currency",
-    "quantity",
-    "avg_cost",
-    "market_price",
-    "cost_basis",
-    "market_value",
-    "unrealized_pnl",
-    "unrealized_pnl_pct",
-    "day_pnl",
-    "weight_pct",
-    "expiry",
-    "strike",
-    "put_call",
-    "as_of",
-    "observed_at",
-];
-
-/// Public columns exposed by `portfolio_cash` view (excludes internal `batch_id`).
-pub(crate) const PUBLIC_CASH_COLUMNS: &[&str] = &[
-    "account_key",
-    "currency",
-    "broker",
-    "account_id",
-    "amount",
-    "base_equivalent",
-    "as_of",
-    "observed_at",
-];
-
-/// Public columns exposed by `portfolio_snapshots` view (excludes internal `batch_id`).
-pub(crate) const PUBLIC_SNAPSHOT_COLUMNS: &[&str] = &[
-    "account_key",
-    "as_of",
-    "broker",
-    "account_id",
-    "account_name",
-    "account_type",
-    "base_currency",
-    "net_liquidation",
-    "total_cash",
-    "market_value",
-    "unrealized_pnl",
-    "realized_pnl",
-    "day_pnl",
-    "buying_power",
-    "positions_count",
-    "source_provider",
-    "notes",
-    "observed_at",
-];
 
 /// Public columns exposed by `portfolio_plans` view.
 pub(crate) const PUBLIC_PLAN_COLUMNS: &[&str] = &[
@@ -698,10 +636,6 @@ pub(crate) fn current_position_weights(
         latest_as_of,
     })
 }
-
-const HOLDING_COLS: &str = "account_key, position_key, broker, account_id, symbol, underlying, name, asset_class, market, currency, quantity, avg_cost, market_price, cost_basis, market_value, unrealized_pnl, unrealized_pnl_pct, day_pnl, weight_pct, expiry, strike, put_call, as_of, batch_id, observed_at";
-const SNAPSHOT_COLS: &str = "account_key, as_of, broker, account_id, account_name, account_type, base_currency, net_liquidation, total_cash, market_value, unrealized_pnl, realized_pnl, day_pnl, buying_power, positions_count, source_provider, notes, batch_id, observed_at";
-const CASH_COLS: &str = "account_key, currency, broker, account_id, amount, base_equivalent, as_of, batch_id, observed_at";
 
 const QTY_EPSILON: f64 = 1e-9;
 
@@ -1520,73 +1454,88 @@ pub(crate) fn query_snapshots(
     })
 }
 
-fn snapshot_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSnapshot> {
-    Ok(StoredSnapshot {
-        account_key: r.get(0)?,
-        as_of: r.get(1)?,
-        broker: r.get(2)?,
-        account_id: r.get(3)?,
-        account_name: r.get(4)?,
-        account_type: r.get(5)?,
-        base_currency: r.get(6)?,
-        net_liquidation: r.get(7)?,
-        total_cash: r.get(8)?,
-        market_value: r.get(9)?,
-        unrealized_pnl: r.get(10)?,
-        realized_pnl: r.get(11)?,
-        day_pnl: r.get(12)?,
-        buying_power: r.get(13)?,
-        positions_count: r.get(14)?,
-        source_provider: r.get(15)?,
-        notes: r.get(16)?,
-        batch_id: r.get(17)?,
-        observed_at: r.get(18)?,
-    })
-}
+mapped_row!(
+    StoredSnapshot,
+    "_portfolio_snapshots",
+    PUBLIC_SNAPSHOT_COLUMNS,
+    SNAPSHOT_COLS,
+    snapshot_from_row,
+    upsert_snapshot,
+    [account_key, as_of],
+    {
+        account_key,
+        as_of,
+        broker,
+        account_id,
+        account_name,
+        account_type,
+        base_currency,
+        net_liquidation,
+        total_cash,
+        market_value,
+        unrealized_pnl,
+        realized_pnl,
+        day_pnl,
+        buying_power,
+        positions_count,
+        source_provider,
+        notes,
+    }
+);
 
-fn holding_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredHolding> {
-    Ok(StoredHolding {
-        account_key: r.get(0)?,
-        position_key: r.get(1)?,
-        broker: r.get(2)?,
-        account_id: r.get(3)?,
-        symbol: r.get(4)?,
-        underlying: r.get(5)?,
-        name: r.get(6)?,
-        asset_class: r.get(7)?,
-        market: r.get(8)?,
-        currency: r.get(9)?,
-        quantity: r.get(10)?,
-        avg_cost: r.get(11)?,
-        market_price: r.get(12)?,
-        cost_basis: r.get(13)?,
-        market_value: r.get(14)?,
-        unrealized_pnl: r.get(15)?,
-        unrealized_pnl_pct: r.get(16)?,
-        day_pnl: r.get(17)?,
-        weight_pct: r.get(18)?,
-        expiry: r.get(19)?,
-        strike: r.get(20)?,
-        put_call: r.get(21)?,
-        as_of: r.get(22)?,
-        batch_id: r.get(23)?,
-        observed_at: r.get(24)?,
-    })
-}
+mapped_row!(
+    StoredHolding,
+    "_portfolio_holdings",
+    PUBLIC_HOLDING_COLUMNS,
+    HOLDING_COLS,
+    holding_from_row,
+    insert_holding,
+    [],
+    {
+        account_key,
+        position_key,
+        broker,
+        account_id,
+        symbol,
+        underlying,
+        name,
+        asset_class,
+        market,
+        currency,
+        quantity,
+        avg_cost,
+        market_price,
+        cost_basis,
+        market_value,
+        unrealized_pnl,
+        unrealized_pnl_pct,
+        day_pnl,
+        weight_pct,
+        expiry,
+        strike,
+        put_call,
+        as_of,
+    }
+);
 
-fn cash_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredCash> {
-    Ok(StoredCash {
-        account_key: r.get(0)?,
-        currency: r.get(1)?,
-        broker: r.get(2)?,
-        account_id: r.get(3)?,
-        amount: r.get(4)?,
-        base_equivalent: r.get(5)?,
-        as_of: r.get(6)?,
-        batch_id: r.get(7)?,
-        observed_at: r.get(8)?,
-    })
-}
+mapped_row!(
+    StoredCash,
+    "_portfolio_cash",
+    PUBLIC_CASH_COLUMNS,
+    CASH_COLS,
+    cash_from_row,
+    insert_cash,
+    [],
+    {
+        account_key,
+        currency,
+        broker,
+        account_id,
+        amount,
+        base_equivalent,
+        as_of,
+    }
+);
 
 fn read_account_holdings(
     c: &rusqlite::Connection,
@@ -1661,101 +1610,6 @@ fn replace_account_state(
     for c in cash {
         insert_cash(tx, c)?;
     }
-    Ok(())
-}
-
-fn upsert_snapshot(c: &rusqlite::Connection, s: &StoredSnapshot) -> rusqlite::Result<()> {
-    c.execute(
-        &format!(
-            "INSERT INTO _portfolio_snapshots({SNAPSHOT_COLS})
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
-             ON CONFLICT(account_key, as_of) DO UPDATE SET
-               broker=excluded.broker, account_id=excluded.account_id, account_name=excluded.account_name,
-               account_type=excluded.account_type, base_currency=excluded.base_currency,
-               net_liquidation=excluded.net_liquidation, total_cash=excluded.total_cash,
-               market_value=excluded.market_value, unrealized_pnl=excluded.unrealized_pnl,
-               realized_pnl=excluded.realized_pnl, day_pnl=excluded.day_pnl,
-               buying_power=excluded.buying_power, positions_count=excluded.positions_count,
-               source_provider=excluded.source_provider, notes=excluded.notes,
-               batch_id=excluded.batch_id, observed_at=excluded.observed_at"
-        ),
-        params![
-            s.account_key,
-            s.as_of,
-            s.broker,
-            s.account_id,
-            s.account_name,
-            s.account_type,
-            s.base_currency,
-            s.net_liquidation,
-            s.total_cash,
-            s.market_value,
-            s.unrealized_pnl,
-            s.realized_pnl,
-            s.day_pnl,
-            s.buying_power,
-            s.positions_count,
-            s.source_provider,
-            s.notes,
-            s.batch_id,
-            s.observed_at,
-        ],
-    )?;
-    Ok(())
-}
-
-fn insert_holding(c: &rusqlite::Connection, h: &StoredHolding) -> rusqlite::Result<()> {
-    c.execute(
-        &format!(
-            "INSERT INTO _portfolio_holdings({HOLDING_COLS})
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)"
-        ),
-        params![
-            h.account_key,
-            h.position_key,
-            h.broker,
-            h.account_id,
-            h.symbol,
-            h.underlying,
-            h.name,
-            h.asset_class,
-            h.market,
-            h.currency,
-            h.quantity,
-            h.avg_cost,
-            h.market_price,
-            h.cost_basis,
-            h.market_value,
-            h.unrealized_pnl,
-            h.unrealized_pnl_pct,
-            h.day_pnl,
-            h.weight_pct,
-            h.expiry,
-            h.strike,
-            h.put_call,
-            h.as_of,
-            h.batch_id,
-            h.observed_at,
-        ],
-    )?;
-    Ok(())
-}
-
-fn insert_cash(c: &rusqlite::Connection, cash: &StoredCash) -> rusqlite::Result<()> {
-    c.execute(
-        &format!("INSERT INTO _portfolio_cash({CASH_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"),
-        params![
-            cash.account_key,
-            cash.currency,
-            cash.broker,
-            cash.account_id,
-            cash.amount,
-            cash.base_equivalent,
-            cash.as_of,
-            cash.batch_id,
-            cash.observed_at,
-        ],
-    )?;
     Ok(())
 }
 
