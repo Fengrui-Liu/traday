@@ -2,16 +2,12 @@
 //! `agent-client-protocol` runtime in `model::acp`.
 use super::{
     acp::{self, AcpProfile},
-    agent_tools::AgentTools,
-    approvals::ApprovalHub,
-    cli::CliChat,
-    Request, Result,
+    Result,
 };
 use crate::store::Store;
 use agent_client_protocol::v1::schema::Meta;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use tokio::sync::watch;
 use uuid::Uuid;
 
 fn antigravity_system_meta(system: &str) -> Meta {
@@ -23,7 +19,7 @@ fn antigravity_system_meta(system: &str) -> Meta {
     meta
 }
 
-static PROFILE: AcpProfile = AcpProfile {
+pub(super) static PROFILE: AcpProfile = AcpProfile {
     provider: "antigravity",
     display_name: "Antigravity",
     folder: "Antigravity",
@@ -54,65 +50,21 @@ pub async fn capabilities(root: &Path) -> Result<acp::ProviderCapabilities> {
     acp::capabilities(&PROFILE, root).await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn reply(
-    system: &str,
-    req: &Request,
-    tools: &mut AgentTools<'_>,
-    public_data: bool,
-    approvals: &ApprovalHub,
-    stop: &mut watch::Receiver<bool>,
-    chat: Option<&CliChat>,
-) -> Result<String> {
-    acp::reply(
-        &PROFILE,
-        system,
-        req,
-        tools,
-        public_data,
-        approvals,
-        stop,
-        chat,
-    )
-    .await
-}
-
-/// Isolated single-turn structured tool call via Antigravity ACP + local MCP bridge.
-pub(super) async fn structured_tool<T: serde::de::DeserializeOwned>(
-    tool_name: &str,
-    tool_desc: &str,
-    system: &str,
-    prompt: &str,
-    schema: Value,
-    stop: &mut watch::Receiver<bool>,
-    invalid_msg: &str,
-) -> Result<T> {
-    acp::structured_tool(
-        &PROFILE,
-        tool_name,
-        tool_desc,
-        system,
-        prompt,
-        schema,
-        stop,
-        invalid_msg,
-    )
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         model::{
+            approvals::ApprovalHub,
             chat_links::{links_for, Scope},
-            cli, Provider,
+            cli::{self, CliChat},
+            Provider, Request,
         },
         sources::Sources,
         store,
         warehouse::dataset::Plan,
     };
-    use tokio::time::Instant;
+    use tokio::{sync::watch, time::Instant};
 
     #[test]
     fn agy_chat_links_are_unique_scoped_and_renamable() {
@@ -155,7 +107,8 @@ mod tests {
         ])
         .to_string();
         let (_tx, mut stop) = watch::channel(false);
-        let plan: Plan = structured_tool(
+        let plan: Plan = acp::structured_tool(
+            &PROFILE,
             "submit_table_schema",
             "提交设计好的本机 SQLite 表结构方案。所有字段必须严格符合参数 schema。",
             &system,

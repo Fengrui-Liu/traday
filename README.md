@@ -21,7 +21,7 @@
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20React%2019%20%2B%20Rust-555.svg" alt="Tauri 2 + React 19 + Rust" />
 </p>
 
-**Traday** keeps research boards, investment notes, news and research methods together on your Mac. You can write a journal without an AI account. Connect a model when you want to compare evidence or challenge a thesis.
+**Traday** keeps research boards, investment notes, news and research methods together on your Mac. Connect a local CLI or compatible AI model to draft and challenge theses through conversation, review and confirm before saving, and browse, edit, or revisit your local history anytime.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/journal-en-dark.png" />
@@ -41,9 +41,9 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-1. Press **⌘2** to open the journal and choose **Log First Entry**. You can also press **⌘J** from the workspace.
-2. Enter a ticker and write down your thesis. Optionally add what would change your mind and when to revisit it. Save the entry.
-3. Open the entry to review it. As your journal grows, use ↑↓ to compare dates and ←→ to switch between companies on a given date.
+1. Open **Settings** (`⌘,`) to connect Codex CLI, Claude Code, Antigravity CLI, or a compatible/local HTTP model (such as Ollama or LM Studio).
+2. Press **⌘2** to open the journal or **⌘J** to focus the assistant, describe your ticker and thesis in chat, then review/edit the drafted fields and confirm to save.
+3. Open any saved entry to edit, record a review verdict, or navigate with ↑↓ across dates and ←→ across companies on a given date.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/detail-en-dark.png" />
@@ -67,7 +67,7 @@ For SEC filings, you can set `TRADAY_SEC_USER_AGENT` to a contact email. SEC rec
 
 Workspace records and cached datasets live in local SQLite files. When you use AI, the selected runtime can receive conversation context, journal records and news. A local command-line client can use a remote service. Review [data flows and credentials](docs/PRIVACY.md) before connecting a provider or MCP server.
 
-Traday is a research aid. It provides no order execution or brokerage integration. Screenshots use fictional records. Neither these records nor model output constitutes investment advice.
+Traday is a research aid. It supports read-only brokerage portfolio snapshots via local CLI MCP/Connector integrations, never stores brokerage credentials, and provides no order execution, modification, or cancellation. Screenshots use fictional records. Neither these records nor model output constitutes investment advice.
 
 ## Keyboard Shortcuts
 
@@ -75,7 +75,7 @@ Traday is a research aid. It provides no order execution or brokerage integratio
 | --- | --- |
 | `⌘K` | Search workspace (boards, cards, journal, news, methods) |
 | `⌘1` / `⌘2` / `⌘3` / `⌘4` | Switch between Boards, Journal, News Feed, and Methods |
-| `⌘J` | Quick-log a new Investment Journal entry |
+| `⌘J` | Open Investment Journal and focus Research Assistant to draft an entry |
 | `⌘N` / `⇧⌘N` | Focus Research Assistant / Start new chat |
 | `⌥⌘S` / `⌥⌘I` | Toggle left sidebar / Toggle right assistant pane |
 | `⌥⌘N` | Create a new board |

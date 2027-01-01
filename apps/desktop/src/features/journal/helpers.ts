@@ -1,8 +1,6 @@
 import type { Method } from "../methods/methods"
 import { isPseudoNewsSymbol, type NewsStory } from "../news/types"
-import { freshEntry } from "./drafts"
-import { todayIso } from "./format"
-import type { EntityLink, JournalBundle, JournalEntry, JournalQuote } from "./types"
+import type { EntityLink, JournalBundle, JournalEntry } from "./types"
 
 /** Splits tracked journal tickers into sorted holdings vs watchlist groups (excluding abandoned). */
 export function groupJournalTickers(bundle: JournalBundle): { holdings: string[]; watchlist: string[] } {
@@ -42,43 +40,30 @@ export function groupJournalTickers(bundle: JournalBundle): { holdings: string[]
   return { holdings, watchlist }
 }
 
-/** Builds a draft journal entry pre-populated with a quoted news story and latest ticker context. */
-export function entryFromNewsStory(
-  story: NewsStory,
-  bundle: JournalBundle,
-  quotes: Record<string, JournalQuote>,
-  formatSourcePrefix: (publisher: string, link: string) => string,
-): JournalEntry {
-  const primarySym = story.symbols.find((s) => !isPseudoNewsSymbol(s)) ?? ""
-  const dateStr = story.publishedAt ? story.publishedAt.slice(0, 10) : todayIso()
-  const prev = primarySym
-    ? bundle.entries
-        .filter((e) => e.symbol === primarySym)
-        .sort((a, b) => b.sessionDate.localeCompare(a.sessionDate))[0]
-    : undefined
-  const ticker = primarySym ? bundle.tickers.find((t) => t.symbol === primarySym) : undefined
-  const live = primarySym ? quotes[primarySym] : undefined
-  const draft = freshEntry(primarySym, todayIso(), prev, ticker)
-  if (live) {
-    draft.anchorPrice = live.close
-    draft.anchorChangePct = live.changePct
+const SAFE_TICKER_RE = /^[A-Z0-9][A-Z0-9.-]{0,14}$/
+
+export type NewsJournalPrefillFormat = {
+  withSymbols: (symbols: string) => string
+  noSymbols: () => string
+}
+
+/** Builds a concise assistant composer prefill prompt (never auto-sent) without splicing untrusted
+ *  news titles or links into user instructions; structured `news.quoted` carries title, tickers, date, and URL. */
+export function buildNewsJournalPrefill(story: NewsStory, format: NewsJournalPrefillFormat): string {
+  const seen = new Set<string>()
+  const symbols: string[] = []
+  for (const raw of story.symbols) {
+    const trimmed = raw.trim()
+    if (!trimmed || isPseudoNewsSymbol(trimmed)) continue
+    const sym = trimmed.toUpperCase()
+    if (!SAFE_TICKER_RE.test(sym) || seen.has(sym)) continue
+    seen.add(sym)
+    symbols.push(sym)
   }
-  draft.summary = story.title.slice(0, 240)
-  draft.analysis = [story.title, story.summary, formatSourcePrefix(story.publisher, story.link)]
-    .filter(Boolean)
-    .join("\n\n")
-  draft.catalysts = [
-    {
-      title: story.title.slice(0, 96),
-      date: /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : todayIso(),
-      publishedDate: /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : "",
-      kind: "past" as const,
-      note: story.publisher,
-      sourceUrl: /^https:\/\//i.test(story.link) ? story.link : "",
-    },
-    ...draft.catalysts,
-  ].slice(0, 12)
-  return draft
+  if (symbols.length > 0) {
+    return format.withSymbols(symbols.join(", "))
+  }
+  return format.noSymbols()
 }
 
 export type LinkedMethodLookup = {

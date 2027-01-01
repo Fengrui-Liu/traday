@@ -2,7 +2,6 @@ import {
   createEntityLink,
   deleteEntityLink,
   fetchJournalQuotes,
-  journalDayHistory,
   journalEntryHistory,
   listJournal,
   saveJournalDay,
@@ -11,6 +10,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   buildMatrixModel,
+  DEFAULT_MATRIX_FILTERS,
   type CreateEntityLinkInput,
   type JournalBundle,
   type JournalDay,
@@ -40,11 +40,13 @@ const JOURNAL_LIVE_REFRESH_MS = 5 * 60 * 1000
 
 export function useJournal(epoch: number, active = true) {
   const [bundle, setBundle] = useState<JournalBundle>({
+    asOfDate: "",
     entries: [],
     days: [],
     tickers: [],
     holdings: [],
     realizations: {},
+    reviewDueIds: [],
     links: [],
   })
   const [quotes, setQuotes] = useState<Record<string, JournalQuote>>({})
@@ -54,16 +56,7 @@ export function useJournal(epoch: number, active = true) {
   const [view, setView] = useState<JournalViewState>({ mode: "matrix" })
   const [selectedCell, setSelectedCell] = useState<{ symbol: string; sessionDate: string } | null>(null)
   const [hideWeight, setHideWeight] = useState(false)
-  const [filters, setFilters] = useState<MatrixFilters>({
-    query: "",
-    fromDate: "",
-    toDate: "",
-    sort: "stance",
-    onlyReview: false,
-    onlyHeld: false,
-    onlyAbandoned: false,
-    onlyExited: false,
-  })
+  const [filters, setFilters] = useState<MatrixFilters>(DEFAULT_MATRIX_FILTERS)
   const [entryEditor, setEntryEditor] = useState<JournalEntryEditorState | null>(null)
   const [dayEditor, setDayEditor] = useState<JournalDayEditorState | null>(null)
   const quoteRun = useRef(0)
@@ -288,7 +281,6 @@ export function useJournal(epoch: number, active = true) {
     linkEntity,
     unlinkEntity,
     journalEntryHistory,
-    journalDayHistory,
     openDetail,
     openDay,
     backToMatrix,

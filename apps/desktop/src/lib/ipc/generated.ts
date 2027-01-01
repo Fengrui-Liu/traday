@@ -120,7 +120,7 @@ export type ClaimRealization = { claimId: string, role: string, metric: string, 
 
 export type JournalRealization = { status: RealizationStatus, targetDate: string, horizonDays?: number | null, horizonUnit: HorizonUnit, comparabilityKey: string, daysRemaining?: number | null, anchorPrice?: number | null, realizedDate?: string | null, realizedPrice?: number | null, realizedReturnPct?: number | null, nearestTier?: RealizationTier | null, claimRealizations: Array<ClaimRealization>, };
 
-export type JournalBundle = { entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, holdings: Array<JournalHolding>, realizations: { [key in string]: JournalRealization }, links: Array<EntityLink>, };
+export type JournalBundle = { asOfDate: string, entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, holdings: Array<JournalHolding>, realizations: { [key in string]: JournalRealization }, reviewDueIds: Array<string>, links: Array<EntityLink>, };
 
 export type JournalProposal = { symbol: string, companyName?: string, sessionDate: string, stance: Stance, direction?: ResearchDirection | null, conviction?: Conviction | null, anchorPrice?: number | null, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetHorizonUnit: HorizonUnit, targetDate?: string, targetCalendarVersion?: string, summary: string, analysis?: string, invalidation?: string, reviewDate?: string, reviewNote?: string, claims: Array<ResearchClaim>, methodLinks: Array<MethodLinkInput>, quote?: string, };
 

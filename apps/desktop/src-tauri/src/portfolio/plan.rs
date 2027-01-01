@@ -251,11 +251,13 @@ fn resolve_symbol_attributes<'a>(
 
     for sym in targets {
         let entry = out.entry(sym.clone()).or_default();
-        if let Some(inferred_market) = crate::sources::infer_symbol_market(&sym) {
-            merge_holding_attr(entry, "market", inferred_market.to_owned());
+        let (inferred_market, inferred_currency) =
+            crate::sources::infer_symbol_market_and_currency(&sym);
+        if let Some(market) = inferred_market {
+            merge_holding_attr(entry, "market", market.to_owned());
         }
-        if let Some(inferred_currency) = crate::sources::infer_symbol_currency(&sym) {
-            merge_holding_attr(entry, "currency", inferred_currency.to_owned());
+        if let Some(currency) = inferred_currency {
+            merge_holding_attr(entry, "currency", currency.to_owned());
         }
     }
     Ok(out)
@@ -646,6 +648,7 @@ fn decode_plan_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PortfolioPlan> {
     })
 }
 
+#[cfg(test)]
 pub fn list_portfolio_plans(
     warehouse: &Warehouse,
     account_scope: Option<&str>,

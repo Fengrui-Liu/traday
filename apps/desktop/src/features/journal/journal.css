@@ -1150,6 +1150,21 @@
   gap: 7px;
   flex-wrap: wrap;
 }
+.jd-defer-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.jd-defer-picker input[type="date"] {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--bg);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+}
 
 /* History & Methods Tabs */
 .jd-history-list,
@@ -1386,11 +1401,6 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
-}
-.jf-grid-2-tight {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
 }
 .jf-target-box {
   padding: 11px 13px;

@@ -6,7 +6,6 @@ import type { QueryResult } from "../../openui/opendashboards"
 import type { Script } from "../../openui/scripts"
 import type { Catalog } from "../workspace"
 import type {
-  Broker,
   CliBrokeragesSnapshot,
   HttpConnectionInput,
   McpInput,
@@ -169,9 +168,6 @@ export const undoPortfolioBatch = (batchId: string) =>
     restoredCash: number
     restoredSnapshot: boolean
   }>("undo_portfolio_batch", { batchId })
-
-export const listPortfolioPlans = (accountScope?: string | null) =>
-  invoke<PortfolioPlan[]>("list_portfolio_plans", { accountScope: accountScope ?? null })
 
 export const savePortfolioPlan = (proposal: PortfolioPlanProposal) =>
   mutate<PortfolioPlan>("save_portfolio_plan", { proposal })

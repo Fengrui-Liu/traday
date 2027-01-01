@@ -10,7 +10,6 @@ use crate::{
     },
     links::{EntityKind, EntityLinkQuery, LinkRelation},
 };
-use chrono::NaiveDate;
 use rusqlite::OptionalExtension;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -179,7 +178,9 @@ pub(crate) fn source() -> ConnectionSource {
                             }));
                         };
                         let bundle = enrich_bundle(store.journal_bundle()?, &ctx.sources.warehouse);
-                        let today_parsed = NaiveDate::parse_from_str(&today, "%Y-%m-%d").ok();
+                        let today = bundle.as_of_date.clone();
+                        let due_ids: BTreeSet<&str> =
+                            bundle.review_due_ids.iter().map(String::as_str).collect();
                         let sym_filter = args
                             .symbol
                             .as_deref()
@@ -220,15 +221,8 @@ pub(crate) fn source() -> ConnectionSource {
                                     continue;
                                 }
                             }
-                            if args.only_due {
-                                let review_due = today_parsed
-                                    .zip(NaiveDate::parse_from_str(&entry.review_date, "%Y-%m-%d").ok())
-                                    .is_some_and(|(t, r)| (r - t).num_days() <= 30);
-                                let target_due = !entry.target_date.is_empty()
-                                    && entry.target_date.as_str() <= today.as_str();
-                                if !review_due && !target_due {
-                                    continue;
-                                }
+                            if args.only_due && !due_ids.contains(entry.id.as_str()) {
+                                continue;
                             }
                             selected.push(entry);
                         }

@@ -9,8 +9,6 @@ import {
   formatShortMonthDay,
   formatSignedPct,
   freshDay,
-  hasPendingReview,
-  todayIso,
   type JournalEntry,
 } from "./index"
 import type { JournalStore } from "./useJournal"
@@ -25,7 +23,7 @@ export function DailyLayeredView({
   askAssistant: () => void
 }) {
   const { t } = useTranslation()
-  const today = useMemo(() => todayIso(), [])
+  const today = journal.matrix.asOfDate
   const day = journal.matrix.daysByDate.get(sessionDate) ?? freshDay(sessionDate)
 
   const allDates = journal.matrix.dates
@@ -41,7 +39,7 @@ export function DailyLayeredView({
     [journal.bundle.entries, sessionDate],
   )
 
-  const reviewCount = entries.filter((e) => hasPendingReview(e, today)).length
+  const reviewCount = entries.filter((e) => journal.matrix.latestDueIds.has(e.id)).length
 
   return (
     <div className="wp-page jd-root">
@@ -231,9 +229,9 @@ export function DailyLayeredView({
                 </thead>
                 <tbody>
                   {entries.map((e) => {
-                    const price = e.anchorPrice ?? journal.quotes[e.symbol]?.close ?? null
+                    const price = e.anchorPrice ?? null
                     const chg = e.anchorChangePct ?? null
-                    const pending = hasPendingReview(e, today)
+                    const pending = journal.matrix.latestDueIds.has(e.id)
                     return (
                       <tr key={e.id} onClick={() => journal.openDetail(e)}>
                         <td>

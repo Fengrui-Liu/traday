@@ -11,7 +11,7 @@ use crate::warehouse::Warehouse;
 use chrono::Utc;
 pub use feed::Endpoint;
 pub use mcp::McpInput;
-pub(crate) use prices::{classify_market_symbol, infer_symbol_currency, infer_symbol_market};
+pub(crate) use prices::{classify_market_symbol, infer_symbol_market_and_currency};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

@@ -1,12 +1,5 @@
 import { tr } from "../../lib/i18n"
-import type {
-  Stance,
-  Conviction,
-  EvidenceStatus,
-  JournalEntry,
-  LinkRelation,
-  ResearchDirection,
-} from "./types"
+import type { Stance, Conviction, EvidenceStatus, JournalEntry, ResearchDirection } from "./types"
 export const stanceLabel: Record<Stance, string> = {
   get holding() {
     return tr("journal.stance.holding")
@@ -56,33 +49,6 @@ export const directionLabel: Record<ResearchDirection, string> = {
   },
 }
 
-export const linkRelationLabel: Record<LinkRelation, string> = {
-  get applies_method() {
-    return tr("links.relation.applies_method")
-  },
-  get ignores_method() {
-    return tr("links.relation.ignores_method")
-  },
-  get supports() {
-    return tr("links.relation.supports")
-  },
-  get refutes() {
-    return tr("links.relation.refutes")
-  },
-  get cites_evidence() {
-    return tr("links.relation.cites_evidence")
-  },
-  get transmits_event() {
-    return tr("links.relation.transmits_event")
-  },
-  get supersedes() {
-    return tr("links.relation.supersedes")
-  },
-  get backs_allocation() {
-    return tr("links.relation.backs_allocation")
-  },
-}
-
 export const evidenceLabel: Record<EvidenceStatus, string> = {
   get support() {
     return tr("journal.evidence.support")
@@ -95,12 +61,26 @@ export const evidenceLabel: Record<EvidenceStatus, string> = {
   },
 }
 
+export function usEasternTodayIso(now = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(now)
+    const year = parts.find((p) => p.type === "year")?.value
+    const month = parts.find((p) => p.type === "month")?.value
+    const day = parts.find((p) => p.type === "day")?.value
+    if (year && month && day) return `${year}-${month}-${day}`
+  } catch {
+    // Fallback to UTC date if Intl timeZone data is unavailable.
+  }
+  return now.toISOString().slice(0, 10)
+}
+
 export function todayIso() {
-  const now = new Date()
-  const y = now.getFullYear()
-  const m = String(now.getMonth() + 1).padStart(2, "0")
-  const d = String(now.getDate()).padStart(2, "0")
-  return `${y}-${m}-${d}`
+  return usEasternTodayIso()
 }
 
 export function formatPrice(value?: number | null) {
@@ -172,15 +152,11 @@ export function isCarriedJudgment(entry: JournalEntry) {
   return !stanceChanged && entry.reviewVerdict === "keep"
 }
 
-export function hasPendingReview(entry: JournalEntry, today = todayIso()) {
-  if (entry.reviewDate) {
-    const diff = daysUntil(entry.reviewDate, today)
-    if (diff !== null && diff <= 30) return true
-  }
-  if (entry.targetDate && entry.targetDate <= today && !entry.reviewVerdict) {
-    return true
-  }
-  return false
+export function isReviewDateDueForCompletion(reviewDate: string, today = todayIso()) {
+  const trimmed = reviewDate.trim()
+  if (!trimmed) return false
+  const diff = daysUntil(trimmed, today)
+  return diff !== null && diff <= 30
 }
 
 /**

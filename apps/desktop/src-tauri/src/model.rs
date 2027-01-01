@@ -224,13 +224,38 @@ struct SourceHints {
     sec_cooldown_secs: Option<i64>,
 }
 
+/// Serializes the active turn's tool catalog for the system prompt.
+/// For HTTP native tool-calling turns (`Provider::Http` with active tools), `body["tools"]`
+/// already transmits every tool's full `description` and `parameters` schema, so we remove ONLY
+/// those two duplicated fields from each serialized tool object while preserving every other field
+/// (including `name`, `output`, `callers` even when empty, `connection`, and `external`).
+/// CLI providers and non-tool paths remain untouched.
+fn prompt_tool_catalog(provider: Provider, tools: &[crate::tools::ToolSpec]) -> String {
+    if provider == Provider::Http && !tools.is_empty() {
+        let compact: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .map(|mut v| {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("description");
+                    obj.remove("parameters");
+                }
+                v
+            })
+            .collect();
+        serde_json::to_string(&compact).unwrap_or_else(|_| "[]".into())
+    } else {
+        serde_json::to_string(tools).unwrap_or_else(|_| "[]".into())
+    }
+}
+
 fn instructions(
     req: &Request,
     tools: &[crate::tools::ToolSpec],
     public_data: bool,
     hints: SourceHints,
 ) -> String {
-    let tools = serde_json::to_string(tools).unwrap_or_else(|_| "[]".into());
+    let tools = prompt_tool_catalog(req.provider, tools);
     let guide = if req.guide.is_empty() {
         crate::openui::GUIDE
     } else {
@@ -509,7 +534,8 @@ pub(crate) async fn run_structured_tool<T: serde::de::DeserializeOwned>(
                 .await
             }
             Provider::Antigravity => {
-                antigravity::structured_tool(
+                acp::structured_tool(
+                    &antigravity::PROFILE,
                     spec.tool_name,
                     spec.tool_desc,
                     spec.system,
@@ -630,7 +656,8 @@ pub async fn reply(
                 None => None,
                 Some(_) => return Err("error.sessionMismatch".into()),
             };
-            antigravity::reply(
+            acp::reply(
+                &antigravity::PROFILE,
                 &system,
                 req,
                 &mut tools,
@@ -976,5 +1003,123 @@ mod tests {
             "Preview ready. Please review and confirm."
         );
         assert_eq!(preview_ready_reply("zh-CN"), "已生成预览，请确认。");
+    }
+
+    #[test]
+    fn http_native_tool_prompt_deduplicates_schema_while_cli_and_native_tools_stay_complete() {
+        let sources = Sources::default();
+        let make_req = |provider: &str| -> Request {
+            serde_json::from_value(json!({
+                "provider": provider,
+                "question": "查看 NVDA 股价和日记",
+                "guide": "OPENUI_GUIDE_MARKER",
+                "current": "board-1",
+                "runId": "r-dedup",
+                "history": "",
+                "workspace": {"boards": []},
+                "date": "2026-04-06",
+                "epoch": 0,
+                "locale": "zh-CN"
+            }))
+            .unwrap()
+        };
+        let http_req = make_req("http");
+        let http_tools = AgentTools::new(&sources, &http_req).unwrap();
+        assert!(!http_tools.definitions.is_empty());
+
+        let http_prompt = instructions(
+            &http_req,
+            &http_tools.definitions,
+            true,
+            SourceHints::default(),
+        );
+        assert!(http_prompt.contains("OPENUI_GUIDE_MARKER"));
+
+        // Extract the JSON tool catalog embedded in the HTTP prompt.
+        let catalog_start = http_prompt
+            .find("本轮工具目录 [")
+            .expect("HTTP prompt must retain active turn tool catalog");
+        let after = &http_prompt[catalog_start + "本轮工具目录 ".len()..];
+        let catalog_end = after.find('\n').unwrap_or(after.len());
+        let http_catalog: Vec<Value> = serde_json::from_str(&after[..catalog_end]).unwrap();
+        assert_eq!(http_catalog.len(), http_tools.definitions.len());
+
+        // Positive: HTTP prompt strips duplicated `description` and `parameters` while preserving
+        // active tool names, `callers`, `connection`, `output`, and `external`.
+        for (compact, full) in http_catalog.iter().zip(&http_tools.definitions) {
+            assert_eq!(compact["name"], full.name);
+            assert!(compact.get("description").is_none());
+            assert!(compact.get("parameters").is_none());
+            assert_eq!(compact["callers"], json!(full.callers));
+            if let Some(ref conn) = full.connection {
+                assert_eq!(compact["connection"], json!(conn));
+            }
+            if let Some(ref output) = full.output {
+                assert_eq!(&compact["output"], output);
+            }
+            if let Some(ext) = full.external {
+                assert_eq!(compact["external"], json!(ext));
+            }
+        }
+
+        // Positive: native OpenAI `tools` payload retains complete `name`, `description`, `parameters`.
+        let native_tools = http_tools.chat_completions();
+        let native_arr = native_tools.as_array().unwrap();
+        assert_eq!(native_arr.len(), http_tools.definitions.len());
+        for (native, full) in native_arr.iter().zip(&http_tools.definitions) {
+            assert_eq!(native["function"]["name"], full.name);
+            assert_eq!(native["function"]["description"], full.description);
+            assert_eq!(native["function"]["parameters"], full.parameters);
+        }
+
+        // Negative contrast: CLI providers keep full `description` and `parameters` unchanged.
+        for cli_provider in ["codex", "claude", "antigravity"] {
+            let cli_req = make_req(cli_provider);
+            let cli_tools = AgentTools::new(&sources, &cli_req).unwrap();
+            let cli_prompt = instructions(
+                &cli_req,
+                &cli_tools.definitions,
+                true,
+                SourceHints::default(),
+            );
+            assert!(
+                http_prompt.len() < cli_prompt.len(),
+                "HTTP prompt should be smaller than {cli_provider} prompt"
+            );
+            let start = cli_prompt.find("本轮工具目录 [").unwrap();
+            let slice = &cli_prompt[start + "本轮工具目录 ".len()..];
+            let end = slice.find('\n').unwrap_or(slice.len());
+            let cli_catalog: Vec<Value> = serde_json::from_str(&slice[..end]).unwrap();
+            assert!(cli_catalog
+                .iter()
+                .all(|item| item.get("description").is_some() && item.get("parameters").is_some()));
+        }
+
+        // Negative contrast: non-tool HTTP prompt (`tools = &[]`) keeps empty catalog cleanly.
+        let non_tool_http = instructions(&http_req, &[], true, SourceHints::default());
+        assert!(non_tool_http.contains("本轮工具目录 []"));
+
+        // Verify empty `callers` and arbitrary serialized ToolSpec fields are preserved intact
+        // (only `description` and `parameters` are removed, no field whitelist).
+        let empty_callers_tool = crate::tools::ToolSpec {
+            name: "empty_callers_probe".into(),
+            description: "should be stripped".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+            output: Some(json!({"ok": "boolean"})),
+            callers: vec![],
+            connection: Some("probe".into()),
+            external: Some(false),
+        };
+        let probe_catalog: Vec<Value> =
+            serde_json::from_str(&prompt_tool_catalog(Provider::Http, &[empty_callers_tool]))
+                .unwrap();
+        assert_eq!(probe_catalog.len(), 1);
+        assert_eq!(probe_catalog[0]["name"], "empty_callers_probe");
+        assert!(probe_catalog[0].get("description").is_none());
+        assert!(probe_catalog[0].get("parameters").is_none());
+        assert_eq!(probe_catalog[0]["callers"], json!([]));
+        assert_eq!(probe_catalog[0]["connection"], "probe");
+        assert_eq!(probe_catalog[0]["external"], false);
+        assert_eq!(probe_catalog[0]["output"], json!({"ok": "boolean"}));
     }
 }

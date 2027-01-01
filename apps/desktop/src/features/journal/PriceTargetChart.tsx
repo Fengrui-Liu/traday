@@ -17,11 +17,13 @@ export function PriceTargetChart({
   entry,
   history,
   livePrice,
+  liveDate,
   onSelectEntry,
 }: {
   entry: JournalEntry
   history: JournalEntry[]
   livePrice: number | null
+  liveDate?: string
   onSelectEntry: (target: JournalEntry) => void
 }) {
   const { t } = useTranslation()
@@ -29,6 +31,7 @@ export function PriceTargetChart({
   const basePct = upsidePct(entry.targetBase, livePrice)
   const bullPct = upsidePct(entry.targetBull, livePrice)
   const pinPos = rulerPosition(livePrice, entry.targetBear, entry.targetBase, entry.targetBull)
+  const pctTone = (pct: number | null) => (pct === null ? "is-flat" : pct >= 0 ? "is-up" : "is-down")
 
   // Keep up to the 8 most recent chronological sessions that carry price or target numbers.
   const chronological = history
@@ -62,6 +65,7 @@ export function PriceTargetChart({
           entry={entry}
           points={chronological}
           livePrice={livePrice}
+          liveDate={liveDate}
           onSelectEntry={onSelectEntry}
         />
       ) : (
@@ -74,7 +78,12 @@ export function PriceTargetChart({
             {pinPos !== null && livePrice !== null && (
               <div className="jd-ruler-pin" style={{ left: `${pinPos}%` }}>
                 <span className="jd-pin-tag">
-                  {t("journal.detail.livePricePin", { price: formatPrice(livePrice) })}
+                  {liveDate
+                    ? t("journal.detail.liveClosePin", {
+                        price: formatPrice(livePrice),
+                        date: formatShortMonthDay(liveDate),
+                      })
+                    : t("journal.detail.livePricePin", { price: formatPrice(livePrice) })}
                 </span>
                 <span className="jd-pin-dot" />
               </div>
@@ -85,27 +94,21 @@ export function PriceTargetChart({
 
       {/* Borderless 3-column Bear / Base / Bull strip */}
       <div className="jd-tier-strip" aria-label={t("journal.tier.aria")}>
-        <div className="jd-tier-cell">
-          <span className="jd-tier-k">{t("journal.tier.bear")}</span>
-          <span className="jd-tier-val">
-            <strong>{formatTargetPrice(entry.targetBear)}</strong>
-            <em className={(bearPct ?? 0) >= 0 ? "is-up" : "is-down"}>{formatSignedPct(bearPct, 1)}</em>
-          </span>
-        </div>
-        <div className="jd-tier-cell is-base">
-          <span className="jd-tier-k">{t("journal.tier.baseAnchor")}</span>
-          <span className="jd-tier-val">
-            <strong>{formatTargetPrice(entry.targetBase)}</strong>
-            <em className={(basePct ?? 0) >= 0 ? "is-up" : "is-down"}>{formatSignedPct(basePct, 1)}</em>
-          </span>
-        </div>
-        <div className="jd-tier-cell">
-          <span className="jd-tier-k">{t("journal.tier.bull")}</span>
-          <span className="jd-tier-val">
-            <strong>{formatTargetPrice(entry.targetBull)}</strong>
-            <em className={(bullPct ?? 0) >= 0 ? "is-up" : "is-down"}>{formatSignedPct(bullPct, 1)}</em>
-          </span>
-        </div>
+        {(
+          [
+            ["bear", t("journal.tier.bear"), entry.targetBear, bearPct],
+            ["base", t("journal.tier.baseAnchor"), entry.targetBase, basePct],
+            ["bull", t("journal.tier.bull"), entry.targetBull, bullPct],
+          ] as const
+        ).map(([key, label, price, pct]) => (
+          <div key={key} className={"jd-tier-cell" + (key === "base" ? " is-base" : "")}>
+            <span className="jd-tier-k">{label}</span>
+            <span className="jd-tier-val">
+              <strong>{formatTargetPrice(price)}</strong>
+              <em className={pctTone(pct)}>{formatSignedPct(pct, 1)}</em>
+            </span>
+          </div>
+        ))}
       </div>
     </div>
   )
@@ -115,11 +118,13 @@ function TrajectorySvg({
   entry,
   points,
   livePrice,
+  liveDate,
   onSelectEntry,
 }: {
   entry: JournalEntry
   points: JournalEntry[]
   livePrice: number | null
+  liveDate?: string
   onSelectEntry: (target: JournalEntry) => void
 }) {
   const { t } = useTranslation()
@@ -276,6 +281,11 @@ function TrajectorySvg({
 
         {yLive !== null && livePrice !== null && (
           <g className="jd-traj-live-pill">
+            {liveDate && (
+              <title>
+                {t("journal.detail.liveClose", { price: formatPrice(livePrice), date: liveDate })}
+              </title>
+            )}
             <rect
               x={xEnd + 16}
               y={Math.max(4, Math.min(yBottom - 16, yLive - 10))}

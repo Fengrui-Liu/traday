@@ -10,15 +10,15 @@ mod plan;
 pub mod risk;
 
 pub use plan::{
-    build_portfolio_plan_proposal, list_portfolio_plans, portfolio_context_fingerprint,
-    save_portfolio_plan, PortfolioPlan, PortfolioPlanProposal,
+    build_portfolio_plan_proposal, portfolio_context_fingerprint, save_portfolio_plan,
+    PortfolioPlan, PortfolioPlanProposal,
 };
 pub(crate) use plan::{
     evaluate_target_portfolio, query_plan_diff, validate_rebalance_current,
     ProposePortfolioPlanArgs, PLAN_DIFF_COLUMNS,
 };
 #[cfg(test)]
-pub use plan::{PlanAllocation, PlanDiffRow, ScenarioBridge};
+pub use plan::{list_portfolio_plans, PlanAllocation, PlanDiffRow, ScenarioBridge};
 
 use crate::{
     model::Result,

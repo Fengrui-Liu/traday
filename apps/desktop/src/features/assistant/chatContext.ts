@@ -1,4 +1,4 @@
-import { createContext } from "react"
+import { createContext, useContext, useState } from "react"
 import type { PortfolioPlan, PortfolioPlanProposal, TableInput } from "../../lib/ipc"
 import type { Board, Workspace } from "../../lib/workspace"
 import type { Proposal, Target } from "../boards/board"
@@ -42,3 +42,13 @@ export type ChatProps = {
 export const ChatContext = createContext<
   ChatProps & { resolved: Resolutions } & Pick<ReturnType<typeof sessionChatStorage>, "selections">
 >(null!)
+
+export function useResolvedStatus(key: string) {
+  const { resolved } = useContext(ChatContext)
+  const [status, setStatus] = useState(() => resolved.get(key))
+  const finish = (next: string) => {
+    resolved.set(key, next)
+    setStatus(next)
+  }
+  return [status, finish] as const
+}

@@ -26,6 +26,7 @@ import { formatPortfolioQty } from "../assistant/portfolioSync"
 import { brokerDisplayName } from "../settings/brokerages"
 import type { Method } from "../methods/methods"
 import {
+  addDaysIso,
   daysUntil,
   dpadNeighbors,
   formatPrice,
@@ -33,11 +34,10 @@ import {
   formatShortMonthDay,
   formatSignedPct,
   formatTargetPrice,
-  hasPendingReview,
+  isReviewDateDueForCompletion,
   pinnedMethodKey,
   previousEntryFor,
   resolveLinkedMethod,
-  todayIso,
   type JournalEntry,
   type LinkRelation,
   type ReviewVerdict,
@@ -68,15 +68,20 @@ export function StockDetailView({
   const [versions, setVersions] = useState<JournalEntry[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [deferOpen, setDeferOpen] = useState(false)
+  const [deferDate, setDeferDate] = useState("")
+  const [deferError, setDeferError] = useState("")
   const [pinnedMethodRevisions, setPinnedMethodRevisions] = useState<Record<string, Method | null>>({})
 
   const ticker = journal.bundle.tickers.find((t) => t.symbol === entry.symbol)
   const holding = (journal.bundle.holdings ?? []).find((h) => h.symbol === entry.symbol)
   const hasSyncedPortfolio = (journal.bundle.holdings ?? []).length > 0
   const realization = journal.bundle.realizations?.[entry.id]
-  const quote = journal.quotes[entry.symbol]
-  const livePrice = quote?.close ?? entry.anchorPrice ?? null
-  const today = useMemo(() => todayIso(), [])
+  const quote = journal.quotes[entry.symbol] ?? null
+  const livePrice = quote?.close ?? null
+  const liveAsOf = quote?.asOf ?? ""
+  const anchorPrice = entry.anchorPrice ?? null
+  const today = journal.matrix.asOfDate
 
   const neighbors = useMemo(
     () => dpadNeighbors(journal.matrix, entry.symbol, entry.sessionDate),
@@ -201,6 +206,9 @@ export function StockDetailView({
 
   useEffect(() => {
     setConfirmDelete(false)
+    setDeferOpen(false)
+    setDeferDate("")
+    setDeferError("")
     let cancelled = false
     setLoadingHistory(true)
     void journal
@@ -258,9 +266,16 @@ export function StockDetailView({
   }, [neighbors, journal])
 
   async function applyVerdict(verdict: ReviewVerdict) {
+    if (verdict === "defer") {
+      setDeferOpen(true)
+      setDeferError("")
+      setDeferDate(entry.reviewDate && entry.reviewDate > today ? entry.reviewDate : "")
+      return
+    }
+    const nextReviewDate = isReviewDateDueForCompletion(entry.reviewDate, today) ? "" : entry.reviewDate
     if (verdict === "revise") {
       journal.setEntryEditor({
-        value: { ...entry, reviewVerdict: "revise" },
+        value: { ...entry, reviewVerdict: "revise", reviewDate: nextReviewDate },
         isNew: false,
       })
       return
@@ -271,8 +286,29 @@ export function StockDetailView({
         ...entry,
         stance: nextStance,
         reviewVerdict: verdict,
+        reviewDate: nextReviewDate,
       })
       notify(t("journal.detail.verdictSaved", { verdict: t(`journal.verdict.${verdict}`) }))
+    } catch (e) {
+      notify(String(e))
+    }
+  }
+
+  async function confirmDefer() {
+    const trimmed = deferDate.trim()
+    if (!trimmed || trimmed <= today) {
+      setDeferError(t("journal.detail.deferFutureRequired", { today }))
+      return
+    }
+    setDeferError("")
+    try {
+      await journal.persistEntry({
+        ...entry,
+        reviewVerdict: "defer",
+        reviewDate: trimmed,
+      })
+      setDeferOpen(false)
+      notify(t("journal.detail.verdictSaved", { verdict: t("journal.verdict.defer") }))
     } catch (e) {
       notify(String(e))
     }
@@ -288,8 +324,11 @@ export function StockDetailView({
   }
 
   const baseGap =
-    livePrice && entry.targetBase ? ((livePrice - entry.targetBase) / entry.targetBase) * 100 : null
-  const pendingReview = hasPendingReview(entry, today)
+    livePrice !== null && livePrice > 0 && entry.targetBase
+      ? ((livePrice - entry.targetBase) / entry.targetBase) * 100
+      : null
+  const isLatestForSymbol = entry.sessionDate === latestDateForSymbol
+  const pendingReview = journal.matrix.latestDueIds.has(entry.id)
   const dateLocale = getResolvedLocale() === "en" ? "en-US" : "zh-CN"
 
   return (
@@ -316,12 +355,14 @@ export function StockDetailView({
                       ? ` · ${ticker.companyName}`
                       : ""}
                 </h1>
-                {entry.sessionDate === latestDateForSymbol && (
+                {isLatestForSymbol && (
                   <span className="jm-pill is-pine">{t("journal.detail.latestRecord")}</span>
                 )}
                 {pendingReview && (
                   <span className="jm-pill is-bronze">
-                    {t("journal.detail.dueReviewBadge", { date: formatShortMonthDay(entry.reviewDate) })}
+                    {entry.reviewDate
+                      ? t("journal.detail.dueReviewBadge", { date: formatShortMonthDay(entry.reviewDate) })
+                      : t("journal.detail.dueReviewBadgeNoDate")}
                   </span>
                 )}
                 {entry.reviewVerdict && (
@@ -332,7 +373,7 @@ export function StockDetailView({
                 <span>{t("journal.detail.sessionDate", { date: entry.sessionDate })}</span>
                 <span>·</span>
                 <span>
-                  {t("journal.detail.anchorPrice")} <b>{formatPrice(entry.anchorPrice ?? livePrice)}</b>
+                  {t("journal.detail.anchorPrice")} <b>{formatPrice(anchorPrice)}</b>
                   {entry.anchorChangePct !== null && entry.anchorChangePct !== undefined && (
                     <span className={entry.anchorChangePct >= 0 ? " is-up" : " is-down"}>
                       {" "}
@@ -373,62 +414,36 @@ export function StockDetailView({
               </div>
             </div>
             <div className="jd-dpad" role="group" aria-label={t("journal.detail.dpadAria")}>
-              <button
-                type="button"
-                className="jd-dpad-btn is-up-btn"
-                disabled={!neighbors.up}
-                title={
-                  neighbors.up
-                    ? t("journal.detail.dpadUp", { date: neighbors.up.sessionDate })
-                    : t("journal.detail.dpadUpNone")
-                }
-                aria-label={t("journal.detail.dpadUpAria")}
-                onClick={() => neighbors.up && journal.openDetail(neighbors.up)}
-              >
-                <ArrowUp size={13} />
-              </button>
-              <button
-                type="button"
-                className="jd-dpad-btn is-left-btn"
-                disabled={!neighbors.left}
-                title={
-                  neighbors.left
-                    ? t("journal.detail.dpadLeft", { symbol: neighbors.left.symbol })
-                    : t("journal.detail.dpadLeftNone")
-                }
-                aria-label={t("journal.detail.dpadLeftAria")}
-                onClick={() => neighbors.left && journal.openDetail(neighbors.left)}
-              >
-                <ArrowLeft size={13} />
-              </button>
-              <button
-                type="button"
-                className="jd-dpad-btn is-down-btn"
-                disabled={!neighbors.down}
-                title={
-                  neighbors.down
-                    ? t("journal.detail.dpadDown", { date: neighbors.down.sessionDate })
-                    : t("journal.detail.dpadDownNone")
-                }
-                aria-label={t("journal.detail.dpadDownAria")}
-                onClick={() => neighbors.down && journal.openDetail(neighbors.down)}
-              >
-                <ArrowDown size={13} />
-              </button>
-              <button
-                type="button"
-                className="jd-dpad-btn is-right-btn"
-                disabled={!neighbors.right}
-                title={
-                  neighbors.right
-                    ? t("journal.detail.dpadRight", { symbol: neighbors.right.symbol })
-                    : t("journal.detail.dpadRightNone")
-                }
-                aria-label={t("journal.detail.dpadRightAria")}
-                onClick={() => neighbors.right && journal.openDetail(neighbors.right)}
-              >
-                <ArrowRight size={13} />
-              </button>
+              {(
+                [
+                  ["up", "Up", ArrowUp],
+                  ["left", "Left", ArrowLeft],
+                  ["down", "Down", ArrowDown],
+                  ["right", "Right", ArrowRight],
+                ] as const
+              ).map(([dir, cap, Icon]) => {
+                const target = neighbors[dir]
+                return (
+                  <button
+                    key={dir}
+                    type="button"
+                    className={`jd-dpad-btn is-${dir}-btn`}
+                    disabled={!target}
+                    title={
+                      target
+                        ? t(`journal.detail.dpad${cap}`, {
+                            date: target.sessionDate,
+                            symbol: target.symbol,
+                          })
+                        : t(`journal.detail.dpad${cap}None`)
+                    }
+                    aria-label={t(`journal.detail.dpad${cap}Aria`)}
+                    onClick={() => target && journal.openDetail(target)}
+                  >
+                    <Icon size={13} />
+                  </button>
+                )
+              })}
             </div>
           </div>
         </header>
@@ -496,12 +511,16 @@ export function StockDetailView({
                       ` · ${t("journal.detail.sessionsCount", { count: symbolHistory.length })}`}
                   </span>
                 </div>
-                {livePrice !== null && (
+                {livePrice !== null ? (
                   <span className={"jm-pill " + ((baseGap ?? 0) < 0 ? "is-alert" : "is-pine")}>
-                    {t("journal.detail.livePrice", { price: formatPrice(livePrice) })}
+                    {liveAsOf
+                      ? t("journal.detail.liveClose", { price: formatPrice(livePrice), date: liveAsOf })
+                      : t("journal.detail.livePrice", { price: formatPrice(livePrice) })}
                     {baseGap !== null &&
                       ` · ${baseGap < 0 ? t("journal.detail.belowBase") : t("journal.detail.aboveBase")} BASE ${formatSignedPct(baseGap, 1)}`}
                   </span>
+                ) : (
+                  <span className="jm-pill is-neutral">{t("journal.detail.livePriceMissing")}</span>
                 )}
               </div>
 
@@ -509,6 +528,7 @@ export function StockDetailView({
                 entry={entry}
                 history={symbolHistory}
                 livePrice={livePrice}
+                liveDate={liveAsOf}
                 onSelectEntry={journal.openDetail}
               />
 
@@ -557,8 +577,14 @@ export function StockDetailView({
                           date: realization.targetDate,
                           days: Math.max(0, realization.daysRemaining ?? 0),
                         })
+                      ) : livePrice !== null ? (
+                        t("journal.detail.realizationNoHorizon", {
+                          price: liveAsOf
+                            ? `${formatPrice(livePrice)} (${liveAsOf})`
+                            : formatPrice(livePrice),
+                        })
                       ) : (
-                        t("journal.detail.realizationNoHorizon", { price: formatPrice(livePrice) })
+                        t("journal.detail.realizationNoHorizonMissing")
                       )}
                     </span>
                   </div>
@@ -938,38 +964,80 @@ export function StockDetailView({
       {/* Pinned Non-Clipping Review Verdict Footer */}
       {tab === "summary" && (
         <footer className="jd-verdict-footer">
-          <span className="secondary">{t("journal.detail.verdictNote", { next: entry.revision + 1 })}</span>
-          <div className="jd-verdict-btns">
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={journal.busy}
-              onClick={() => void applyVerdict("defer")}
-            >
-              {t("journal.verdict.defer")}
-            </Button>
-            {entry.stance === "abandoned" && (
-              <Button
-                size="small"
-                variant="secondary"
-                disabled={journal.busy}
-                onClick={() => void applyVerdict("reopen")}
-              >
-                {t("journal.verdict.reopen")}
-              </Button>
-            )}
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={journal.busy}
-              onClick={() => void applyVerdict("revise")}
-            >
-              {t("journal.verdict.revise")}
-            </Button>
-            <Button size="small" disabled={journal.busy} onClick={() => void applyVerdict("keep")}>
-              {t("journal.detail.keepStance", { stance: t(`journal.stance.${entry.stance}`) })}
-            </Button>
-          </div>
+          {deferOpen ? (
+            <>
+              <label className="jd-defer-picker">
+                <span className="secondary">{t("journal.detail.deferDateLabel")}</span>
+                <input
+                  type="date"
+                  min={addDaysIso(today, 1)}
+                  value={deferDate}
+                  onChange={(e) => {
+                    setDeferDate(e.target.value)
+                    setDeferError("")
+                  }}
+                />
+              </label>
+              {deferError && (
+                <span className="danger" role="alert">
+                  {deferError}
+                </span>
+              )}
+              <div className="jd-verdict-btns">
+                <Button
+                  size="small"
+                  variant="tertiary"
+                  disabled={journal.busy}
+                  onClick={() => {
+                    setDeferOpen(false)
+                    setDeferError("")
+                  }}
+                >
+                  {t("common.cancel")}
+                </Button>
+                <Button size="small" disabled={journal.busy} onClick={() => void confirmDefer()}>
+                  {t("journal.detail.deferConfirm")}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <span className="secondary">
+                {t("journal.detail.verdictNote", { next: entry.revision + 1 })}
+              </span>
+              <div className="jd-verdict-btns">
+                <Button
+                  size="small"
+                  variant="secondary"
+                  disabled={journal.busy}
+                  onClick={() => void applyVerdict("defer")}
+                >
+                  {t("journal.verdict.defer")}
+                </Button>
+                {entry.stance === "abandoned" && (
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    disabled={journal.busy}
+                    onClick={() => void applyVerdict("reopen")}
+                  >
+                    {t("journal.verdict.reopen")}
+                  </Button>
+                )}
+                <Button
+                  size="small"
+                  variant="secondary"
+                  disabled={journal.busy}
+                  onClick={() => void applyVerdict("revise")}
+                >
+                  {t("journal.verdict.revise")}
+                </Button>
+                <Button size="small" disabled={journal.busy} onClick={() => void applyVerdict("keep")}>
+                  {t("journal.detail.keepStance", { stance: t(`journal.stance.${entry.stance}`) })}
+                </Button>
+              </div>
+            </>
+          )}
         </footer>
       )}
     </div>

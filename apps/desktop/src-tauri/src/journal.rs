@@ -9,13 +9,13 @@ pub use claims::{
 pub use claims::{ClaimAuthor, ConditionStatus, PredicateOp, PricedInStatus, ScenarioOutcome};
 
 use crate::{
-    calendar::{us_eastern_today, HorizonUnit},
+    calendar::{us_eastern_date_at, us_eastern_today, HorizonUnit},
     links::{EntityLink, LinkRelation},
     store::Store,
     tools::{i18n_err, journal::ReadJournalArgs, parse_validated, ToolSpec},
     warehouse::Warehouse,
 };
-use chrono::{Days, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -253,6 +253,8 @@ pub struct JournalRealization {
 #[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalBundle {
+    #[serde(default)]
+    pub as_of_date: String,
     pub entries: Vec<JournalEntry>,
     pub days: Vec<JournalDay>,
     pub tickers: Vec<JournalTicker>,
@@ -260,6 +262,8 @@ pub struct JournalBundle {
     pub holdings: Vec<JournalHolding>,
     #[serde(default)]
     pub realizations: BTreeMap<String, JournalRealization>,
+    #[serde(default)]
+    pub review_due_ids: Vec<String>,
     #[serde(default)]
     pub links: Vec<EntityLink>,
 }
@@ -474,8 +478,189 @@ fn infer_previous_stance(
     Ok(doc.and_then(|d| decode_entry(d).ok()).map(|e| e.stance))
 }
 
+fn format_catalyst_summary(entry: &JournalEntry) -> String {
+    entry
+        .catalysts
+        .iter()
+        .find(|c| c.kind == CatalystKind::Upcoming)
+        .map(|c| {
+            if c.date.len() >= 10 {
+                format!("{} {}", c.date[5..10].replace('-', "/"), c.title)
+            } else {
+                c.title.clone()
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn is_completed_verdict(verdict: Option<ReviewVerdict>) -> bool {
+    matches!(
+        verdict,
+        Some(ReviewVerdict::Keep | ReviewVerdict::Revise | ReviewVerdict::Reopen)
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyReviewProbe {
+    review_date: String,
+    #[serde(default)]
+    review_verdict: Option<ReviewVerdict>,
+    #[serde(default)]
+    updated_at: String,
+}
+
+fn us_eastern_date_from_rfc3339(ts: &str) -> Option<NaiveDate> {
+    let dt = DateTime::parse_from_rfc3339(ts.trim()).ok()?;
+    Some(us_eastern_date_at(dt.with_timezone(&Utc)))
+}
+
+fn needs_legacy_review_history(entry: &JournalEntry, today: &str) -> bool {
+    let review_str = entry.review_date.trim();
+    entry.revision > 1
+        && is_completed_verdict(entry.review_verdict)
+        && !review_str.is_empty()
+        && review_str <= today
+}
+
+/// Checks whether a completed entry's expired `review_date` was unambiguously carried over
+/// unchanged from before the latest completion transition (`Keep`/`Revise`/`Reopen`) AND was
+/// already due on or before the US Eastern date of that immutable transition revision.
+/// Walks `revision DESC` and short-circuits on date change, incompatible JSON, or transition;
+/// missing/earlier transition dates conservatively preserve the reminder.
+fn is_legacy_consumed_review_date(
+    stmt: &mut rusqlite::Statement<'_>,
+    entry: &JournalEntry,
+    today: &str,
+) -> Result<bool> {
+    let cur_date = entry.review_date.trim();
+    if !needs_legacy_review_history(entry, today) {
+        return Ok(false);
+    }
+    let Ok(review_date) = NaiveDate::parse_from_str(cur_date, "%Y-%m-%d") else {
+        return Ok(false);
+    };
+    let mut transition_updated_at = entry.updated_at.clone();
+    let mut rows = stmt.query(params![&entry.id, entry.revision]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let doc: String = row.get(0).map_err(db)?;
+        let Ok(prev) = serde_json::from_str::<LegacyReviewProbe>(&doc) else {
+            return Ok(false);
+        };
+        if prev.review_date.trim() != cur_date {
+            return Ok(false);
+        }
+        if is_completed_verdict(prev.review_verdict) {
+            transition_updated_at = prev.updated_at;
+            continue;
+        }
+        let Some(transition_date) = us_eastern_date_from_rfc3339(&transition_updated_at) else {
+            return Ok(false);
+        };
+        return Ok(transition_date >= review_date);
+    }
+    Ok(false)
+}
+
+/// Single authoritative review-due rule shared by Journal Matrix, Detail View, Assistant,
+/// and `journal_entries(onlyDue=true)` using US Eastern market date (`today`, `YYYY-MM-DD`).
+///
+/// - Unreviewed (`None`): due when `review_date` is within 30 days (including overdue), OR when
+///   `target_date <= today`.
+/// - Deferred (`Defer`): if `review_date` is set, due ONLY on or after `review_date` (no early
+///   30-day window); if `review_date` is empty (legacy dateless defer), remains due.
+/// - Completed (`Keep` / `Revise` / `Reopen`): `target_date` no longer triggers review (objective
+///   realizations remain independent); an explicitly set or far-future `review_date` triggers
+///   under the 30-day window, while an unambiguously carried-over already-expired pre-verdict
+///   `review_date` (`legacy_consumed == true`) does not revive.
+pub fn is_entry_review_due(entry: &JournalEntry, legacy_consumed: bool, today: &str) -> bool {
+    let today_parsed = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok();
+    let review_str = entry.review_date.trim();
+    let review_parsed = NaiveDate::parse_from_str(review_str, "%Y-%m-%d").ok();
+    let target_str = entry.target_date.trim();
+    let target_due = !target_str.is_empty() && target_str <= today;
+
+    match entry.review_verdict {
+        None => {
+            let review_due = today_parsed
+                .zip(review_parsed)
+                .is_some_and(|(t, r)| (r - t).num_days() <= 30);
+            review_due || target_due
+        }
+        Some(ReviewVerdict::Defer) => {
+            if review_str.is_empty() {
+                true
+            } else {
+                review_str <= today
+            }
+        }
+        Some(ReviewVerdict::Keep | ReviewVerdict::Revise | ReviewVerdict::Reopen) => {
+            if review_str.is_empty() || legacy_consumed {
+                return false;
+            }
+            today_parsed
+                .zip(review_parsed)
+                .is_some_and(|(t, r)| (r - t).num_days() <= 30)
+        }
+    }
+}
+
+fn merge_derived_tickers(
+    stored: Vec<JournalTicker>,
+    entries: &[JournalEntry],
+) -> Vec<JournalTicker> {
+    let mut latest_by_sym: BTreeMap<String, &JournalEntry> = BTreeMap::new();
+    for entry in entries {
+        let sym = crate::sources::Sources::canonical_symbol(&entry.symbol);
+        let replace = match latest_by_sym.get(&sym) {
+            None => true,
+            Some(prev) => {
+                entry.session_date > prev.session_date
+                    || (entry.session_date == prev.session_date && entry.revision > prev.revision)
+            }
+        };
+        if replace {
+            latest_by_sym.insert(sym, entry);
+        }
+    }
+
+    let mut merged: BTreeMap<String, JournalTicker> = BTreeMap::new();
+    for mut ticker in stored {
+        let sym = crate::sources::Sources::canonical_symbol(&ticker.symbol);
+        ticker.symbol = sym.clone();
+        if let Some(latest) = latest_by_sym.get(&sym) {
+            if ticker.company_name.trim().is_empty() && !latest.company_name.trim().is_empty() {
+                ticker.company_name = latest.company_name.clone();
+            }
+            ticker.next_catalyst = format_catalyst_summary(latest);
+            if latest.updated_at > ticker.updated_at {
+                ticker.updated_at = latest.updated_at.clone();
+            }
+        }
+        merged.insert(sym, ticker);
+    }
+
+    for (sym, latest) in latest_by_sym {
+        merged.entry(sym).or_insert_with(|| JournalTicker {
+            symbol: latest.symbol.clone(),
+            company_name: latest.company_name.clone(),
+            pe: None,
+            forward_pe: None,
+            weight_pct: None,
+            next_catalyst: format_catalyst_summary(latest),
+            updated_at: latest.updated_at.clone(),
+        });
+    }
+
+    merged.into_values().collect()
+}
+
 impl Store {
     pub fn journal_bundle(&self) -> Result<JournalBundle> {
+        self.journal_bundle_as_of(&us_eastern_today())
+    }
+
+    pub fn journal_bundle_as_of(&self, today: &str) -> Result<JournalBundle> {
         let conn = self.conn()?;
         let mut entry_stmt = conn
             .prepare(
@@ -502,24 +687,60 @@ impl Store {
         let mut ticker_stmt = conn
             .prepare("SELECT document FROM journal_tickers ORDER BY symbol ASC")
             .map_err(db)?;
-        let tickers: Vec<JournalTicker> = ticker_stmt
+        let stored_tickers: Vec<JournalTicker> = ticker_stmt
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(db)?
             .map(|r| decode_ticker(r.map_err(db)?))
             .collect::<Result<_>>()?;
+        let tickers = merge_derived_tickers(stored_tickers, &entries);
+
+        // Lazily walk revision DESC ONLY for rare completed entries carrying an expired
+        // `review_date` across multiple revisions; corrupt/ambiguous past revisions never fail
+        // the bundle and conservatively preserve the reminder.
+        let has_legacy_candidates = entries
+            .iter()
+            .any(|e| needs_legacy_review_history(e, today));
+        let mut hist_stmt = if has_legacy_candidates {
+            Some(
+                conn.prepare(
+                    "SELECT document FROM journal_entry_versions
+                     WHERE id=?1 AND revision<?2 ORDER BY revision DESC",
+                )
+                .map_err(db)?,
+            )
+        } else {
+            None
+        };
+        let mut review_due_ids = Vec::new();
+        for entry in &entries {
+            let legacy_consumed = if let Some(stmt) = hist_stmt
+                .as_mut()
+                .filter(|_| needs_legacy_review_history(entry, today))
+            {
+                is_legacy_consumed_review_date(stmt, entry, today)?
+            } else {
+                false
+            };
+            if is_entry_review_due(entry, legacy_consumed, today) {
+                review_due_ids.push(entry.id.clone());
+            }
+        }
 
         let links = crate::links::list_journal_links_with_conn(&conn)?;
 
         Ok(JournalBundle {
+            as_of_date: today.to_owned(),
             entries,
             days,
             tickers,
             holdings: Vec::new(),
             realizations: BTreeMap::new(),
+            review_due_ids,
             links,
         })
     }
 
+    #[cfg(test)]
     pub fn journal_day_history(&self, session_date: &str) -> Result<Vec<JournalDay>> {
         let date = check_date(session_date, true, "sessionDate")?;
         let conn = self.conn()?;
@@ -651,47 +872,6 @@ impl Store {
         )
         .map_err(db)?;
 
-        // Ensure tracked ticker exists if not already present (never clobbers user PE/Fwd PE).
-        let existing_ticker: Option<String> = tx
-            .query_row(
-                "SELECT document FROM journal_tickers WHERE symbol=?1",
-                [&item.symbol],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db)?;
-        if existing_ticker.is_none() {
-            let next_catalyst = item
-                .catalysts
-                .iter()
-                .find(|c| c.kind == CatalystKind::Upcoming)
-                .map(|c| {
-                    if c.date.len() >= 10 {
-                        format!("{} {}", c.date[5..10].replace('-', "/"), c.title)
-                    } else {
-                        c.title.clone()
-                    }
-                })
-                .unwrap_or_default();
-            let ticker = JournalTicker {
-                symbol: item.symbol.clone(),
-                company_name: item.company_name.clone(),
-                pe: None,
-                forward_pe: None,
-                weight_pct: None,
-                next_catalyst,
-                updated_at: item.updated_at.clone(),
-            };
-            tx.execute(
-                "INSERT INTO journal_tickers(symbol,document) VALUES(?1,?2)",
-                params![
-                    &ticker.symbol,
-                    serde_json::to_string(&ticker).map_err(|_| "error.journalSerialize")?
-                ],
-            )
-            .map_err(db)?;
-        }
-
         tx.commit().map_err(db)?;
         Ok(Some(item))
     }
@@ -763,6 +943,7 @@ impl Store {
         Ok(day)
     }
 
+    #[cfg(test)]
     pub fn save_journal_ticker(
         &self,
         mut ticker: JournalTicker,
@@ -901,7 +1082,12 @@ pub fn compute_realizations(
 }
 
 pub fn enrich_bundle(mut bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
-    let today = us_eastern_today();
+    let today = if bundle.as_of_date.is_empty() {
+        us_eastern_today()
+    } else {
+        bundle.as_of_date.clone()
+    };
+    bundle.as_of_date = today.clone();
     bundle.holdings = crate::portfolio::journal_holdings_summary(warehouse).unwrap_or_default();
     bundle.realizations = compute_realizations(&bundle.entries, warehouse, &today);
     bundle
@@ -1148,19 +1334,25 @@ pub struct JournalContext {
     #[serde(default)]
     pub focus: Option<JournalFocus>,
     #[serde(skip)]
+    as_of_date: String,
+    #[serde(skip)]
     entries: Vec<JournalEntry>,
     #[serde(skip)]
     days: Vec<JournalDay>,
     #[serde(skip)]
     tickers: Vec<JournalTicker>,
+    #[serde(skip)]
+    review_due_ids: BTreeSet<String>,
 }
 
 impl JournalContext {
     pub fn prepare(&mut self, store: &Store) -> Result<()> {
         let bundle = store.journal_bundle()?;
+        self.as_of_date = bundle.as_of_date;
         self.entries = bundle.entries;
         self.days = bundle.days;
         self.tickers = bundle.tickers;
+        self.review_due_ids = bundle.review_due_ids.into_iter().collect();
         Ok(())
     }
 
@@ -1172,13 +1364,14 @@ impl JournalContext {
             .entry_id
             .as_deref()
             .and_then(|id| self.entries.iter().find(|e| e.id == id))
-            .map(entry_view);
+            .map(|e| entry_view(e, self.review_due_ids.contains(&e.id)));
         let focused_day = focus
             .session_date
             .as_deref()
             .and_then(|d| self.days.iter().find(|day| day.session_date == d))
             .cloned();
         json!({
+            "asOfDate": self.as_of_date,
             "view": focus.view,
             "symbol": focus.symbol,
             "sessionDate": focus.session_date,
@@ -1220,7 +1413,7 @@ impl JournalContext {
                     continue;
                 }
             }
-            let view = entry_view(entry);
+            let view = entry_view(entry, self.review_due_ids.contains(&entry.id));
             bytes += view.to_string().len();
             if !matched_entries.is_empty() && bytes > 44_000 {
                 break;
@@ -1250,6 +1443,7 @@ impl JournalContext {
             .collect();
 
         Ok(json!({
+            "asOfDate": self.as_of_date,
             "entries": matched_entries,
             "tickers": matched_tickers,
             "days": matched_days,
@@ -1275,7 +1469,7 @@ impl JournalContext {
     }
 }
 
-fn entry_view(e: &JournalEntry) -> Value {
+fn entry_view(e: &JournalEntry, review_due: bool) -> Value {
     json!({
         "id": e.id,
         "revision": e.revision,
@@ -1301,6 +1495,7 @@ fn entry_view(e: &JournalEntry) -> Value {
         "invalidation": e.invalidation,
         "reviewDate": e.review_date,
         "reviewNote": e.review_note,
+        "reviewDue": review_due,
         "catalysts": e.catalysts,
         "claims": e.claims,
         "tags": e.tags,
@@ -1815,5 +2010,423 @@ mod tests {
         let bundle = db.journal_bundle().unwrap();
         assert_eq!(bundle.links.len(), 206);
         assert!(bundle.links.iter().any(|l| l.id == oldest.id));
+    }
+
+    #[tokio::test]
+    async fn unified_review_rules_and_derived_tickers_cover_all_boundaries() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+        let wh = Warehouse::temporary();
+        let dir = wh.test_directory().to_owned();
+
+        // Seed stock_daily for NVDA on 2026-02-02 (so realization matures) and leave NO quote for NOQ.
+        wh.with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,open,high,low,close,volume,source,observed_at)
+                 VALUES('NVDA','2026-02-02',140.0,152.0,139.0,150.0,1000,'yahoo','2026-02-02T21:00:00Z')",
+                [],
+            )
+        })
+        .unwrap();
+
+        let stamp_updated_at = |id: &str, rev: i64, ts: &str| {
+            db.conn()
+                .unwrap()
+                .execute(
+                    "UPDATE journal_entry_versions
+                     SET document = json_set(document, '$.updatedAt', ?1)
+                     WHERE id=?2 AND revision=?3",
+                    params![ts, id, rev],
+                )
+                .unwrap();
+        };
+
+        // 1. Target matured (2026-02-01 <= today), empty review_date, verdict=Keep:
+        //    review_due MUST be false, while objective realization remains Matured!
+        let mut nvda = sample_entry("NVDA", "2026-01-01", Stance::Holding);
+        nvda.target_horizon_days = None;
+        nvda.target_date = "2026-02-01".into();
+        nvda.review_date = String::new();
+        nvda.review_verdict = Some(ReviewVerdict::Keep);
+        let nvda = db.save_journal_entry(nvda, false).unwrap().unwrap();
+
+        // 2. Legacy completed record with expired leftover review_date carried over untouched from rev 1:
+        let mut legacy = sample_entry("LEG", "2026-01-02", Stance::Watching);
+        legacy.target_horizon_days = None;
+        legacy.target_date = String::new();
+        legacy.review_date = "2026-01-15".into();
+        legacy.review_verdict = None;
+        let legacy_v1 = db.save_journal_entry(legacy, false).unwrap().unwrap();
+        let mut legacy_v2_in = legacy_v1.clone();
+        legacy_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        // Old UI left already-expired review_date="2026-01-15" untouched on 2026-01-20!
+        let legacy_v2 = db.save_journal_entry(legacy_v2_in, false).unwrap().unwrap();
+        stamp_updated_at(&legacy_v1.id, legacy_v1.revision, "2026-01-02T15:00:00Z");
+        stamp_updated_at(&legacy_v2.id, legacy_v2.revision, "2026-01-20T15:00:00Z");
+
+        // 2b. Early Keep with far-future review_date="2028-04-01" preserved across completion
+        //     (transition on US Eastern 2026-02-01 < 2028-04-01), plus later note edit after due date:
+        //     MUST stay due on 2028-03-31, 2028-04-01, and 2028-04-02!
+        let mut future_keep = sample_entry("FUT", "2026-01-10", Stance::Holding);
+        future_keep.target_horizon_days = None;
+        future_keep.target_date = String::new();
+        future_keep.review_date = "2028-04-01".into();
+        future_keep.review_verdict = None;
+        let fut_v1 = db.save_journal_entry(future_keep, false).unwrap().unwrap();
+        let mut fut_v2_in = fut_v1.clone();
+        fut_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        let fut_v2 = db.save_journal_entry(fut_v2_in, false).unwrap().unwrap();
+        let mut fut_v3_in = fut_v2.clone();
+        fut_v3_in.review_note = "Note edited after 2028-04-01 due date".into();
+        let fut_v3 = db.save_journal_entry(fut_v3_in, false).unwrap().unwrap();
+        stamp_updated_at(&fut_v1.id, fut_v1.revision, "2026-01-10T15:00:00Z");
+        stamp_updated_at(&fut_v2.id, fut_v2.revision, "2026-02-01T15:00:00Z");
+        stamp_updated_at(&fut_v3.id, fut_v3.revision, "2028-04-02T15:00:00Z");
+
+        // 2c. US Eastern boundary + missing transition timestamp:
+        //     2028-04-01T03:30:00Z is still 2028-03-31 23:30 EDT (< 2028-04-01) -> preserve reminder.
+        let mut tz_keep = sample_entry("ETZ", "2026-01-10", Stance::Holding);
+        tz_keep.target_horizon_days = None;
+        tz_keep.target_date = String::new();
+        tz_keep.review_date = "2028-04-01".into();
+        let tz_v1 = db.save_journal_entry(tz_keep, false).unwrap().unwrap();
+        let mut tz_v2_in = tz_v1.clone();
+        tz_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        let tz_v2 = db.save_journal_entry(tz_v2_in, false).unwrap().unwrap();
+        stamp_updated_at(&tz_v1.id, tz_v1.revision, "2026-01-10T15:00:00Z");
+        stamp_updated_at(&tz_v2.id, tz_v2.revision, "2028-04-01T03:30:00Z");
+
+        let mut no_ts_keep = sample_entry("NTS", "2026-01-10", Stance::Holding);
+        no_ts_keep.target_horizon_days = None;
+        no_ts_keep.target_date = String::new();
+        no_ts_keep.review_date = "2026-01-15".into();
+        let nts_v1 = db.save_journal_entry(no_ts_keep, false).unwrap().unwrap();
+        let mut nts_v2_in = nts_v1.clone();
+        nts_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        let nts_v2 = db.save_journal_entry(nts_v2_in, false).unwrap().unwrap();
+        stamp_updated_at(&nts_v1.id, nts_v1.revision, "2026-01-10T15:00:00Z");
+        stamp_updated_at(&nts_v2.id, nts_v2.revision, "");
+
+        // 3. Completed record with explicitly set new reminder 2026-02-09, then ordinary note edit on 2026-02-10:
+        let mut explicit = sample_entry("EXP", "2026-01-03", Stance::Holding);
+        explicit.target_horizon_days = None;
+        explicit.target_date = String::new();
+        explicit.review_date = "2026-01-15".into();
+        let exp_v1 = db.save_journal_entry(explicit, false).unwrap().unwrap();
+        let mut exp_v2_in = exp_v1.clone();
+        exp_v2_in.review_verdict = Some(ReviewVerdict::Keep);
+        exp_v2_in.review_date = String::new();
+        let exp_v2 = db.save_journal_entry(exp_v2_in, false).unwrap().unwrap();
+        let mut exp_v3_in = exp_v2.clone();
+        exp_v3_in.review_date = "2026-02-09".into();
+        let exp_v3 = db.save_journal_entry(exp_v3_in, false).unwrap().unwrap();
+        let mut exp_v4_in = exp_v3.clone();
+        exp_v4_in.review_note = "Edited note after due date".into();
+        let exp_v4 = db.save_journal_entry(exp_v4_in, false).unwrap().unwrap();
+
+        // 4. Defer with user-selected future date 2026-03-15 (must NOT fire 30d early; fires on/after 2026-03-15):
+        let mut deferred = sample_entry("DEF", "2026-02-01", Stance::Watching);
+        deferred.target_horizon_days = None;
+        deferred.target_date = String::new();
+        deferred.review_verdict = Some(ReviewVerdict::Defer);
+        deferred.review_date = "2026-03-15".into();
+        let deferred = db.save_journal_entry(deferred, false).unwrap().unwrap();
+
+        // 5. Legacy dateless Defer (must stay due):
+        let mut legacy_defer = sample_entry("LDEF", "2026-02-01", Stance::Watching);
+        legacy_defer.target_horizon_days = None;
+        legacy_defer.target_date = String::new();
+        legacy_defer.review_verdict = Some(ReviewVerdict::Defer);
+        legacy_defer.review_date = String::new();
+        let legacy_defer = db.save_journal_entry(legacy_defer, false).unwrap().unwrap();
+
+        // 6. Multi-day symbol: older entry due, newer entry handled -> latest is NOT due!
+        let mut old_multi = sample_entry("NOQ", "2026-01-05", Stance::Watching);
+        old_multi.anchor_price = Some(100.0);
+        old_multi.target_horizon_days = None;
+        old_multi.target_date = String::new();
+        old_multi.review_date = "2026-01-20".into();
+        let _old_multi = db.save_journal_entry(old_multi, false).unwrap().unwrap();
+        let mut new_multi = sample_entry("NOQ", "2026-02-05", Stance::Holding);
+        new_multi.anchor_price = Some(100.0);
+        new_multi.target_horizon_days = None;
+        new_multi.target_date = String::new();
+        new_multi.review_date = String::new();
+        new_multi.review_verdict = Some(ReviewVerdict::Keep);
+        let new_multi = db.save_journal_entry(new_multi, false).unwrap().unwrap();
+
+        // Evaluate as of US Eastern 2026-02-10:
+        let bundle_feb10 = enrich_bundle(db.journal_bundle_as_of("2026-02-10").unwrap(), &wh);
+        let due_feb10: BTreeSet<&str> = bundle_feb10
+            .review_due_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            !due_feb10.contains(nvda.id.as_str()),
+            "matured+Keep must not be due"
+        );
+        assert_eq!(
+            bundle_feb10.realizations[&nvda.id].status,
+            RealizationStatus::Matured,
+            "objective realization must remain independent of verdict"
+        );
+        assert!(
+            !due_feb10.contains(legacy_v2.id.as_str()),
+            "legacy expired review_date carried over untouched must not revive"
+        );
+        assert_eq!(
+            legacy_v2.review_date, "2026-01-15",
+            "legacy record must not be rewritten in DB"
+        );
+        assert!(
+            due_feb10.contains(exp_v4.id.as_str()),
+            "note edit after due date must NOT swallow explicit reminder"
+        );
+        assert!(
+            !due_feb10.contains(deferred.id.as_str()),
+            "defer to 2026-03-15 must not trigger early on 2026-02-10"
+        );
+        assert!(
+            due_feb10.contains(legacy_defer.id.as_str()),
+            "legacy dateless defer must remain due"
+        );
+        assert!(!due_feb10.contains(new_multi.id.as_str()));
+
+        // Evaluate defer across exact boundary: 2026-03-14 (false) -> 2026-03-15 (true)!
+        let bundle_mar14 = db.journal_bundle_as_of("2026-03-14").unwrap();
+        assert!(!bundle_mar14.review_due_ids.contains(&deferred.id));
+        let bundle_mar15 = db.journal_bundle_as_of("2026-03-15").unwrap();
+        assert!(bundle_mar15.review_due_ids.contains(&deferred.id));
+
+        // Deterministic regression for far-future reviewDate kept early + US Eastern transition boundary + missing timestamp:
+        assert!(
+            due_feb10.contains(nts_v2.id.as_str()),
+            "missing transition timestamp must conservatively preserve reminder"
+        );
+        assert!(
+            !due_feb10.contains(fut_v3.id.as_str()),
+            "far-future 2028-04-01 reminder must not fire in 2026"
+        );
+        for probe_date in ["2028-03-31", "2028-04-01", "2028-04-02"] {
+            let b = db.journal_bundle_as_of(probe_date).unwrap();
+            assert!(
+                b.review_due_ids.contains(&fut_v3.id),
+                "early Keep on far-future 2028-04-01 (plus later note edit) must remain due on {probe_date}"
+            );
+            assert!(
+                b.review_due_ids.contains(&tz_v2.id),
+                "transition at 2028-04-01T03:30:00Z (2028-03-31 EDT < 2028-04-01) must remain due on {probe_date}"
+            );
+        }
+
+        // Check journal_entries tool: NOQ has no stock_daily -> live_price=null, price_source="missing",
+        // and onlyDue=true with default onlyLatest=true excludes NOQ (latest is handled) & NVDA (Keep).
+        let sources = crate::sources::Sources::with_warehouse(
+            true,
+            crate::sources::Config::default(),
+            wh,
+            &dir,
+        )
+        .unwrap()
+        .with_store(db.clone());
+        let noq_out = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "NOQ", "onlyLatest": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        let noq_rows = noq_out["rows"].as_array().unwrap();
+        assert_eq!(noq_rows.len(), 1);
+        assert_eq!(noq_rows[0]["anchor_price"], 100.0);
+        assert!(noq_rows[0]["live_price"].is_null());
+        assert_eq!(noq_rows[0]["price_source"], "missing");
+        assert!(noq_rows[0]["base_upside_pct"].is_null());
+
+        let noq_hist = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "NOQ", "onlyLatest": false}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(noq_hist["rows"].as_array().unwrap().len(), 2);
+
+        let noq_due = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "NOQ", "onlyDue": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(noq_due["rows"].as_array().unwrap().is_empty());
+
+        let nvda_due = sources
+            .run(
+                crate::tools::Caller::Dashboard,
+                "journal_entries",
+                json!({"connection": "journal", "symbol": "NVDA", "onlyDue": true}),
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(nvda_due["rows"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn journal_tickers_derive_latest_catalyst_without_writing_auto_placeholders() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+
+        // Pre-existing legacy empty ticker row (unknown origin) & manual metadata ticker row.
+        db.save_journal_ticker(
+            JournalTicker {
+                symbol: "LEGACY".into(),
+                company_name: String::new(),
+                pe: None,
+                forward_pe: None,
+                weight_pct: None,
+                next_catalyst: String::new(),
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+        db.save_journal_ticker(
+            JournalTicker {
+                symbol: "MU".into(),
+                company_name: "Micron Manual".into(),
+                pe: Some(18.5),
+                forward_pe: Some(11.2),
+                weight_pct: Some(8.0),
+                next_catalyst: "stale manual catalyst".into(),
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap();
+
+        // Save new entry for brand-new symbol AMD -> must NOT insert placeholder into journal_tickers table.
+        let amd_e1 = db
+            .save_journal_entry(sample_entry("AMD", "2026-06-01", Stance::Watching), false)
+            .unwrap()
+            .unwrap();
+        let stored_amd: i64 = db
+            .conn()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM journal_tickers WHERE symbol='AMD'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_amd, 0, "must not write automatic placeholder ticker");
+
+        // Yet journal_bundle().tickers includes AMD with derived catalyst, preserves LEGACY, and merges MU!
+        let mut mu_e1 = sample_entry("MU", "2026-06-01", Stance::Holding);
+        mu_e1.catalysts = vec![JournalCatalyst {
+            title: "Q3 Earnings".into(),
+            date: "2026-06-25".into(),
+            published_date: String::new(),
+            kind: CatalystKind::Upcoming,
+            note: String::new(),
+            source_url: String::new(),
+        }];
+        db.save_journal_entry(mu_e1, false).unwrap();
+
+        let bundle1 = db.journal_bundle().unwrap();
+        assert!(bundle1.tickers.iter().any(|t| t.symbol == "LEGACY"));
+        let amd_tk = bundle1.tickers.iter().find(|t| t.symbol == "AMD").unwrap();
+        assert_eq!(amd_tk.next_catalyst, "01/15 行业 DRAM/NAND 合约价更新");
+        let mu_tk = bundle1.tickers.iter().find(|t| t.symbol == "MU").unwrap();
+        assert_eq!(mu_tk.company_name, "Micron Manual");
+        assert_eq!(mu_tk.pe, Some(18.5));
+        assert_eq!(mu_tk.forward_pe, Some(11.2));
+        assert_eq!(mu_tk.next_catalyst, "06/25 Q3 Earnings");
+
+        // Newer entry for MU updates derived next_catalyst automatically.
+        let mut mu_e2 = sample_entry("MU", "2026-06-10", Stance::Holding);
+        mu_e2.catalysts = vec![JournalCatalyst {
+            title: "HBM4 Qualification".into(),
+            date: "2026-07-08".into(),
+            published_date: String::new(),
+            kind: CatalystKind::Upcoming,
+            note: String::new(),
+            source_url: String::new(),
+        }];
+        db.save_journal_entry(mu_e2, false).unwrap();
+        let bundle2 = db.journal_bundle().unwrap();
+        let mu_tk2 = bundle2.tickers.iter().find(|t| t.symbol == "MU").unwrap();
+        assert_eq!(mu_tk2.next_catalyst, "07/08 HBM4 Qualification");
+        assert_eq!(mu_tk2.pe, Some(18.5));
+
+        // Deleting the last entry of new symbol AMD leaves ZERO residual ticker in bundle or DB!
+        db.save_journal_entry(amd_e1, true).unwrap();
+        let bundle3 = db.journal_bundle().unwrap();
+        assert!(!bundle3.tickers.iter().any(|t| t.symbol == "AMD"));
+        assert!(bundle3.tickers.iter().any(|t| t.symbol == "LEGACY"));
+    }
+
+    #[test]
+    fn journal_bundle_tolerates_corrupt_old_revisions_and_errors_on_corrupt_latest() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+
+        // 1. Ordinary entry with an incompatible `{}` older revision must load cleanly.
+        let mut normal = sample_entry("NVDA", "2026-01-10", Stance::Holding);
+        normal.review_date = String::new();
+        normal.target_horizon_days = None;
+        normal.target_date = String::new();
+        let normal_v1 = db.save_journal_entry(normal, false).unwrap().unwrap();
+        let mut normal_v2 = normal_v1.clone();
+        normal_v2.summary = "Updated thesis".into();
+        let normal_v2 = db.save_journal_entry(normal_v2, false).unwrap().unwrap();
+
+        // 2. Completed + expired candidate whose older revision is `{}` must NOT error and
+        //    must conservatively preserve the due reminder rather than swallowing it.
+        let mut cand = sample_entry("MU", "2026-01-05", Stance::Watching);
+        cand.target_horizon_days = None;
+        cand.target_date = String::new();
+        cand.review_date = "2026-01-20".into();
+        let cand_v1 = db.save_journal_entry(cand, false).unwrap().unwrap();
+        let mut cand_v2 = cand_v1.clone();
+        cand_v2.review_verdict = Some(ReviewVerdict::Keep);
+        let cand_v2 = db.save_journal_entry(cand_v2, false).unwrap().unwrap();
+
+        // Overwrite rev 1 of both entries with incompatible valid JSON `{}`.
+        db.conn()
+            .unwrap()
+            .execute(
+                "UPDATE journal_entry_versions SET document='{}' WHERE id IN (?1, ?2) AND revision=1",
+                params![normal_v1.id, cand_v1.id],
+            )
+            .unwrap();
+
+        let bundle = db.journal_bundle_as_of("2026-02-10").unwrap();
+        assert_eq!(bundle.entries.len(), 2);
+        assert!(bundle.entries.iter().any(|e| e.id == normal_v2.id));
+        assert!(
+            bundle.review_due_ids.contains(&cand_v2.id),
+            "ambiguous/corrupt past revision must conservatively preserve reminder"
+        );
+
+        // 3. Corrupt LATEST revision must still fail with error.journalEntryCorrupt.
+        db.conn()
+            .unwrap()
+            .execute(
+                "UPDATE journal_entry_versions SET document='{}' WHERE id=?1 AND revision=?2",
+                params![normal_v2.id, normal_v2.revision],
+            )
+            .unwrap();
+        let err = db.journal_bundle_as_of("2026-02-10").unwrap_err();
+        assert_eq!(err, "error.journalEntryCorrupt");
     }
 }

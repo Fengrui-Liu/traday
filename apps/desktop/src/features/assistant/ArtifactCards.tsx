@@ -1,4 +1,4 @@
-import { useContext, useMemo, useState } from "react"
+import { useContext, useMemo, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { useThread } from "@openuidev/react-headless"
 import {
@@ -29,9 +29,13 @@ import { localizeIpcMessage } from "../../lib/ipc/invoke"
 import { resolveApproval, type ApprovalChoice } from "../../lib/ipc/assistant"
 import { parseClientApproval, type ClientApprovalValue } from "./approval"
 import { parsePortfolioReceipt } from "./portfolioSync"
-import { ChatContext, type ChatProps, type PortfolioPlanReview } from "./chatContext"
+import { ChatContext, useResolvedStatus, type ChatProps, type PortfolioPlanReview } from "./chatContext"
 import { FinancialsReceiptResult, PortfolioReceiptResult, type FinancialsReceipt } from "./artifacts/Receipts"
-import { JournalDayProposalResult, PortfolioPlanProposalResult } from "./artifacts/PortfolioPlanCard"
+import {
+  JournalDayProposalResult,
+  PortfolioPlanProposalResult,
+  ProposalActions,
+} from "./artifacts/PortfolioPlanCard"
 import { checked, targetChanged, uid, withFilters, type Proposal } from "../boards/board"
 import type { Preview } from "../boards/dashboardPlan"
 import { tr } from "../../lib/i18n"
@@ -52,17 +56,15 @@ export { ChatContext, type ChatProps }
 
 function JournalProposalResult({ value }: { value: JournalReview }) {
   const { t } = useTranslation()
-  const { reviewJournal, resolved } = useContext(ChatContext)
-  const [status, setStatus] = useState(() => resolved.get(value.key + "-journal"))
-  function finish(s: string) {
-    resolved.set(value.key + "-journal", s)
-    setStatus(s)
-  }
+  const { reviewJournal } = useContext(ChatContext)
+  const [status, finish] = useResolvedStatus(value.key + "-journal")
   const refPrice = value.anchorPrice ?? null
-  const hasTargets =
-    (value.targetBear !== undefined && value.targetBear !== null) ||
-    (value.targetBase !== undefined && value.targetBase !== null) ||
-    (value.targetBull !== undefined && value.targetBull !== null)
+  const tiers = [
+    ["bear", t("journal.tier.bear"), value.targetBear],
+    ["base", t("journal.tier.base"), value.targetBase],
+    ["bull", t("journal.tier.bull"), value.targetBull],
+  ] as const
+  const hasTargets = tiers.some(([, , price]) => price !== undefined && price !== null)
   const stanceText = t(`journal.stance.${value.stance}`)
   return (
     <Card width="full" className="journal-suggestion">
@@ -82,21 +84,13 @@ function JournalProposalResult({ value }: { value: JournalReview }) {
       </div>
       {hasTargets && (
         <div className="js-targets">
-          <div className="js-tier">
-            <span>{t("journal.tier.bear")}</span>
-            <b>{formatTargetPrice(value.targetBear)}</b>
-            <span>{formatSignedPct(upsidePct(value.targetBear, refPrice))}</span>
-          </div>
-          <div className="js-tier is-base">
-            <span>{t("journal.tier.base")}</span>
-            <b>{formatTargetPrice(value.targetBase)}</b>
-            <span>{formatSignedPct(upsidePct(value.targetBase, refPrice))}</span>
-          </div>
-          <div className="js-tier">
-            <span>{t("journal.tier.bull")}</span>
-            <b>{formatTargetPrice(value.targetBull)}</b>
-            <span>{formatSignedPct(upsidePct(value.targetBull, refPrice))}</span>
-          </div>
+          {tiers.map(([key, label, price]) => (
+            <div key={key} className={"js-tier" + (key === "base" ? " is-base" : "")}>
+              <span>{label}</span>
+              <b>{formatTargetPrice(price)}</b>
+              <span>{formatSignedPct(upsidePct(price, refPrice))}</span>
+            </div>
+          ))}
         </div>
       )}
       <p className="prose">{value.summary}</p>
@@ -114,28 +108,17 @@ function JournalProposalResult({ value }: { value: JournalReview }) {
         <p className="js-extra">{t("artifact.methodLinksSummary", { count: value.methodLinks.length })}</p>
       )}
       {!status && (
-        <div className="actions">
-          <Button size="small" variant="tertiary" onClick={() => finish(t("common.ignored"))}>
-            {t("artifact.ignore")}
-          </Button>
-          <Button
-            size="small"
-            variant="secondary"
-            onClick={() =>
-              reviewJournal(value, (e) => finish(t("artifact.savedVersion", { rev: e.revision })), true)
-            }
-          >
-            {t("artifact.reviewFields")}
-          </Button>
-          <Button
-            size="small"
-            onClick={() =>
-              reviewJournal(value, (e) => finish(t("artifact.writtenVersion", { rev: e.revision })), false)
-            }
-          >
-            {t("artifact.confirmWrite")}
-          </Button>
-        </div>
+        <ProposalActions
+          onIgnore={() => finish(t("common.ignored"))}
+          secondaryLabel={t("artifact.reviewFields")}
+          onSecondary={() =>
+            reviewJournal(value, (e) => finish(t("artifact.savedVersion", { rev: e.revision })), true)
+          }
+          primaryLabel={t("artifact.confirmWrite")}
+          onPrimary={() =>
+            reviewJournal(value, (e) => finish(t("artifact.writtenVersion", { rev: e.revision })), false)
+          }
+        />
       )}
     </Card>
   )
@@ -143,12 +126,8 @@ function JournalProposalResult({ value }: { value: JournalReview }) {
 
 function MethodResult({ value }: { value: Review }) {
   const { t } = useTranslation()
-  const { review, resolved } = useContext(ChatContext)
-  const [status, setStatus] = useState(() => resolved.get(value.key))
-  function finish(s: string) {
-    resolved.set(value.key, s)
-    setStatus(s)
-  }
+  const { review } = useContext(ChatContext)
+  const [status, finish] = useResolvedStatus(value.key)
   return (
     <Card width="full" className="method-suggestion">
       <CardHeader
@@ -162,19 +141,13 @@ function MethodResult({ value }: { value: Review }) {
         <blockquote>{value.quote}</blockquote>
       </details>
       {!status && (
-        <div className="actions">
-          <Button size="small" variant="tertiary" onClick={() => finish(t("common.ignored"))}>
-            {t("artifact.ignore")}
-          </Button>
-          <Button
-            size="small"
-            onClick={() =>
-              review(value, (m) => finish(m.enabled ? t("artifact.savedAndEnabled") : t("common.saved")))
-            }
-          >
-            {value.target ? t("artifact.reviewEdit") : t("artifact.addToMethods")}
-          </Button>
-        </div>
+        <ProposalActions
+          onIgnore={() => finish(t("common.ignored"))}
+          primaryLabel={value.target ? t("artifact.reviewEdit") : t("artifact.addToMethods")}
+          onPrimary={() =>
+            review(value, (m) => finish(m.enabled ? t("artifact.savedAndEnabled") : t("common.saved")))
+          }
+        />
       )}
     </Card>
   )
@@ -516,6 +489,27 @@ function ClientApprovalCard({ value }: { value: ClientApprovalValue }) {
   )
 }
 
+function jsonArtifactRenderer<T>(
+  type: string,
+  toolName: string,
+  label: string,
+  icon: ReactNode,
+  render: (value: T) => ReactNode,
+) {
+  return defineArtifactRenderer<T>({
+    type,
+    toolName,
+    label,
+    icon,
+    parser: ({ response }) =>
+      response
+        ? { props: (typeof response === "string" ? JSON.parse(response) : response) as T, meta: null }
+        : null,
+    preview: render,
+    actual: render,
+  })
+}
+
 export const artifactRenderers = [
   defineArtifactRenderer<ClientApprovalValue>({
     type: "client-approval",
@@ -541,78 +535,41 @@ export const artifactRenderers = [
     preview: (value) => <PortfolioReceiptResult value={value} />,
     actual: (value) => <PortfolioReceiptResult value={value} />,
   }),
-  defineArtifactRenderer<FinancialsReceipt>({
-    type: "financials-receipt",
-    toolName: "render_financials_receipt",
-    label: tr("artifact.financialsLabel"),
-    icon: <Database size={16} />,
-    parser: ({ response }) =>
-      response
-        ? {
-            props: (typeof response === "string" ? JSON.parse(response) : response) as FinancialsReceipt,
-            meta: null,
-          }
-        : null,
-    preview: (value) => <FinancialsReceiptResult value={value} />,
-    actual: (value) => <FinancialsReceiptResult value={value} />,
-  }),
-  defineArtifactRenderer<JournalReview>({
-    type: "journal-entry",
-    toolName: "render_journal_entry",
-    label: tr("nav.journal"),
-    icon: <NotebookPen size={16} />,
-    parser: ({ response }) =>
-      response
-        ? {
-            props: (typeof response === "string" ? JSON.parse(response) : response) as JournalReview,
-            meta: null,
-          }
-        : null,
-    preview: (value) => <JournalProposalResult value={value} />,
-    actual: (value) => <JournalProposalResult value={value} />,
-  }),
-  defineArtifactRenderer<JournalDayReview>({
-    type: "journal-day",
-    toolName: "render_journal_day",
-    label: tr("artifact.journalDayLabel"),
-    icon: <CalendarDays size={16} />,
-    parser: ({ response }) =>
-      response
-        ? {
-            props: (typeof response === "string" ? JSON.parse(response) : response) as JournalDayReview,
-            meta: null,
-          }
-        : null,
-    preview: (value) => <JournalDayProposalResult value={value} />,
-    actual: (value) => <JournalDayProposalResult value={value} />,
-  }),
-  defineArtifactRenderer<PortfolioPlanReview>({
-    type: "portfolio-plan",
-    toolName: "render_portfolio_plan",
-    label: tr("artifact.portfolioPlanLabel"),
-    icon: <Scale size={16} />,
-    parser: ({ response }) =>
-      response
-        ? {
-            props: (typeof response === "string" ? JSON.parse(response) : response) as PortfolioPlanReview,
-            meta: null,
-          }
-        : null,
-    preview: (value) => <PortfolioPlanProposalResult value={value} />,
-    actual: (value) => <PortfolioPlanProposalResult value={value} />,
-  }),
-  defineArtifactRenderer<Review>({
-    type: "research-method",
-    toolName: "render_method",
-    label: tr("nav.methods"),
-    icon: <BookOpen size={16} />,
-    parser: ({ response }) =>
-      response
-        ? { props: (typeof response === "string" ? JSON.parse(response) : response) as Review, meta: null }
-        : null,
-    preview: (value) => <MethodResult value={value} />,
-    actual: (value) => <MethodResult value={value} />,
-  }),
+  jsonArtifactRenderer<FinancialsReceipt>(
+    "financials-receipt",
+    "render_financials_receipt",
+    tr("artifact.financialsLabel"),
+    <Database size={16} />,
+    (value) => <FinancialsReceiptResult value={value} />,
+  ),
+  jsonArtifactRenderer<JournalReview>(
+    "journal-entry",
+    "render_journal_entry",
+    tr("nav.journal"),
+    <NotebookPen size={16} />,
+    (value) => <JournalProposalResult value={value} />,
+  ),
+  jsonArtifactRenderer<JournalDayReview>(
+    "journal-day",
+    "render_journal_day",
+    tr("artifact.journalDayLabel"),
+    <CalendarDays size={16} />,
+    (value) => <JournalDayProposalResult value={value} />,
+  ),
+  jsonArtifactRenderer<PortfolioPlanReview>(
+    "portfolio-plan",
+    "render_portfolio_plan",
+    tr("artifact.portfolioPlanLabel"),
+    <Scale size={16} />,
+    (value) => <PortfolioPlanProposalResult value={value} />,
+  ),
+  jsonArtifactRenderer<Review>(
+    "research-method",
+    "render_method",
+    tr("nav.methods"),
+    <BookOpen size={16} />,
+    (value) => <MethodResult value={value} />,
+  ),
   defineArtifactRenderer<Preview>({
     type: "traday",
     toolName: "render_component",

@@ -24,14 +24,15 @@ import { uid, type Filters } from "../features/boards/board"
 import type { Program } from "../lib/workspace"
 import { BoardView } from "../features/boards/BoardView"
 import { Chat } from "../features/assistant/Chat"
+import { applyAssistantPrefill, findVisibleAssistantInput } from "../features/assistant/composerInput"
 import { buildBrokerSyncPrompt } from "../features/assistant/portfolioSync"
 import { runtimeCopy } from "../features/settings/runtime"
 import type { BrokerSyncRequest } from "../features/settings/brokerages"
 import { cardsOf, type CardInfo } from "../features/boards/layout"
 import { JournalPage } from "../features/journal/JournalPage"
 import {
+  buildNewsJournalPrefill,
   dayProposalToDay,
-  entryFromNewsStory,
   groupJournalTickers,
   proposalToEntry,
 } from "../features/journal"
@@ -73,6 +74,7 @@ export function App({ setup }: { setup: Setup }) {
   const consumeQueuedPrompt = useCallback((id: string) => {
     setQueuedPrompt((prev) => (prev?.id === id ? null : prev))
   }, [])
+  const pendingPrefill = useRef<string | null>(null)
   const onBoard = page === "boards"
   const chrome = useWindowChrome()
   const [overlay, open] = useState<Overlay>(null)
@@ -145,15 +147,51 @@ export function App({ setup }: { setup: Setup }) {
   }, [message])
   const [focusRequest, requestFocus] = useReducer((n: number) => n + 1, 0)
   function focus() {
+    pendingPrefill.current = null
     chrome.assistant(true)
     requestFocus()
   }
-  // Wait for React to remove inert. OpenUI can mount both the welcome and thread composers.
+  // Wait for React to remove inert and OpenUI to mount the visible composer.
+  // OpenUI can mount both hidden welcome (width 0) and active thread composers.
   useLayoutEffect(() => {
     if (!focusRequest) return
-    const inputs = document.querySelectorAll<HTMLElement>(".agent textarea, .agent [contenteditable=true]")
-    const input = Array.from(inputs).find((el) => el.offsetWidth && el.offsetHeight && !el.closest("[inert]"))
-    input?.focus({ preventScroll: true })
+    const apply = () => {
+      const input = findVisibleAssistantInput()
+      if (!input) return false
+      const draft = pendingPrefill.current
+      if (draft) {
+        pendingPrefill.current = null
+        applyAssistantPrefill(input, draft)
+      } else {
+        input.focus({ preventScroll: true })
+      }
+      return true
+    }
+    if (apply()) return
+    const root =
+      document.querySelector(".assistant-slot") ?? document.querySelector(".agent") ?? document.body
+    if (!root) return
+    let done = false
+    let raf = 0
+    const finish = () => {
+      if (done) return
+      done = true
+      observer.disconnect()
+      resizeObserver?.disconnect()
+      window.clearTimeout(timer)
+      if (raf) window.cancelAnimationFrame(raf)
+    }
+    const tryLater = () => {
+      if (done) return
+      if (apply()) finish()
+    }
+    const observer = new MutationObserver(tryLater)
+    observer.observe(root, { childList: true, subtree: true, attributes: true })
+    const resizeObserver = typeof ResizeObserver !== "undefined" ? new ResizeObserver(tryLater) : null
+    resizeObserver?.observe(root)
+    raf = window.requestAnimationFrame(tryLater)
+    const timer = window.setTimeout(finish, 2500)
+    return finish
   }, [focusRequest])
   function create() {
     session.create(text)
@@ -195,11 +233,13 @@ export function App({ setup }: { setup: Setup }) {
     focus()
   }
   function addStoryToJournal(story: NewsStory) {
-    const draft = entryFromNewsStory(story, journal.bundle, journal.quotes, (publisher, link) =>
-      t("news.sourcePrefix", { publisher, link }),
-    )
-    navigate("journal")
-    journal.setEntryEditor({ value: draft, isNew: true })
+    news.quoteStory(story)
+    pendingPrefill.current = buildNewsJournalPrefill(story, {
+      withSymbols: (symbols) => t("news.journalPrefillWithSymbols", { symbols }),
+      noSymbols: () => t("news.journalPrefillNoSymbols"),
+    })
+    chrome.assistant(true)
+    requestFocus()
   }
   useAppShortcuts({
     page,

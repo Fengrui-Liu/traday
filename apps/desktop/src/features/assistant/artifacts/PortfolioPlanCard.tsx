@@ -1,18 +1,47 @@
 import { useContext, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Button, Card, CardHeader } from "@openuidev/react-ui"
-import { ChatContext, type PortfolioPlanReview } from "../chatContext"
+import { ChatContext, useResolvedStatus, type PortfolioPlanReview } from "../chatContext"
 import { formatSignedPct, type JournalDayReview } from "../../journal"
 import { localizeIpcMessage } from "../../../lib/ipc/invoke"
 
+export function ProposalActions({
+  onIgnore,
+  onPrimary,
+  primaryLabel,
+  onSecondary,
+  secondaryLabel,
+  disabled,
+}: {
+  onIgnore: () => void
+  onPrimary: () => void
+  primaryLabel: string
+  onSecondary?: () => void
+  secondaryLabel?: string
+  disabled?: boolean
+}) {
+  const { t } = useTranslation()
+  return (
+    <div className="actions">
+      <Button size="small" variant="tertiary" disabled={disabled} onClick={onIgnore}>
+        {t("artifact.ignore")}
+      </Button>
+      {onSecondary && secondaryLabel && (
+        <Button size="small" variant="secondary" disabled={disabled} onClick={onSecondary}>
+          {secondaryLabel}
+        </Button>
+      )}
+      <Button size="small" disabled={disabled} onClick={onPrimary}>
+        {primaryLabel}
+      </Button>
+    </div>
+  )
+}
+
 export function JournalDayProposalResult({ value }: { value: JournalDayReview }) {
   const { t } = useTranslation()
-  const { reviewJournalDay, resolved } = useContext(ChatContext)
-  const [status, setStatus] = useState(() => resolved.get(value.key + "-journal-day"))
-  function finish(s: string) {
-    resolved.set(value.key + "-journal-day", s)
-    setStatus(s)
-  }
+  const { reviewJournalDay } = useContext(ChatContext)
+  const [status, finish] = useResolvedStatus(value.key + "-journal-day")
   return (
     <Card width="full" className="journal-suggestion">
       <CardHeader
@@ -34,28 +63,17 @@ export function JournalDayProposalResult({ value }: { value: JournalDayReview })
         </div>
       )}
       {!status && (
-        <div className="actions">
-          <Button size="small" variant="tertiary" onClick={() => finish(t("common.ignored"))}>
-            {t("artifact.ignore")}
-          </Button>
-          <Button
-            size="small"
-            variant="secondary"
-            onClick={() =>
-              reviewJournalDay(value, (d) => finish(t("artifact.savedVersion", { rev: d.revision })), true)
-            }
-          >
-            {t("artifact.reviewFields")}
-          </Button>
-          <Button
-            size="small"
-            onClick={() =>
-              reviewJournalDay(value, (d) => finish(t("artifact.writtenVersion", { rev: d.revision })), false)
-            }
-          >
-            {t("artifact.confirmWrite")}
-          </Button>
-        </div>
+        <ProposalActions
+          onIgnore={() => finish(t("common.ignored"))}
+          secondaryLabel={t("artifact.reviewFields")}
+          onSecondary={() =>
+            reviewJournalDay(value, (d) => finish(t("artifact.savedVersion", { rev: d.revision })), true)
+          }
+          primaryLabel={t("artifact.confirmWrite")}
+          onPrimary={() =>
+            reviewJournalDay(value, (d) => finish(t("artifact.writtenVersion", { rev: d.revision })), false)
+          }
+        />
       )}
     </Card>
   )
@@ -71,15 +89,10 @@ const PLAN_ACTION_KEY = {
 
 export function PortfolioPlanProposalResult({ value }: { value: PortfolioPlanReview }) {
   const { t } = useTranslation()
-  const { confirmPortfolioPlan, resolved } = useContext(ChatContext)
-  const [status, setStatus] = useState(() => resolved.get(value.key + "-portfolio-plan"))
+  const { confirmPortfolioPlan } = useContext(ChatContext)
+  const [status, finish] = useResolvedStatus(value.key + "-portfolio-plan")
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
-
-  function finish(s: string) {
-    resolved.set(value.key + "-portfolio-plan", s)
-    setStatus(s)
-  }
 
   async function confirm() {
     if (saving) return
@@ -203,19 +216,12 @@ export function PortfolioPlanProposalResult({ value }: { value: PortfolioPlanRev
       )}
 
       {!status && (
-        <div className="actions">
-          <Button
-            size="small"
-            variant="tertiary"
-            disabled={saving}
-            onClick={() => finish(t("common.ignored"))}
-          >
-            {t("artifact.ignore")}
-          </Button>
-          <Button size="small" disabled={saving} onClick={() => void confirm()}>
-            {t("artifact.planConfirmSave")}
-          </Button>
-        </div>
+        <ProposalActions
+          disabled={saving}
+          onIgnore={() => finish(t("common.ignored"))}
+          primaryLabel={t("artifact.planConfirmSave")}
+          onPrimary={() => void confirm()}
+        />
       )}
     </Card>
   )

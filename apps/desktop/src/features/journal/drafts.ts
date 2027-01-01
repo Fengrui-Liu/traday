@@ -9,6 +9,16 @@ import type {
 } from "./types"
 import { todayIso } from "./format"
 
+export function sameDayQuoteFor(
+  quotes: Record<string, JournalQuote>,
+  symbol: string,
+  sessionDate: string,
+): JournalQuote | null {
+  if (!sessionDate) return null
+  const live = quotes[symbol.trim().toUpperCase()]
+  return live && live.asOf === sessionDate ? live : null
+}
+
 export function freshEntry(
   symbol = "",
   sessionDate = todayIso(),
@@ -26,7 +36,7 @@ export function freshEntry(
     previousStance: previous?.stance ?? null,
     direction,
     conviction: direction === "no_consensus" ? null : (previous?.conviction ?? "medium"),
-    anchorPrice: previous?.anchorPrice ?? null,
+    anchorPrice: null,
     anchorChangePct: null,
     targetBear: previous?.targetBear ?? null,
     targetBase: previous?.targetBase ?? null,
@@ -80,7 +90,7 @@ export function proposalToEntry(
     .filter((e) => e.symbol === sym && e.sessionDate < sessionDate)
     .sort((a, b) => b.sessionDate.localeCompare(a.sessionDate))[0]
   const ticker = bundle.tickers.find((t) => t.symbol === sym)
-  const live = quotes[sym]
+  const sameDayQuote = sameDayQuoteFor(quotes, sym, sessionDate)
 
   if (existing) {
     const direction = proposal.direction ?? existing.direction ?? null
@@ -92,8 +102,9 @@ export function proposalToEntry(
       stance: proposal.stance,
       direction,
       conviction,
-      anchorPrice: proposal.anchorPrice ?? existing.anchorPrice ?? live?.close ?? null,
-      anchorChangePct: proposal.anchorChangePct ?? existing.anchorChangePct ?? live?.changePct ?? null,
+      anchorPrice: proposal.anchorPrice ?? existing.anchorPrice ?? sameDayQuote?.close ?? null,
+      anchorChangePct:
+        proposal.anchorChangePct ?? existing.anchorChangePct ?? sameDayQuote?.changePct ?? null,
       targetBear: proposal.targetBear ?? existing.targetBear ?? null,
       targetBase: proposal.targetBase ?? existing.targetBase ?? null,
       targetBull: proposal.targetBull ?? existing.targetBull ?? null,
@@ -103,8 +114,8 @@ export function proposalToEntry(
       targetCalendarVersion: proposal.targetCalendarVersion || existing.targetCalendarVersion || "",
       summary: proposal.summary || existing.summary,
       analysis: proposal.analysis || existing.analysis,
-      invalidation: proposal.invalidation ?? existing.invalidation,
-      reviewDate: proposal.reviewDate ?? existing.reviewDate,
+      invalidation: proposal.invalidation || existing.invalidation,
+      reviewDate: proposal.reviewDate?.trim() || existing.reviewDate,
       reviewNote: proposal.reviewNote || existing.reviewNote,
       claims: proposal.claims && proposal.claims.length > 0 ? proposal.claims : existing.claims,
       sourceQuote: proposal.quote || existing.sourceQuote,
@@ -121,8 +132,8 @@ export function proposalToEntry(
     previousStance: prev?.stance ?? null,
     direction,
     conviction,
-    anchorPrice: proposal.anchorPrice ?? live?.close ?? null,
-    anchorChangePct: proposal.anchorChangePct ?? live?.changePct ?? null,
+    anchorPrice: proposal.anchorPrice ?? sameDayQuote?.close ?? null,
+    anchorChangePct: proposal.anchorChangePct ?? sameDayQuote?.changePct ?? null,
     targetBear: proposal.targetBear ?? prev?.targetBear ?? null,
     targetBase: proposal.targetBase ?? prev?.targetBase ?? null,
     targetBull: proposal.targetBull ?? prev?.targetBull ?? null,
@@ -133,7 +144,7 @@ export function proposalToEntry(
     summary: proposal.summary,
     analysis: proposal.analysis || proposal.summary,
     invalidation: proposal.invalidation || prev?.invalidation || "",
-    reviewDate: proposal.reviewDate || "",
+    reviewDate: proposal.reviewDate?.trim() || "",
     reviewNote: proposal.reviewNote || "",
     claims: proposal.claims ?? [],
     sourceQuote: proposal.quote || "",
