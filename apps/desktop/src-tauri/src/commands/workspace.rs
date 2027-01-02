@@ -41,9 +41,17 @@ pub(crate) fn list_journal(
     state: State<store::Store>,
     sources: State<Arc<sources::Sources>>,
 ) -> Result<journal::JournalBundle> {
-    Ok(journal::enrich_bundle(
+    let methods = state.methods(None).unwrap_or_default();
+    let protocol_updated_at = state
+        .research_protocol_stored()
+        .ok()
+        .filter(|p| p.enabled && !p.updated_at.trim().is_empty())
+        .map(|p| p.updated_at);
+    Ok(journal::enrich_bundle_for_ui(
         state.journal_bundle()?,
         &sources.warehouse,
+        &methods,
+        protocol_updated_at.as_deref(),
     ))
 }
 #[tauri::command]

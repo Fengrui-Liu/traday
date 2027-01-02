@@ -131,7 +131,7 @@ async fn sql_is_bounded_read_only_and_scoped_to_current_connections() {
         .run(Caller::Agent, "sqlite_tables", describe.clone(), "", 0)
         .await
         .unwrap();
-    assert_eq!(tables["rows"].as_array().unwrap().len(), 15);
+    assert_eq!(tables["rows"].as_array().unwrap().len(), 16);
     let cf_schema = tables["rows"]
         .as_array()
         .unwrap()
@@ -1267,4 +1267,194 @@ async fn yahoo_disabled_stooq_enabled_routes_us_symbols_without_contacting_yahoo
     let both_off = s.history("NVDA", 2).await.unwrap_err();
     assert!(both_off.contains("均未启用"), "{both_off}");
     assert_eq!(count(&s), 0);
+}
+
+#[tokio::test]
+async fn macro_series_filters_rows_by_enabled_source_and_blocks_main_bypass() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::open(&dir.path().join("traday.sqlite")).unwrap();
+    let s = reopen(&dir.path().join("datasets.sqlite"), Config::default());
+    s.warehouse
+        .with(|c| {
+            c.execute(
+                "INSERT INTO macro_series(series_id,obs_date,value,observed_at,source)
+                 VALUES('DGS10','2026-03-01',4.25,'2026-03-01T00:00:00Z','fred'),
+                       ('CNN_FEAR_GREED','2026-03-01',62.5,'2026-03-01T00:00:00Z','macro_pulse')",
+                [],
+            )
+        })
+        .unwrap();
+
+    let sql = |q: &str| json!({"connection": "warehouse", "sql": q});
+
+    // Both FRED and Macro Pulse enabled -> both rows visible.
+    let both = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT series_id, source FROM macro_series ORDER BY series_id"),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        both["rows"],
+        json!([
+            {"series_id": "CNN_FEAR_GREED", "source": "macro_pulse"},
+            {"series_id": "DGS10", "source": "fred"}
+        ])
+    );
+
+    // Disable FRED while Macro Pulse remains enabled -> FRED rows hidden, main.macro_series blocked.
+    s.set_source(&db, 0, "fred".to_string(), Some(false))
+        .unwrap();
+    let pulse_only = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT series_id, source FROM macro_series ORDER BY series_id"),
+            "",
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pulse_only["rows"],
+        json!([{"series_id": "CNN_FEAR_GREED", "source": "macro_pulse"}])
+    );
+    assert!(s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT * FROM main.macro_series"),
+            "",
+            1,
+        )
+        .await
+        .is_err());
+
+    // Re-enable FRED and disable Macro Pulse -> Macro Pulse rows hidden, main.macro_series blocked.
+    s.set_source(&db, 1, "fred".to_string(), Some(true))
+        .unwrap();
+    s.set_source(&db, 2, "macro_pulse".to_string(), Some(false))
+        .unwrap();
+    let fred_only = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT series_id, source FROM macro_series ORDER BY series_id"),
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fred_only["rows"],
+        json!([{"series_id": "DGS10", "source": "fred"}])
+    );
+    assert!(s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT * FROM main.macro_series"),
+            "",
+            3,
+        )
+        .await
+        .is_err());
+
+    // Disable both -> macro_series completely denied.
+    s.set_source(&db, 3, "fred".to_string(), Some(false))
+        .unwrap();
+    assert!(s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT * FROM macro_series"),
+            "",
+            4,
+        )
+        .await
+        .is_err());
+}
+
+#[test]
+fn v9_migration_upgrades_v7_and_early_v8_without_misclassifying_blsx() {
+    for start_version in [7i64, 8i64] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("datasets.sqlite");
+        {
+            let c = rusqlite::Connection::open(&db_path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE macro_series (
+                   series_id TEXT NOT NULL,
+                   obs_date TEXT NOT NULL,
+                   value REAL NOT NULL,
+                   observed_at TEXT NOT NULL,
+                   PRIMARY KEY(series_id, obs_date)
+                 ) STRICT, WITHOUT ROWID;
+                 CREATE TABLE _portfolio_holdings (
+                   account_key TEXT NOT NULL, position_key TEXT NOT NULL, broker TEXT NOT NULL,
+                   account_id TEXT NOT NULL, symbol TEXT NOT NULL, underlying TEXT NOT NULL DEFAULT '',
+                   name TEXT NOT NULL DEFAULT '', asset_class TEXT NOT NULL DEFAULT 'equity',
+                   market TEXT NOT NULL DEFAULT 'US', currency TEXT NOT NULL DEFAULT 'USD',
+                   quantity REAL NOT NULL, avg_cost REAL, market_price REAL, cost_basis REAL,
+                   market_value REAL, weight_pct REAL, unrealized_pnl REAL, unrealized_pnl_pct REAL,
+                   expiry TEXT NOT NULL DEFAULT '', strike REAL, put_call TEXT NOT NULL DEFAULT '',
+                   as_of TEXT NOT NULL, batch_id TEXT NOT NULL, observed_at TEXT NOT NULL,
+                   PRIMARY KEY(account_key, position_key)
+                 ) STRICT, WITHOUT ROWID;
+                 CREATE TABLE _portfolio_snapshots (
+                   account_key TEXT NOT NULL, as_of TEXT NOT NULL, broker TEXT NOT NULL,
+                   account_id TEXT NOT NULL, account_name TEXT NOT NULL DEFAULT '',
+                   account_type TEXT NOT NULL DEFAULT 'unknown', base_currency TEXT NOT NULL DEFAULT 'USD',
+                   net_liquidation REAL, total_cash REAL, market_value REAL, unrealized_pnl REAL,
+                   realized_pnl REAL, day_pnl REAL, buying_power REAL, twr_pct REAL,
+                   positions_count INTEGER NOT NULL DEFAULT 0, source_provider TEXT NOT NULL DEFAULT '',
+                   notes TEXT NOT NULL DEFAULT '', batch_id TEXT NOT NULL, observed_at TEXT NOT NULL,
+                   PRIMARY KEY(account_key, as_of)
+                 ) STRICT, WITHOUT ROWID;
+                 INSERT INTO macro_series(series_id, obs_date, value, observed_at) VALUES
+                   ('DGS10', '2026-03-01', 4.2, '2026-03-01T00:00:00Z'),
+                   ('BLSX', '2026-03-01', 1.5, '2026-03-01T00:00:00Z'),
+                   ('CNN_FEAR_GREED', '2026-03-01', 55.0, '2026-03-01T00:00:00Z');",
+            )
+            .unwrap();
+            c.pragma_update(None, "user_version", start_version)
+                .unwrap();
+        }
+
+        let wh = Warehouse::open(&db_path).unwrap();
+        wh.with(|c| {
+            let ver: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(ver, SCHEMA_VERSION);
+            let blsx_src: String = c.query_row(
+                "SELECT source FROM macro_series WHERE series_id='BLSX'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(blsx_src, "fred");
+            let cnn_src: String = c.query_row(
+                "SELECT source FROM macro_series WHERE series_id='CNN_FEAR_GREED'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(cnn_src, "macro_pulse");
+            // Same (series_id, obs_date) can now coexist under distinct sources without clobbering.
+            c.execute(
+                "INSERT INTO macro_series(series_id, obs_date, value, observed_at, source)
+                 VALUES('DGS10', '2026-03-01', 4.9, '2026-03-02T00:00:00Z', 'macro_pulse')",
+                [],
+            )?;
+            let count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM macro_series WHERE series_id='DGS10'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(count, 2);
+            Ok(())
+        })
+        .unwrap();
+    }
 }

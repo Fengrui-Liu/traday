@@ -127,6 +127,8 @@ export function describeSource(catalog: import("../lib/workspace").Catalog, tool
     macro_series: "FRED 宏观序列",
     macro_snapshot: "FRED 宏观快照",
     treasury_data: "美国财政部数据",
+    macro_sentiment: tr("chat.tool.macro_sentiment"),
+    macro_inflation_labor: tr("chat.tool.macro_inflation_labor"),
     finnhub_metrics: "Finnhub 估值与盈利比率",
     earnings_calendar: "Finnhub 财报日历",
     analyst_ratings: "Finnhub 分析师评级",

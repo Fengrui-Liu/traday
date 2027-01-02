@@ -11,9 +11,11 @@ pub(crate) struct SchemaModel {
     http_id: Option<String>,
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect_table(
     state: State<'_, store::Store>,
     sources: State<'_, Arc<sources::Sources>>,
+    local_mcp: State<'_, crate::local_mcp::LocalMcpManager>,
     epoch: u64,
     input: sources::Endpoint,
     dir: State<'_, PathBuf>,
@@ -30,45 +32,59 @@ pub(crate) async fn connect_table(
     } else {
         None
     };
-    sources.connect_with(&state, epoch, input, designer).await
+    let res = sources.connect_with(&state, epoch, input, designer).await?;
+    local_mcp.stop();
+    Ok(res)
 }
 #[tauri::command]
 pub(crate) async fn connect_mcp(
     state: State<'_, store::Store>,
     sources: State<'_, Arc<sources::Sources>>,
+    local_mcp: State<'_, crate::local_mcp::LocalMcpManager>,
     epoch: u64,
     input: sources::McpInput,
 ) -> Result<Value> {
-    sources.connect_mcp(&state, epoch, input).await
+    let res = sources.connect_mcp(&state, epoch, input).await?;
+    local_mcp.stop();
+    Ok(res)
 }
 #[tauri::command]
 pub(crate) async fn refresh_mcp(
     state: State<'_, store::Store>,
     sources: State<'_, Arc<sources::Sources>>,
+    local_mcp: State<'_, crate::local_mcp::LocalMcpManager>,
     epoch: u64,
     id: String,
 ) -> Result<Value> {
-    sources.refresh_mcp(&state, epoch, id).await
+    let res = sources.refresh_mcp(&state, epoch, id).await?;
+    local_mcp.stop();
+    Ok(res)
 }
 #[tauri::command]
 pub(crate) fn authorize_mcp(
     state: State<store::Store>,
     sources: State<Arc<sources::Sources>>,
+    local_mcp: State<crate::local_mcp::LocalMcpManager>,
     epoch: u64,
     id: String,
     names: Vec<String>,
 ) -> Result<Value> {
-    sources.authorize_mcp(&state, epoch, &id, names)
+    let res = sources.authorize_mcp(&state, epoch, &id, names)?;
+    local_mcp.stop();
+    Ok(res)
 }
 #[tauri::command]
 pub(crate) fn set_source(
     state: State<store::Store>,
     sources: State<Arc<sources::Sources>>,
+    local_mcp: State<crate::local_mcp::LocalMcpManager>,
     epoch: u64,
     id: String,
     enabled: Option<bool>,
 ) -> Result<Value> {
-    sources.set_source(&state, epoch, id, enabled)
+    let res = sources.set_source(&state, epoch, id, enabled)?;
+    local_mcp.stop();
+    Ok(res)
 }
 #[tauri::command]
 pub(crate) async fn query_data(

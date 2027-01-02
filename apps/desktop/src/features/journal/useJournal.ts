@@ -12,21 +12,29 @@ import { listPortfolioPlans } from "../../lib/ipc"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   buildMatrixModel,
+  computeLocalComparisonScore,
   DEFAULT_MATRIX_FILTERS,
+  loadLocalComparisonPrefs,
+  saveLocalComparisonPrefs,
   type CreateEntityLinkInput,
   type JournalBundle,
   type JournalDay,
   type JournalEntry,
   type JournalFocus,
   type JournalQuote,
+  type LocalComparisonPrefs,
+  type LocalComparisonScore,
   type MatrixFilters,
 } from "./index"
 
+export type DetailReturnTarget = { mode: "matrix" } | { mode: "timeline"; symbol: string }
+
 export type JournalViewState =
   | { mode: "matrix" }
-  | { mode: "detail"; symbol: string; sessionDate: string; entryId: string }
+  | { mode: "detail"; symbol: string; sessionDate: string; entryId: string; returnTo?: DetailReturnTarget }
   | { mode: "day"; sessionDate: string }
   | { mode: "plans" }
+  | { mode: "timeline"; symbol: string }
 
 export type JournalEntryEditorState = {
   value: JournalEntry
@@ -48,7 +56,12 @@ export function useJournal(epoch: number, active = true) {
     days: [],
     tickers: [],
     holdings: [],
+    historicalHoldings: {},
+    everHeldSymbols: [],
     realizations: {},
+    comparabilityKeys: {},
+    staleEntries: {},
+    staleUncheckedSymbols: [],
     reviewDueIds: [],
     links: [],
   })
@@ -59,6 +72,20 @@ export function useJournal(epoch: number, active = true) {
   const [view, setView] = useState<JournalViewState>({ mode: "matrix" })
   const [selectedCell, setSelectedCell] = useState<{ symbol: string; sessionDate: string } | null>(null)
   const [hideWeight, setHideWeight] = useState(false)
+  const [timelineOnlyChanged, setTimelineOnlyChanged] = useState(false)
+  const [comparisonPrefs, setComparisonPrefsState] = useState<LocalComparisonPrefs>(() =>
+    loadLocalComparisonPrefs(),
+  )
+  const setComparisonPrefs = useCallback(
+    (next: LocalComparisonPrefs | ((prev: LocalComparisonPrefs) => LocalComparisonPrefs)) => {
+      setComparisonPrefsState((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next
+        saveLocalComparisonPrefs(resolved)
+        return resolved
+      })
+    },
+    [],
+  )
   const [filters, setFilters] = useState<MatrixFilters>(DEFAULT_MATRIX_FILTERS)
   const [entryEditor, setEntryEditor] = useState<JournalEntryEditorState | null>(null)
   const [dayEditor, setDayEditor] = useState<JournalDayEditorState | null>(null)
@@ -157,6 +184,34 @@ export function useJournal(epoch: number, active = true) {
 
   const matrix = useMemo(() => buildMatrixModel(bundle, filters), [bundle, filters])
 
+  // Optional local read-only comparison formula scores (default off; never persisted to SQLite).
+  const localScoresBySym = useMemo(() => {
+    const map = new Map<string, LocalComparisonScore>()
+    if (comparisonPrefs.mode === "none") return map
+    for (const col of matrix.columns) {
+      const liveClose = quotes[col.symbol]?.close ?? null
+      const refPrice = liveClose ?? col.latest?.anchorPrice ?? null
+      const priceSource = liveClose !== null ? "live" : "anchor"
+      const scored = computeLocalComparisonScore(col.latest, refPrice, comparisonPrefs, priceSource)
+      if (scored) map.set(col.symbol, scored)
+    }
+    return map
+  }, [matrix.columns, quotes, comparisonPrefs])
+
+  // Unified display matrix so both JournalMatrix and StockDetailView D-Pad follow the exact visible column order.
+  const displayMatrix = useMemo(() => {
+    if (comparisonPrefs.mode === "none") return matrix
+    const columns = [...matrix.columns].sort((a, b) => {
+      const sa = localScoresBySym.get(a.symbol)?.score
+      const sb = localScoresBySym.get(b.symbol)?.score
+      if (sa === undefined && sb === undefined) return 0
+      if (sa === undefined) return 1
+      if (sb === undefined) return -1
+      return sb - sa
+    })
+    return { ...matrix, columns }
+  }, [matrix, comparisonPrefs.mode, localScoresBySym])
+
   const focus: JournalFocus = useMemo(() => {
     if (view.mode === "detail") {
       return {
@@ -174,6 +229,9 @@ export function useJournal(epoch: number, active = true) {
     }
     if (view.mode === "plans") {
       return { view: "plans" }
+    }
+    if (view.mode === "timeline") {
+      return { view: "timeline", symbol: view.symbol }
     }
     if (selectedCell) {
       const cell = bundle.entries.find(
@@ -197,16 +255,24 @@ export function useJournal(epoch: number, active = true) {
       setBundle(next)
       if (saved) {
         setSelectedCell({ symbol: saved.symbol, sessionDate: saved.sessionDate })
-        if (view.mode === "detail" && view.entryId === item.id) {
-          setView({
-            mode: "detail",
-            symbol: saved.symbol,
-            sessionDate: saved.sessionDate,
-            entryId: saved.id,
-          })
-        }
-      } else if (remove && view.mode === "detail" && view.entryId === item.id) {
-        setView({ mode: "matrix" })
+        setView((prev) =>
+          prev.mode === "detail" && prev.entryId === item.id
+            ? {
+                mode: "detail",
+                symbol: saved.symbol,
+                sessionDate: saved.sessionDate,
+                entryId: saved.id,
+                returnTo: prev.returnTo,
+              }
+            : prev,
+        )
+      } else if (remove) {
+        setView((prev) => {
+          if (prev.mode !== "detail" || prev.entryId !== item.id) return prev
+          return prev.returnTo?.mode === "timeline"
+            ? { mode: "timeline", symbol: prev.returnTo.symbol }
+            : { mode: "matrix" }
+        })
       }
       return saved
     } finally {
@@ -234,10 +300,8 @@ export function useJournal(epoch: number, active = true) {
     setBusy(true)
     try {
       const saved = await createEntityLink(input)
-      setBundle((old) => ({
-        ...old,
-        links: [saved, ...old.links.filter((l) => l.id !== saved.id)],
-      }))
+      const next = await listJournal()
+      setBundle(next)
       return saved
     } finally {
       setBusy(false)
@@ -248,22 +312,30 @@ export function useJournal(epoch: number, active = true) {
     setBusy(true)
     try {
       await deleteEntityLink(id)
-      setBundle((old) => ({
-        ...old,
-        links: old.links.filter((l) => l.id !== id),
-      }))
+      const next = await listJournal()
+      setBundle(next)
     } finally {
       setBusy(false)
     }
   }
 
-  function openDetail(entry: JournalEntry) {
+  function openDetail(entry: JournalEntry, returnTo?: DetailReturnTarget) {
     setSelectedCell({ symbol: entry.symbol, sessionDate: entry.sessionDate })
-    setView({
+    setView((prev) => ({
       mode: "detail",
       symbol: entry.symbol,
       sessionDate: entry.sessionDate,
       entryId: entry.id,
+      returnTo: returnTo ?? (prev.mode === "detail" ? prev.returnTo : { mode: "matrix" }),
+    }))
+  }
+
+  function backFromDetail() {
+    setView((prev) => {
+      if (prev.mode === "detail" && prev.returnTo?.mode === "timeline") {
+        return { mode: "timeline", symbol: prev.returnTo.symbol }
+      }
+      return { mode: "matrix" }
     })
   }
 
@@ -273,6 +345,10 @@ export function useJournal(epoch: number, active = true) {
 
   function openPlans() {
     setView({ mode: "plans" })
+  }
+
+  function openTimeline(symbol: string) {
+    setView({ mode: "timeline", symbol })
   }
 
   function backToMatrix() {
@@ -290,12 +366,18 @@ export function useJournal(epoch: number, active = true) {
     refreshPlansCount,
     refreshQuotesNow,
     matrix,
+    displayMatrix,
+    localScoresBySym,
     view,
     focus,
     selectedCell,
     setSelectedCell,
     hideWeight,
     setHideWeight,
+    timelineOnlyChanged,
+    setTimelineOnlyChanged,
+    comparisonPrefs,
+    setComparisonPrefs,
     filters,
     setFilters,
     entryEditor,
@@ -309,8 +391,10 @@ export function useJournal(epoch: number, active = true) {
     journalEntryHistory,
     journalDayHistory,
     openDetail,
+    backFromDetail,
     openDay,
     openPlans,
+    openTimeline,
     backToMatrix,
   }
 }

@@ -4,9 +4,10 @@ use super::{ConnectionSource, SourceTool, ToolSpec, SHARED};
 use crate::{
     calendar::{us_eastern_today, HorizonUnit},
     journal::{
-        enrich_bundle, primary_comparability_key, ConditionEvalStatus, Conviction,
-        JournalDayProposal, JournalEntry, JournalHolding, JournalProposal, JournalTicker,
-        RealizationStatus, RealizationTier, ResearchDirection, ReviewVerdict, Stance,
+        enrich_bundle_for_journal_tool, primary_comparability_key, ConditionEvalStatus, Conviction,
+        JournalDayProposal, JournalEnrichScope, JournalEntry, JournalHolding, JournalProposal,
+        JournalTicker, RealizationStatus, RealizationTier, ResearchDirection, ReviewVerdict,
+        StalenessReason, Stance,
     },
     links::{EntityKind, EntityLinkQuery, LinkRelation},
 };
@@ -102,6 +103,7 @@ struct JournalEntryRow<'a> {
     expired_conditions: usize,
     review_date: &'a str,
     review_verdict: Option<ReviewVerdict>,
+    stale_reasons: Vec<StalenessReason>,
     summary: &'a str,
     invalidation: &'a str,
     updated_at: &'a str,
@@ -149,7 +151,7 @@ pub(crate) fn source() -> ConnectionSource {
                         "holding_pnl_pct", "realization_status", "realized_price",
                         "realized_return_pct", "nearest_tier", "claims_count",
                         "triggered_conditions", "expired_conditions", "review_date",
-                        "review_verdict", "summary", "invalidation", "updated_at"
+                        "review_verdict", "stale_reasons", "summary", "invalidation", "updated_at"
                     ],
                     "rows": [{
                         "id": "string", "revision": "integer", "symbol": "string", "company_name": "string",
@@ -166,7 +168,7 @@ pub(crate) fn source() -> ConnectionSource {
                         "realized_return_pct": "number | null", "nearest_tier": "string | null",
                         "claims_count": "integer", "triggered_conditions": "integer",
                         "expired_conditions": "integer", "review_date": "string",
-                        "review_verdict": "string | null", "summary": "string",
+                        "review_verdict": "string | null", "stale_reasons": ["string"], "summary": "string",
                         "invalidation": "string", "updated_at": "string"
                     }],
                     "truncated": false
@@ -181,7 +183,32 @@ pub(crate) fn source() -> ConnectionSource {
                                 "truncated": false
                             }));
                         };
-                        let bundle = enrich_bundle(store.journal_bundle()?, &ctx.sources.warehouse);
+                        let methods = store.methods(None).unwrap_or_default();
+                        let protocol_updated_at = store
+                            .research_protocol_stored()
+                            .ok()
+                            .filter(|p| p.enabled && !p.updated_at.trim().is_empty())
+                            .map(|p| p.updated_at);
+                        let portfolio_enabled = ctx
+                            .sources
+                            .source_enabled("portfolio", ctx.epoch)?;
+                        let sec_enabled = ctx.sources.source_enabled("sec", ctx.epoch)?;
+                        let financials_enabled =
+                            ctx.sources.source_enabled("financials", ctx.epoch)?;
+                        let price_sources = ctx.sources.enabled_price_sources(ctx.epoch)?;
+                        let enrich_scope = JournalEnrichScope {
+                            allow_portfolio: portfolio_enabled,
+                            allow_sec: sec_enabled,
+                            allow_financials: financials_enabled,
+                            allowed_price_sources: Some(price_sources.clone()),
+                        };
+                        let bundle = enrich_bundle_for_journal_tool(
+                            store.journal_bundle()?,
+                            &ctx.sources.warehouse,
+                            &methods,
+                            protocol_updated_at.as_deref(),
+                            &enrich_scope,
+                        );
                         let today = bundle.as_of_date.clone();
                         let due_ids: BTreeSet<&str> =
                             bundle.review_due_ids.iter().map(String::as_str).collect();
@@ -235,33 +262,56 @@ pub(crate) fn source() -> ConnectionSource {
                         let truncated = selected.len() > limit;
                         selected.truncate(limit);
 
-                        // Fetch latest cached local close + trade_date strictly from stock_daily (never fall back silently to stale anchor_price).
-                        let latest_prices: BTreeMap<String, (String, f64)> = ctx
-                            .sources
-                            .warehouse
-                            .with(|db| {
-                                let mut out = BTreeMap::new();
-                                let mut stmt = db.prepare(
-                                    "SELECT trade_date, close FROM stock_daily WHERE symbol=?1 ORDER BY trade_date DESC LIMIT 1",
-                                )?;
-                                for entry in &selected {
-                                    let canonical =
-                                        crate::sources::Sources::canonical_symbol(&entry.symbol);
-                                    if out.contains_key(&canonical) {
-                                        continue;
-                                    }
-                                    if let Some(pair) = stmt
-                                        .query_row([&canonical], |r| {
-                                            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-                                        })
-                                        .optional()?
-                                    {
-                                        out.insert(canonical, pair);
-                                    }
-                                }
-                                Ok(out)
-                            })
-                            .unwrap_or_default();
+                        // Fetch latest cached local close + trade_date strictly from authorized
+                        // stock_daily sources (never fall back silently to stale anchor_price or
+                        // read from disabled quote providers).
+                        let allow_yahoo = i64::from(price_sources.contains(&"yahoo"));
+                        let allow_stooq = i64::from(price_sources.contains(&"stooq"));
+                        let latest_prices: BTreeMap<String, (String, f64)> =
+                            if allow_yahoo == 0 && allow_stooq == 0 {
+                                BTreeMap::new()
+                            } else {
+                                ctx.sources
+                                    .warehouse
+                                    .with(|db| {
+                                        let mut out = BTreeMap::new();
+                                        let mut stmt = db.prepare(
+                                            "SELECT trade_date, close FROM stock_daily
+                                             WHERE symbol=?1
+                                               AND ((?2 = 1 AND source = 'yahoo') OR (?3 = 1 AND source = 'stooq'))
+                                             ORDER BY trade_date DESC LIMIT 1",
+                                        )?;
+                                        for entry in &selected {
+                                            let canonical =
+                                                crate::sources::Sources::canonical_symbol(
+                                                    &entry.symbol,
+                                                );
+                                            if out.contains_key(&canonical) {
+                                                continue;
+                                            }
+                                            if let Some(pair) = stmt
+                                                .query_row(
+                                                    rusqlite::params![
+                                                        &canonical,
+                                                        allow_yahoo,
+                                                        allow_stooq
+                                                    ],
+                                                    |r| {
+                                                        Ok((
+                                                            r.get::<_, String>(0)?,
+                                                            r.get::<_, f64>(1)?,
+                                                        ))
+                                                    },
+                                                )
+                                                .optional()?
+                                            {
+                                                out.insert(canonical, pair);
+                                            }
+                                        }
+                                        Ok(out)
+                                    })
+                                    .unwrap_or_default()
+                            };
 
                         let rows: Vec<JournalEntryRow<'_>> = selected
                             .into_iter()
@@ -310,10 +360,18 @@ pub(crate) fn source() -> ConnectionSource {
                                     target_date: &e.target_date,
                                     comparability_key: primary_comparability_key(e),
                                     base_upside_pct,
-                                    holding_weight_pct: holding
-                                        .and_then(|h| h.weight_pct)
-                                        .or_else(|| ticker.and_then(|t| t.weight_pct)),
-                                    holding_pnl_pct: holding.and_then(|h| h.unrealized_pnl_pct),
+                                    holding_weight_pct: if portfolio_enabled {
+                                        holding
+                                            .and_then(|h| h.weight_pct)
+                                            .or_else(|| ticker.and_then(|t| t.weight_pct))
+                                    } else {
+                                        None
+                                    },
+                                    holding_pnl_pct: if portfolio_enabled {
+                                        holding.and_then(|h| h.unrealized_pnl_pct)
+                                    } else {
+                                        None
+                                    },
                                     realization_status: real.map(|r| r.status),
                                     realized_price: real.and_then(|r| r.realized_price),
                                     realized_return_pct: real.and_then(|r| r.realized_return_pct),
@@ -341,6 +399,11 @@ pub(crate) fn source() -> ConnectionSource {
                                         .unwrap_or(0),
                                     review_date: &e.review_date,
                                     review_verdict: e.review_verdict,
+                                    stale_reasons: bundle
+                                        .stale_entries
+                                        .get(&e.id)
+                                        .map(|s| s.reasons.clone())
+                                        .unwrap_or_default(),
                                     summary: &e.summary,
                                     invalidation: &e.invalidation,
                                     updated_at: &e.updated_at,
@@ -379,12 +442,20 @@ pub(crate) fn source() -> ConnectionSource {
                         let Some(store) = ctx.sources.store.as_ref() else {
                             return Ok(json!({ "asOf": today, "rows": [], "truncated": false }));
                         };
-                        let links = store.list_entity_links(&EntityLinkQuery {
-                            kind: args.kind,
-                            id: args.id,
-                            relation: args.relation,
-                            limit: Some(args.limit + 1),
-                        })?;
+                        let portfolio_enabled = ctx
+                            .sources
+                            .source_enabled("portfolio", ctx.epoch)?;
+                        let sec_enabled = ctx.sources.source_enabled("sec", ctx.epoch)?;
+                        let links = store.list_entity_links_filtered(
+                            &EntityLinkQuery {
+                                kind: args.kind,
+                                id: args.id,
+                                relation: args.relation,
+                                limit: Some(args.limit + 1),
+                            },
+                            portfolio_enabled,
+                            sec_enabled,
+                        )?;
                         let truncated = links.len() > args.limit;
                         let rows: Vec<Value> = links
                             .into_iter()

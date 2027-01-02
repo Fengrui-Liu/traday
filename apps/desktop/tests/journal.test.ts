@@ -3,14 +3,20 @@ import {
   addDaysIso,
   buildMatrixModel,
   buildNewsJournalPrefill,
+  canonicalJournalSymbol,
+  comparabilityKeyForEntry,
+  computeLocalComparisonScore,
+  DEFAULT_COMPARISON_PREFS,
   DEFAULT_MATRIX_FILTERS,
   freshEntry,
   groupJournalTickers,
   isCarriedJudgment,
+  isEntryChangedFromPrev,
   isReviewDateDueForCompletion,
   pinnedMethodKey,
   resolveLinkedMethod,
   sameDayQuoteFor,
+  targetDeltasForEntry,
   usEasternTodayIso,
   type EntityLink,
   type JournalBundle,
@@ -21,9 +27,14 @@ import {
   upsidePct,
   type MatrixFilters,
 } from "../src/features/journal"
-import { applyAssistantPrefill, findVisibleAssistantInput } from "../src/features/assistant/composerInput"
+import {
+  applyAssistantPrefill,
+  findVisibleAssistantInput,
+  hasAnyAssistantDraft,
+} from "../src/features/assistant/composerInput"
 import { interpolateSessionX, selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
 import { clearDerivedClaimTargetDates, updateDistributionHorizon } from "../src/features/journal/ClaimsEditor"
+import { buildScopedResearchPrompt } from "../src/features/journal/ResearchRunModal"
 import { NEWS_CUSTOM_TAG, NEWS_MACRO_TAG } from "../src/features/news/types"
 
 const defaultFilters: MatrixFilters = DEFAULT_MATRIX_FILTERS
@@ -49,7 +60,12 @@ function journalRecords(): JournalBundle {
     days: [],
     tickers: [],
     holdings: [],
+    historicalHoldings: {},
+    everHeldSymbols: [],
     realizations: {},
+    comparabilityKeys: {},
+    staleEntries: {},
+    staleUncheckedSymbols: [],
     reviewDueIds: [muLatest.id],
     links: [],
   }
@@ -64,7 +80,12 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
         days: [],
         tickers: [],
         holdings: [],
+        historicalHoldings: {},
+        everHeldSymbols: [],
         realizations: {},
+        comparabilityKeys: {},
+        staleEntries: {},
+        staleUncheckedSymbols: [],
         reviewDueIds: [],
         links: [],
       },
@@ -388,7 +409,12 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       days: [],
       tickers: [],
       holdings: [],
+      historicalHoldings: {},
+      everHeldSymbols: [],
       realizations: {},
+      comparabilityKeys: {},
+      staleEntries: {},
+      staleUncheckedSymbols: [],
       reviewDueIds: ["nvda-old", "amd-ldef"],
       links: [],
     }
@@ -433,7 +459,12 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       days: [],
       tickers: [],
       holdings: [],
+      historicalHoldings: {},
+      everHeldSymbols: [],
       realizations: {},
+      comparabilityKeys: {},
+      staleEntries: {},
+      staleUncheckedSymbols: [],
       reviewDueIds: [],
       links: [],
     }
@@ -706,5 +737,334 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     // Out-of-range dates are omitted.
     expect(interpolateSessionX("2025-12-31", sessions, 54, 714)).toBeNull()
     expect(interpolateSessionX("2026-02-01", sessions, 54, 714)).toBeNull()
+  })
+
+  it("includes everHeldSymbols in exited scope and filters stale entries cleanly", () => {
+    const bundle = journalRecords()
+    bundle.everHeldSymbols = ["LITE"]
+    const muLatest = bundle.entries.find((e) => e.symbol === "MU" && e.sessionDate === "2026-12-23")!
+    const liteLatest = bundle.entries.find((e) => e.symbol === "LITE" && e.sessionDate === "2026-12-23")!
+    bundle.staleEntries = {
+      [liteLatest.id]: {
+        entryId: liteLatest.id,
+        symbol: "LITE",
+        reasons: ["price_move", "new_filing"],
+        priceMovePct: 14.2,
+        latestFilingDate: "2026-12-25",
+        latestMethodUpdatedAt: null,
+      },
+    }
+
+    const exited = buildMatrixModel(bundle, { ...defaultFilters, scope: "exited" }, "2026-12-26")
+    expect(exited.exitedCount).toBe(1)
+    expect(exited.columns.map((c) => c.symbol)).toEqual(["LITE"])
+
+    const stale = buildMatrixModel(bundle, { ...defaultFilters, scope: "stale" }, "2026-12-26")
+    expect(stale.staleCount).toBe(1)
+    expect(stale.latestStaleIds.has(liteLatest.id)).toBe(true)
+    expect(stale.latestStaleIds.has(muLatest.id)).toBe(false)
+    expect(stale.columns.map((c) => c.symbol)).toEqual(["LITE"])
+  })
+
+  it("computes same-comparability target deltas, local comparison scores, view shifts, and scoped prompts", () => {
+    const prev = {
+      ...freshEntry("NVDA", "2026-01-10"),
+      targetBear: 100,
+      targetBase: 120,
+      targetBull: 150,
+      targetHorizonDays: 90,
+      targetHorizonUnit: "us_trading_days" as const,
+    }
+    const currSame = {
+      ...freshEntry("NVDA", "2026-02-10"),
+      targetBear: 110,
+      targetBase: 132,
+      targetBull: 150,
+      targetHorizonDays: 90,
+      targetHorizonUnit: "us_trading_days" as const,
+    }
+    const currDiffHorizon = {
+      ...currSame,
+      targetHorizonDays: 180,
+    }
+
+    const dSame = targetDeltasForEntry(currSame, prev)
+    expect(dSame.comparable).toBe(true)
+    expect(dSame.bearDeltaPct).toBeCloseTo(10, 1)
+    expect(dSame.baseDeltaPct).toBeCloseTo(10, 1)
+    expect(dSame.bullDeltaPct).toBe(0)
+
+    const dDiff = targetDeltasForEntry(currDiffHorizon, prev)
+    expect(dDiff.comparable).toBe(false)
+    expect(dDiff.baseDeltaPct).toBeNull()
+
+    expect(isEntryChangedFromPrev(currSame, prev)).toBe(true)
+    expect(
+      isEntryChangedFromPrev(
+        { ...prev, id: "clone", sessionDate: "2026-01-15", targetDate: "2026-05-20" },
+        { ...prev, targetDate: "2026-05-15" },
+      ),
+    ).toBe(false)
+    // Changing forecast horizon, calendar unit, fixed targetDate, or composable claims counts as a view shift.
+    expect(isEntryChangedFromPrev({ ...prev, targetHorizonDays: 180 }, prev)).toBe(true)
+    expect(isEntryChangedFromPrev({ ...prev, targetHorizonUnit: "calendar_days" }, prev)).toBe(true)
+    expect(
+      isEntryChangedFromPrev(
+        { ...prev, targetHorizonDays: null, targetDate: "2026-09-30" },
+        { ...prev, targetHorizonDays: null, targetDate: "2026-06-30" },
+      ),
+    ).toBe(true)
+    expect(
+      isEntryChangedFromPrev(
+        {
+          ...prev,
+          claims: [
+            {
+              kind: "condition",
+              id: "c1",
+              role: "invalidation",
+              statement: "Gross margin drops below 65%",
+              metric: null,
+              op: null,
+              threshold: null,
+              validUntil: "2026-06-30",
+              fillProbabilityPct: null,
+              status: "pending",
+            },
+          ],
+        },
+        prev,
+      ),
+    ).toBe(true)
+
+    // Local read-only comparison formula is disabled by default.
+    expect(computeLocalComparisonScore(currSame, 120, DEFAULT_COMPARISON_PREFS)).toBeNull()
+    const evScore = computeLocalComparisonScore(currSame, 120, {
+      mode: "expected_return",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    expect(evScore?.score).toBeCloseTo(10, 1)
+
+    const downScore = computeLocalComparisonScore(currSame, 120, {
+      mode: "downside_adjusted",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    // Bear 110 vs 120 => -8.33% downside => 10 - 1.5 * 8.333 = -2.5
+    expect(downScore?.score).toBeCloseTo(-2.5, 1)
+
+    // A 5-day tactical distribution MUST NOT override a 90-day primary target or mix horizons.
+    const withTacticalAndValuation = {
+      ...freshEntry("NVDA", "2026-02-10"),
+      targetBear: 80,
+      targetBase: 130,
+      targetBull: 160,
+      targetHorizonDays: 90,
+      targetHorizonUnit: "calendar_days" as const,
+      claims: [
+        {
+          kind: "distribution" as const,
+          id: "tact-1",
+          metric: "price",
+          role: "tactical",
+          horizonDays: 5,
+          horizonUnit: "us_trading_days" as const,
+          targetDate: "",
+          calendarVersion: "",
+          comparabilityKey: "",
+          outcomes: [
+            { label: "Low", value: 90, probabilityPct: 50, assumptions: [] },
+            { label: "High", value: 100, probabilityPct: 50, assumptions: [] },
+          ],
+        },
+      ],
+    }
+    const ignoreTactical = computeLocalComparisonScore(withTacticalAndValuation, 100, {
+      mode: "expected_return",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    expect(ignoreTactical?.usedDistribution).toBe(false)
+    expect(ignoreTactical?.score).toBeCloseTo(30, 1)
+
+    // A matching-horizon valuation distribution IS used and derives BOTH EV and downside from itself.
+    const withMatchingValuation = {
+      ...withTacticalAndValuation,
+      claims: [
+        ...withTacticalAndValuation.claims,
+        {
+          kind: "distribution" as const,
+          id: "val-90",
+          metric: "price",
+          role: "valuation",
+          horizonDays: 90,
+          horizonUnit: "calendar_days" as const,
+          targetDate: "",
+          calendarVersion: "",
+          comparabilityKey: "",
+          outcomes: [
+            { label: "Bear", value: 90, probabilityPct: 25, assumptions: [] },
+            { label: "Base", value: 120, probabilityPct: 50, assumptions: [] },
+            { label: "Bull", value: 150, probabilityPct: 25, assumptions: [] },
+          ],
+        },
+      ],
+    }
+    const matchingDistScore = computeLocalComparisonScore(withMatchingValuation, 100, {
+      mode: "downside_adjusted",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    // EV = 0.25*90 + 0.5*120 + 0.25*150 = 120 (+20%); downside from same dist Bear=90 (-10%, NOT targetBear=80!)
+    // Score = 20 - 1.5 * 10 = 5.0
+    expect(matchingDistScore?.usedDistribution).toBe(true)
+    expect(matchingDistScore?.expectedReturnPct).toBeCloseTo(20, 1)
+    expect(matchingDistScore?.downsidePct).toBeCloseTo(10, 1)
+    expect(matchingDistScore?.score).toBeCloseTo(5, 1)
+
+    // Missing Bear target MUST NOT be rewarded with 0% downside in downside_adjusted mode.
+    const noBearEntry = {
+      ...freshEntry("MSFT", "2026-02-10"),
+      targetBear: null,
+      targetBase: 120,
+      targetBull: 150,
+    }
+    expect(
+      computeLocalComparisonScore(noBearEntry, 100, {
+        mode: "downside_adjusted",
+        downsidePenalty: 1.5,
+        compactDensity: false,
+      }),
+    ).toBeNull()
+    expect(
+      computeLocalComparisonScore(noBearEntry, 100, {
+        mode: "expected_return",
+        downsidePenalty: 1.5,
+        compactDensity: false,
+      })?.score,
+    ).toBeCloseTo(20, 1)
+
+    // Multiple ambiguous same-horizon valuation distributions MUST fall back cleanly and stay order-invariant.
+    const distA = {
+      kind: "distribution" as const,
+      id: "val-a",
+      metric: "price",
+      role: "valuation",
+      horizonDays: 90,
+      horizonUnit: "calendar_days" as const,
+      targetDate: "",
+      calendarVersion: "",
+      comparabilityKey: "",
+      outcomes: [
+        { label: "Low", value: 80, probabilityPct: 50, assumptions: [] },
+        { label: "High", value: 120, probabilityPct: 50, assumptions: [] },
+      ],
+    }
+    const distB = {
+      ...distA,
+      id: "val-b",
+      outcomes: [
+        { label: "Low", value: 100, probabilityPct: 50, assumptions: [] },
+        { label: "High", value: 140, probabilityPct: 50, assumptions: [] },
+      ],
+    }
+    const orderAB = { ...withTacticalAndValuation, claims: [distA, distB] }
+    const orderBA = { ...withTacticalAndValuation, claims: [distB, distA] }
+    const scoreAB = computeLocalComparisonScore(orderAB, 100, {
+      mode: "downside_adjusted",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    const scoreBA = computeLocalComparisonScore(orderBA, 100, {
+      mode: "downside_adjusted",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    expect(scoreAB?.usedDistribution).toBe(false)
+    expect(scoreAB?.score).toBe(scoreBA?.score)
+
+    // Comparability key matches Rust `primary_comparability_key` (including tier set) & symbol canonicalization.
+    expect(comparabilityKeyForEntry({ ...prev, targetBear: null, targetBull: null })).toBe(
+      "price:us_trading_days:90:base",
+    )
+    expect(comparabilityKeyForEntry(prev)).toBe("price:us_trading_days:90:bear,base,bull")
+    expect(canonicalJournalSymbol("BRK.B")).toBe("BRK-B")
+    expect(canonicalJournalSymbol("NVDA.US")).toBe("NVDA")
+    expect(canonicalJournalSymbol("0700.HK")).toBe("0700.HK")
+
+    const prompt = buildScopedResearchPrompt({
+      includeMacro: true,
+      symbols: ["NVDA", "MSFT"],
+      includePortfolio: true,
+      staleBySymbol: new Map([
+        [
+          "NVDA",
+          {
+            entryId: "e1",
+            symbol: "NVDA",
+            reasons: ["price_move"],
+            priceMovePct: 12.5,
+            latestFilingDate: null,
+            latestMethodUpdatedAt: null,
+          },
+        ],
+      ]),
+      dueSymbols: new Set(["MSFT"]),
+      asOfDate: "2026-03-01",
+    })
+    expect(prompt).toContain("NVDA")
+    expect(prompt).toContain("+12.5%")
+    expect(prompt).toContain("MSFT")
+    expect(prompt).toContain("2026-03-01")
+  })
+
+  it("detects existing assistant drafts even when the assistant drawer is collapsed (inert)", () => {
+    const collapsedSlot = {
+      closest: (sel: string) => (sel === "[inert]" ? ({} as Element) : null),
+    }
+    const inertDraftTextarea = {
+      tagName: "TEXTAREA",
+      value: "unfinished analysis draft",
+      offsetWidth: 0,
+      offsetHeight: 0,
+      closest: collapsedSlot.closest,
+    } as unknown as HTMLElement
+    const emptyVisibleTextarea = {
+      tagName: "TEXTAREA",
+      value: "",
+      offsetWidth: 320,
+      offsetHeight: 60,
+      closest: () => null,
+    } as unknown as HTMLElement
+
+    const collapsedRoot = {
+      querySelectorAll: () => [inertDraftTextarea],
+    } as unknown as ParentNode
+    expect(hasAnyAssistantDraft(collapsedRoot)).toBe(true)
+
+    const expandedEmptyRoot = {
+      querySelectorAll: () => [inertDraftTextarea, emptyVisibleTextarea],
+    } as unknown as ParentNode
+    // When an active visible composer exists and is empty, hidden/inert clones do not false-trigger.
+    expect(hasAnyAssistantDraft(expandedEmptyRoot)).toBe(false)
+
+    // And applyAssistantPrefill preserves non-empty drafts under if_empty while returning false.
+    const events: string[] = []
+    const liveTextarea = {
+      tagName: "TEXTAREA",
+      value: "keep my draft",
+      dispatchEvent: (e: Event) => {
+        events.push(e.type)
+        return true
+      },
+      focus: () => {},
+      setSelectionRange: () => {},
+    } as unknown as HTMLTextAreaElement
+    expect(applyAssistantPrefill(liveTextarea, "new prompt", "if_empty")).toBe(false)
+    expect(liveTextarea.value).toBe("keep my draft")
+    expect(applyAssistantPrefill(liveTextarea, "new prompt", "append")).toBe(true)
+    expect(liveTextarea.value).toBe("keep my draft\n\nnew prompt")
+    expect(events).toEqual(["input"])
   })
 })

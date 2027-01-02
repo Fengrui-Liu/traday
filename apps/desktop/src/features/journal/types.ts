@@ -14,7 +14,11 @@ export type {
   EntityKind,
   EntityLink,
   EntityLinkQuery,
+  EntryStaleness,
   EvidenceStatus,
+  HistoricalHolding,
+  HistoricalHoldingCoverage,
+  HistoricalHoldingStatus,
   HorizonUnit,
   JournalBundle,
   JournalCatalyst,
@@ -37,6 +41,7 @@ export type {
   ReviewVerdict,
   ScenarioOutcome,
   SharedEvent,
+  StalenessReason,
   Stance,
 } from "../../lib/ipc/generated"
 
@@ -50,7 +55,7 @@ export type JournalQuote = {
 }
 
 export type JournalFocus = {
-  view: "matrix" | "detail" | "day" | "plans"
+  view: "matrix" | "detail" | "day" | "plans" | "timeline"
   symbol?: string
   sessionDate?: string
   entryId?: string

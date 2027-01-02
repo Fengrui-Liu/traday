@@ -99,6 +99,14 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
         latest_by: None,
     },
     PitView {
+        public: "portfolio_holdings_history",
+        internal: "_portfolio_holdings_history",
+        date_col: None,
+        columns: Some(crate::portfolio::PUBLIC_HOLDING_HISTORY_COLUMNS),
+        hidden: &["batch_id"],
+        latest_by: None,
+    },
+    PitView {
         public: "portfolio_cash",
         internal: "_portfolio_cash",
         date_col: None,
@@ -181,6 +189,7 @@ pub(crate) async fn execute(ctx: Context<'_>, mut req: SqlQueryArgs) -> Result<V
     };
     let allowed = ctx.sources.authorized(ctx.epoch)?;
     let price_sources = ctx.sources.enabled_price_sources(ctx.epoch)?;
+    let macro_sources = ctx.sources.enabled_macro_sources(ctx.epoch)?;
     let request = Arc::new(req);
     let warehouse = &ctx.sources.warehouse;
     let run = |check_only: bool, target_tables: Option<BTreeSet<String>>| {
@@ -188,6 +197,7 @@ pub(crate) async fn execute(ctx: Context<'_>, mut req: SqlQueryArgs) -> Result<V
         let request = request.clone();
         let allowed = allowed.clone();
         let price_sources = price_sources.clone();
+        let macro_sources = macro_sources.clone();
         let slots = warehouse.queries.clone();
         let limit = if ctx.caller == Caller::Agent {
             250
@@ -202,6 +212,7 @@ pub(crate) async fn execute(ctx: Context<'_>, mut req: SqlQueryArgs) -> Result<V
                     &path,
                     allowed,
                     &price_sources,
+                    &macro_sources,
                     target_tables.as_ref(),
                     (!check_only).then_some(cutoff),
                     &request,
@@ -255,6 +266,7 @@ pub(crate) async fn execute(ctx: Context<'_>, mut req: SqlQueryArgs) -> Result<V
             | "company_financials"
             | "company_financial_metrics"
             | "portfolio_holdings"
+            | "portfolio_holdings_history"
             | "portfolio_cash"
             | "portfolio_snapshots"
             | "portfolio_plans"
@@ -332,6 +344,7 @@ fn select(
     path: &Path,
     allowed: Allowed,
     price_sources: &[&'static str],
+    macro_sources: &[&'static str],
     target_tables: Option<&BTreeSet<String>>,
     cutoff: Option<chrono::NaiveDate>,
     q: &SqlQueryArgs,
@@ -417,6 +430,25 @@ fn select(
             )
             .map_err(db)?;
             temp_only.insert("stock_daily".to_owned());
+        }
+    }
+    // When only one of FRED/Macro Pulse is enabled, shadow macro_series with a
+    // source-filtered TEMP table and deny direct reads from main.macro_series.
+    if allowed.contains_key("macro_series") && macro_sources.len() == 1 {
+        if check_only {
+            c.execute(
+                "CREATE TEMP TABLE \"macro_series\" AS SELECT * FROM main.\"macro_series\" LIMIT 0",
+                [],
+            )
+            .map_err(db)?;
+            temp_only.insert("macro_series".to_owned());
+        } else if target_tables.is_some_and(|t| t.contains("macro_series")) {
+            c.execute(
+                "CREATE TEMP TABLE \"macro_series\" AS SELECT * FROM main.\"macro_series\" WHERE source=?1",
+                [macro_sources[0]],
+            )
+            .map_err(db)?;
+            temp_only.insert("macro_series".to_owned());
         }
     }
     c.execute_batch("PRAGMA query_only=ON").map_err(db)?;

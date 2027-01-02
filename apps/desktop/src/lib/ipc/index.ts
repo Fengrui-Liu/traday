@@ -8,6 +8,7 @@ import type { Catalog } from "../workspace"
 import type {
   CliBrokeragesSnapshot,
   HttpConnectionInput,
+  LocalMcpStatus,
   McpInput,
   PortfolioPlan,
   PortfolioPlanComparison,
@@ -24,6 +25,7 @@ export type {
   CliBrokeragesSnapshot,
   DetectedBrokerage,
   HttpConnectionInput,
+  LocalMcpStatus,
   McpInput,
   PlanAllocation,
   PlanDiffRow,
@@ -179,3 +181,11 @@ export const listPortfolioPlans = (accountScope?: string) =>
 
 export const comparePortfolioPlan = (planId: string, revision: number) =>
   invoke<PortfolioPlanComparison>("compare_portfolio_plan", { planId, revision })
+
+export type LocalMcpClientKind = "claude" | "codex" | "cursor" | "http"
+export const localMcpStatus = () => invoke<LocalMcpStatus>("local_mcp_status")
+export const startLocalMcp = (port?: number) =>
+  invoke<LocalMcpStatus>("start_local_mcp", { port: port ?? null })
+export const stopLocalMcp = () => invoke<LocalMcpStatus>("stop_local_mcp")
+export const localMcpClientConfig = (client: LocalMcpClientKind) =>
+  invoke<void>("local_mcp_client_config", { client })

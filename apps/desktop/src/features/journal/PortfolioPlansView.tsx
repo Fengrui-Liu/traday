@@ -4,6 +4,7 @@ import { Button } from "@openuidev/react-ui"
 import { ArrowLeft, Layers, MessageSquareText, RefreshCw, ShieldCheck, ShieldAlert } from "lucide-react"
 import { EmptyState, LoadingPanel, PageHeader } from "../../components/Controls"
 import { MarkdownText } from "../../components/MarkdownText"
+import { MetricTerm } from "../../components/MetricTerm"
 import { getResolvedLocale } from "../../lib/i18n"
 import {
   comparePortfolioPlan,
@@ -246,7 +247,9 @@ export function PortfolioPlansView({
                       <strong>{selectedPlan.cashTargetWeightPct.toFixed(1)}%</strong>
                     </div>
                     <div className="jplan-kpi">
-                      <span>{t("journal.plans.volCompare")}</span>
+                      <span>
+                        {t("journal.plans.volCompare")} (<MetricTerm term="ewma" />)
+                      </span>
                       <strong>
                         {selectedPlan.currentVolatilityPct !== null &&
                         selectedPlan.currentVolatilityPct !== undefined

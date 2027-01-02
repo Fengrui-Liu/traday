@@ -572,6 +572,40 @@ impl Sources {
         self.local_bars_for_source(symbol, since, None)
     }
 
+    pub(super) fn local_bars_for_sources(
+        &self,
+        symbol: &str,
+        since: NaiveDate,
+        allowed: &[&str],
+    ) -> Result<History> {
+        let allow_yahoo = i64::from(allowed.contains(&"yahoo"));
+        let allow_stooq = i64::from(allowed.contains(&"stooq"));
+        if allow_yahoo == 0 && allow_stooq == 0 {
+            return Ok(History::new());
+        }
+        self.warehouse.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT trade_date,open,high,low,close,volume FROM stock_daily
+                 WHERE symbol=?1 AND trade_date>=?2
+                   AND ((?3 = 1 AND source = 'yahoo') OR (?4 = 1 AND source = 'stooq'))
+                 ORDER BY trade_date",
+            )?;
+            let rows = stmt.query_map(params![symbol, since, allow_yahoo, allow_stooq], |row| {
+                Ok((
+                    row.get(0)?,
+                    Bar {
+                        open: row.get(1)?,
+                        high: row.get(2)?,
+                        low: row.get(3)?,
+                        close: row.get(4)?,
+                        volume: row.get(5)?,
+                    },
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
     pub(super) fn local_bars_for_source(
         &self,
         symbol: &str,

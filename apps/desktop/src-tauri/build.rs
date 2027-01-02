@@ -68,6 +68,10 @@ fn main() {
                 "data_source_keys",
                 "save_data_source_key",
                 "test_data_source_key",
+                "local_mcp_status",
+                "start_local_mcp",
+                "stop_local_mcp",
+                "local_mcp_client_config",
             ],
         ),
         (

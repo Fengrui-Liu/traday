@@ -826,6 +826,13 @@ async fn portfolio_risk_and_rebalance_check_enforce_profile_constraints() {
             stmt.execute(params!["AAPL", d, pa])?;
             stmt.execute(params!["NVDA", d, pn])?;
         }
+        // Keep Yahoo authorized while placing its host in cooldown so the test uses cached bars without HTTP.
+        let far_future_ms = (Utc::now() + chrono::TimeDelta::hours(24)).timestamp_millis();
+        conn.execute(
+            "INSERT OR REPLACE INTO _limits(host,next_ms,retry_ms,failures,day,requests)
+             VALUES('query1.finance.yahoo.com',?1,?1,3,'2026-10-01',100)",
+            params![far_future_ms],
+        )?;
         Ok(())
     })
     .unwrap();
@@ -836,7 +843,7 @@ async fn portfolio_risk_and_rebalance_check_enforce_profile_constraints() {
     assert_eq!(summary[0].weight_pct, Some(60.0));
 
     let cfg: crate::sources::Config =
-        serde_json::from_value(json!({"disabled": ["yahoo", "stooq"], "feeds": []})).unwrap();
+        serde_json::from_value(json!({"disabled": ["stooq"], "feeds": []})).unwrap();
     let sources = crate::sources::Sources::with_warehouse(true, cfg, wh, &dir)
         .unwrap()
         .with_store(db);
@@ -1783,4 +1790,451 @@ async fn snapshot_twr_funding_spread_and_split_anomaly_warning_work() {
         .issues
         .iter()
         .any(|s| s.contains("possible unadjusted split")));
+}
+
+#[test]
+fn daily_holdings_history_resolves_held_cleared_and_undoes_cleanly() {
+    let wh = Warehouse::temporary();
+    let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+
+    // Day 1: hold NVDA + AAPL
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U1",
+            "asOf": "2026-06-01",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "totalCash": 20_000.0,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 400.0, "marketPrice": 125.0, "marketValue": 50_000.0, "unrealizedPnlPct": 12.5},
+                {"symbol": "AAPL", "quantity": 150.0, "marketPrice": 200.0, "marketValue": 30_000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    // Day 2: exit AAPL, keep NVDA
+    let day2 = sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U1",
+            "asOf": "2026-06-05",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "totalCash": 50_000.0,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 400.0, "marketPrice": 125.0, "marketValue": 50_000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    let e_aapl_day1 = store
+        .save_journal_entry(
+            crate::journal::JournalEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                revision: 0,
+                symbol: "AAPL".into(),
+                company_name: String::new(),
+                session_date: "2026-06-02".into(),
+                stance: crate::journal::Stance::Holding,
+                previous_stance: None,
+                direction: None,
+                conviction: None,
+                anchor_price: Some(200.0),
+                anchor_observed_at: String::new(),
+                anchor_change_pct: None,
+                target_bear: None,
+                target_base: None,
+                target_bull: None,
+                target_horizon_days: None,
+                target_horizon_unit: crate::calendar::HorizonUnit::CalendarDays,
+                target_date: String::new(),
+                target_calendar_version: String::new(),
+                summary: "Held on day 1".into(),
+                analysis: String::new(),
+                invalidation: String::new(),
+                review_date: String::new(),
+                review_note: String::new(),
+                catalysts: vec![],
+                claims: vec![],
+                tags: vec![],
+                review_verdict: None,
+                source_quote: String::new(),
+                updated_at: String::new(),
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    let e_aapl_day2 = store
+        .save_journal_entry(
+            crate::journal::JournalEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_date: "2026-06-06".into(),
+                stance: crate::journal::Stance::Watching,
+                revision: 0,
+                ..e_aapl_day1.clone()
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+    let enriched = crate::journal::enrich_bundle(store.journal_bundle().unwrap(), &wh);
+    assert!(enriched.ever_held_symbols.contains(&"AAPL".to_owned()));
+    assert!(enriched.ever_held_symbols.contains(&"NVDA".to_owned()));
+    let h1 = enriched.historical_holdings.get(&e_aapl_day1.id).unwrap();
+    assert_eq!(h1.status, crate::journal::HistoricalHoldingStatus::Held);
+    assert_eq!(h1.as_of, "2026-06-01");
+    assert_eq!(h1.quantity, Some(150.0));
+    let h2 = enriched.historical_holdings.get(&e_aapl_day2.id).unwrap();
+    assert_eq!(h2.status, crate::journal::HistoricalHoldingStatus::Cleared);
+    assert_eq!(h2.as_of, "2026-06-05");
+
+    // Undoing day 2 removes day 2 history so day 2 falls back to day 1's held snapshot.
+    let batch2 = day2["batchId"].as_str().unwrap();
+    undo_batch(&wh, batch2).unwrap();
+    let after_undo = crate::journal::enrich_bundle(store.journal_bundle().unwrap(), &wh);
+    let h2_after = after_undo.historical_holdings.get(&e_aapl_day2.id).unwrap();
+    assert_eq!(
+        h2_after.status,
+        crate::journal::HistoricalHoldingStatus::Held
+    );
+    assert_eq!(h2_after.as_of, "2026-06-01");
+}
+
+#[test]
+fn legacy_uncaptured_snapshots_stay_unknown_and_multi_account_weights_normalize_by_nav() {
+    let wh = Warehouse::open(std::path::Path::new(":memory:")).unwrap();
+    let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+
+    // Insert a legacy pre-v8 snapshot row (no row in _portfolio_holdings_history_days).
+    wh.with(|c| {
+        c.execute(
+            "INSERT INTO _portfolio_snapshots(
+                account_key, as_of, broker, account_id, account_name, account_type,
+                base_currency, net_liquidation, total_cash, market_value, unrealized_pnl,
+                realized_pnl, day_pnl, buying_power, positions_count, source_provider,
+                notes, batch_id, observed_at
+             ) VALUES(
+                'ibkr:acctA', '2026-05-01', 'ibkr', 'acctA', 'Account A', 'margin',
+                'USD', 100000.0, 10000.0, 90000.0, 0.0, 0.0, 0.0, 10000.0, 2, 'legacy',
+                '', 'legacy-batch', '2026-05-01T00:00:00Z'
+             )",
+            [],
+        )
+    })
+    .unwrap();
+
+    // Sync two equally sized $100k USD accounts on 2026-06-01:
+    // Account A: $50k NVDA (50%) + $50k AAPL (50%)
+    // Account B: $50k NVDA (50%) + $50k cash
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "acctA",
+            "asOf": "2026-06-01",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 500.0, "marketPrice": 100.0, "marketValue": 50_000.0, "weightPct": 50.0},
+                {"symbol": "AAPL", "quantity": 250.0, "marketPrice": 200.0, "marketValue": 50_000.0, "weightPct": 50.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "futu",
+            "accountId": "acctB",
+            "asOf": "2026-06-01",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "totalCash": 50_000.0,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 500.0, "marketPrice": 100.0, "marketValue": 50_000.0, "weightPct": 50.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    // Sync a 100% cash (0 positions) update on 2026-06-05 for Account A (clears AAPL).
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "acctA",
+            "asOf": "2026-06-05",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "totalCash": 100_000.0,
+            "positions": []
+        }),
+        "codex",
+    )
+    .unwrap();
+    // Sync a 3rd HKD account on 2026-06-10 to verify mixed-currency aggregation yields unknown weight.
+    sync_batch(
+        &wh,
+        json!({
+            "broker": "futu",
+            "accountId": "acctHK",
+            "asOf": "2026-06-10",
+            "baseCurrency": "HKD",
+            "netLiquidation": 500_000.0,
+            "totalCash": 500_000.0,
+            "positions": []
+        }),
+        "codex",
+    )
+    .unwrap();
+
+    let mk = |sym: &str, date: &str| {
+        store
+            .save_journal_entry(
+                crate::journal::JournalEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    revision: 0,
+                    symbol: sym.into(),
+                    company_name: String::new(),
+                    session_date: date.into(),
+                    stance: crate::journal::Stance::Watching,
+                    previous_stance: None,
+                    direction: None,
+                    conviction: None,
+                    anchor_price: Some(100.0),
+                    anchor_observed_at: String::new(),
+                    anchor_change_pct: None,
+                    target_bear: None,
+                    target_base: None,
+                    target_bull: None,
+                    target_horizon_days: None,
+                    target_horizon_unit: crate::calendar::HorizonUnit::CalendarDays,
+                    target_date: String::new(),
+                    target_calendar_version: String::new(),
+                    summary: format!("{sym} on {date}"),
+                    analysis: String::new(),
+                    invalidation: String::new(),
+                    review_date: String::new(),
+                    review_note: String::new(),
+                    catalysts: vec![],
+                    claims: vec![],
+                    tags: vec![],
+                    review_verdict: None,
+                    source_quote: String::new(),
+                    updated_at: String::new(),
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap()
+    };
+
+    let e_legacy = mk("NVDA", "2026-05-15");
+    let e_nvda_multi = mk("NVDA", "2026-06-02");
+    let e_aapl_single_acct = mk("AAPL", "2026-06-02");
+    let e_aapl_cleared_cash = mk("AAPL", "2026-06-06");
+    let e_nvda_mixed_ccy = mk("NVDA", "2026-06-11");
+
+    let enriched = crate::journal::enrich_bundle(store.journal_bundle().unwrap(), &wh);
+
+    // 1. Legacy uncaptured snapshot date stays unknown (absent from historical_holdings).
+    assert!(!enriched.historical_holdings.contains_key(&e_legacy.id));
+
+    // 2. Two $100k USD accounts holding $50k NVDA each -> 50.0% combined portfolio weight (not 100%).
+    let nvda_h = enriched.historical_holdings.get(&e_nvda_multi.id).unwrap();
+    assert_eq!(nvda_h.status, crate::journal::HistoricalHoldingStatus::Held);
+    assert_eq!(nvda_h.quantity, Some(1000.0));
+    assert_eq!(nvda_h.weight_pct, Some(50.0));
+
+    // 3. AAPL held only in Account A ($50k / $200k combined NAV) -> 25.0% (not 50%).
+    let aapl_h = enriched
+        .historical_holdings
+        .get(&e_aapl_single_acct.id)
+        .unwrap();
+    assert_eq!(aapl_h.status, crate::journal::HistoricalHoldingStatus::Held);
+    assert_eq!(aapl_h.weight_pct, Some(25.0));
+
+    // 4. Genuine 0-holding cash sync on 2026-06-05 accurately reports Cleared for AAPL.
+    let aapl_c = enriched
+        .historical_holdings
+        .get(&e_aapl_cleared_cash.id)
+        .unwrap();
+    assert_eq!(
+        aapl_c.status,
+        crate::journal::HistoricalHoldingStatus::Cleared
+    );
+
+    // 5. Mixed USD + HKD active accounts cannot compute a combined portfolio weight -> None.
+    let nvda_mix = enriched
+        .historical_holdings
+        .get(&e_nvda_mixed_ccy.id)
+        .unwrap();
+    assert_eq!(
+        nvda_mix.status,
+        crate::journal::HistoricalHoldingStatus::Held
+    );
+    assert_eq!(
+        nvda_mix.coverage,
+        crate::journal::HistoricalHoldingCoverage::Full
+    );
+    assert_eq!(nvda_mix.earliest_as_of, "2026-06-01");
+    assert_eq!(nvda_mix.as_of, "2026-06-10");
+    assert_eq!(nvda_mix.weight_pct, None);
+}
+
+#[test]
+fn partial_account_coverage_legacy_undo_and_canonical_symbols() {
+    let wh = Warehouse::open(std::path::Path::new(":memory:")).unwrap();
+    let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+
+    // Account A has ONLY a legacy pre-v8 snapshot on 2026-06-01 (no _portfolio_holdings_history_days row).
+    wh.with(|c| {
+        c.execute(
+            "INSERT INTO _portfolio_snapshots(
+                account_key, as_of, broker, account_id, account_name, account_type,
+                base_currency, net_liquidation, total_cash, market_value, unrealized_pnl,
+                realized_pnl, day_pnl, buying_power, positions_count, source_provider,
+                notes, batch_id, observed_at
+             ) VALUES(
+                'ibkr:acctA', '2026-06-01', 'ibkr', 'acctA', 'Account A', 'margin',
+                'USD', 100000.0, 50000.0, 50000.0, 0.0, 0.0, 0.0, 50000.0, 1, 'legacy',
+                '', 'legacy-batch', '2026-06-01T00:00:00Z'
+             )",
+            [],
+        )
+    })
+    .unwrap();
+
+    // Account B has a captured holdings sync on 2026-06-05 holding BRK.B + NVDA.
+    let b1 = sync_batch(
+        &wh,
+        json!({
+            "broker": "futu",
+            "accountId": "acctB",
+            "asOf": "2026-06-05",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 500.0, "marketPrice": 100.0, "marketValue": 50_000.0, "weightPct": 50.0},
+                {"symbol": "BRK.B", "quantity": 100.0, "marketPrice": 400.0, "marketValue": 40_000.0, "weightPct": 40.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    let _ = b1;
+
+    let mk = |sym: &str, date: &str| {
+        store
+            .save_journal_entry(
+                crate::journal::JournalEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    revision: 0,
+                    symbol: sym.into(),
+                    company_name: String::new(),
+                    session_date: date.into(),
+                    stance: crate::journal::Stance::Watching,
+                    previous_stance: None,
+                    direction: None,
+                    conviction: None,
+                    anchor_price: Some(100.0),
+                    anchor_observed_at: String::new(),
+                    anchor_change_pct: None,
+                    target_bear: None,
+                    target_base: None,
+                    target_bull: None,
+                    target_horizon_days: None,
+                    target_horizon_unit: crate::calendar::HorizonUnit::CalendarDays,
+                    target_date: String::new(),
+                    target_calendar_version: String::new(),
+                    summary: format!("{sym} on {date}"),
+                    analysis: String::new(),
+                    invalidation: String::new(),
+                    review_date: String::new(),
+                    review_note: String::new(),
+                    catalysts: vec![],
+                    claims: vec![],
+                    tags: vec![],
+                    review_verdict: None,
+                    source_quote: String::new(),
+                    updated_at: String::new(),
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap()
+    };
+
+    let e_aapl = mk("AAPL", "2026-06-06");
+    let e_nvda = mk("NVDA", "2026-06-06");
+    let enriched = crate::journal::enrich_bundle(store.journal_bundle().unwrap(), &wh);
+
+    // 1. Account A is uncovered, so AAPL (absent from B) MUST stay unknown (never NotHeld/Cleared).
+    assert!(!enriched.historical_holdings.contains_key(&e_aapl.id));
+
+    // 2. NVDA IS held in B, so report Held with Partial coverage (1/2) and weight_pct = None.
+    let nvda_h = enriched.historical_holdings.get(&e_nvda.id).unwrap();
+    assert_eq!(nvda_h.status, crate::journal::HistoricalHoldingStatus::Held);
+    assert_eq!(
+        nvda_h.coverage,
+        crate::journal::HistoricalHoldingCoverage::Partial
+    );
+    assert_eq!(nvda_h.covered_accounts, 1);
+    assert_eq!(nvda_h.total_accounts, 2);
+    assert_eq!(nvda_h.weight_pct, None);
+
+    // 3. Current holdings summary normalizes BRK.B -> BRK-B to match canonical journal symbols.
+    let current_summary = journal_holdings_summary(&wh).unwrap();
+    assert!(current_summary.iter().any(|h| h.symbol == "BRK-B"));
+
+    // 4. Undoing a legacy pre-v8 same-day overwrite batch (has_history_snapshot = false) restores day history.
+    let b2 = sync_batch(
+        &wh,
+        json!({
+            "broker": "futu",
+            "accountId": "acctB",
+            "asOf": "2026-06-05",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 600.0, "marketPrice": 100.0, "marketValue": 60_000.0, "weightPct": 60.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    let b2_id = b2["batchId"].as_str().unwrap().to_owned();
+    // Simulate a legacy pre-v8 batch snapshot JSON (missing `has_history_snapshot`, `prior_day_history`, `prior_day_captured`).
+    wh.with(|c| {
+        let raw: String = c.query_row(
+            "SELECT snapshot FROM _portfolio_batches WHERE batch_id=?1",
+            [&b2_id],
+            |r| r.get(0),
+        )?;
+        let mut val: Value = serde_json::from_str(&raw).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("has_history_snapshot");
+        obj.remove("prior_day_history");
+        obj.remove("prior_day_captured");
+        c.execute(
+            "UPDATE _portfolio_batches SET snapshot=?1 WHERE batch_id=?2",
+            params![val.to_string(), &b2_id],
+        )
+    })
+    .unwrap();
+
+    undo_batch(&wh, &b2_id).unwrap();
+    let after_undo = crate::journal::enrich_bundle(store.journal_bundle().unwrap(), &wh);
+    let nvda_after = after_undo.historical_holdings.get(&e_nvda.id).unwrap();
+    assert_eq!(nvda_after.quantity, Some(500.0));
 }

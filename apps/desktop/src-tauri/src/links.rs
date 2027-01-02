@@ -254,6 +254,15 @@ pub(crate) fn list_journal_links_with_conn(conn: &Connection) -> Result<Vec<Enti
 
 impl Store {
     pub fn list_entity_links(&self, query: &EntityLinkQuery) -> Result<Vec<EntityLink>> {
+        self.list_entity_links_filtered(query, true, true)
+    }
+
+    pub(crate) fn list_entity_links_filtered(
+        &self,
+        query: &EntityLinkQuery,
+        allow_portfolio: bool,
+        allow_sec: bool,
+    ) -> Result<Vec<EntityLink>> {
         let conn = self.conn()?;
         let kind_str = query.kind.map(EntityKind::as_str);
         let id_str = query
@@ -264,6 +273,8 @@ impl Store {
             .map(str::to_owned);
         let rel_str = query.relation.map(LinkRelation::as_str);
         let limit = query.limit.unwrap_or(200).clamp(1, 500) as i64;
+        let allow_portfolio_flag: i64 = if allow_portfolio { 1 } else { 0 };
+        let allow_sec_flag: i64 = if allow_sec { 1 } else { 0 };
         let mut stmt = conn
             .prepare(
                 "SELECT id, from_kind, from_id, from_rev, to_kind, to_id, to_rev, relation, note, created_at
@@ -272,12 +283,24 @@ impl Store {
                                    OR (to_kind=?1 AND (?2 IS NULL OR to_id=?2)))
                    AND (?2 IS NULL OR from_id=?2 OR to_id=?2)
                    AND (?3 IS NULL OR relation=?3)
+                   AND (?4 = 1 OR (from_kind != 'portfolio_plan' AND to_kind != 'portfolio_plan' AND relation != 'backs_allocation'))
+                   AND (?5 = 1 OR (from_kind != 'filing' AND to_kind != 'filing'))
                  ORDER BY created_at DESC, rowid DESC
-                 LIMIT ?4",
+                 LIMIT ?6",
             )
             .map_err(db)?;
         let rows = stmt
-            .query_map(params![kind_str, id_str, rel_str, limit], row_to_link)
+            .query_map(
+                params![
+                    kind_str,
+                    id_str,
+                    rel_str,
+                    allow_portfolio_flag,
+                    allow_sec_flag,
+                    limit
+                ],
+                row_to_link,
+            )
             .map_err(db)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
     }

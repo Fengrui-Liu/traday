@@ -13,7 +13,7 @@ import {
 } from "react"
 import { useTranslation } from "react-i18next"
 import { MessageCircle } from "lucide-react"
-import { ThemeProvider, useSystemThemeMode } from "@openuidev/react-ui"
+import { Button, ThemeProvider, useSystemThemeMode } from "@openuidev/react-ui"
 import { tradayDarkTheme, tradayLightTheme } from "../styles/theme"
 import { savePortfolioPlan, type TableInput } from "../lib/ipc"
 import { getResolvedLocale } from "../lib/i18n"
@@ -24,7 +24,13 @@ import { uid, type Filters } from "../features/boards/board"
 import type { Program } from "../lib/workspace"
 import { BoardView } from "../features/boards/BoardView"
 import { Chat } from "../features/assistant/Chat"
-import { applyAssistantPrefill, findVisibleAssistantInput } from "../features/assistant/composerInput"
+import {
+  applyAssistantPrefill,
+  findVisibleAssistantInput,
+  hasAnyAssistantDraft,
+  type PrefillMode,
+} from "../features/assistant/composerInput"
+import { Modal } from "../components/Modal"
 import { buildBrokerSyncPrompt } from "../features/assistant/portfolioSync"
 import { runtimeCopy } from "../features/settings/runtime"
 import type { BrokerSyncRequest } from "../features/settings/brokerages"
@@ -74,7 +80,7 @@ export function App({ setup }: { setup: Setup }) {
   const consumeQueuedPrompt = useCallback((id: string) => {
     setQueuedPrompt((prev) => (prev?.id === id ? null : prev))
   }, [])
-  const pendingPrefill = useRef<string | null>(null)
+  const pendingPrefill = useRef<{ text: string; mode: PrefillMode } | null>(null)
   const onBoard = page === "boards"
   const chrome = useWindowChrome()
   const [overlay, open] = useState<Overlay>(null)
@@ -146,8 +152,10 @@ export function App({ setup }: { setup: Setup }) {
     }
   }, [message])
   const [focusRequest, requestFocus] = useReducer((n: number) => n + 1, 0)
+  const [draftConflictPrompt, setDraftConflictPrompt] = useState<string | null>(null)
   function focus() {
     pendingPrefill.current = null
+    setDraftConflictPrompt(null)
     chrome.assistant(true)
     requestFocus()
   }
@@ -160,8 +168,13 @@ export function App({ setup }: { setup: Setup }) {
       if (!input) return false
       const draft = pendingPrefill.current
       if (draft) {
+        const applied = applyAssistantPrefill(input, draft.text, draft.mode)
         pendingPrefill.current = null
-        applyAssistantPrefill(input, draft)
+        if (!applied) {
+          // Existing draft was detected after expanding the assistant; keep the draft intact and
+          // prompt the user to append or replace so the research prompt is never silently dropped.
+          setDraftConflictPrompt(draft.text)
+        }
       } else {
         input.focus({ preventScroll: true })
       }
@@ -234,10 +247,13 @@ export function App({ setup }: { setup: Setup }) {
   }
   function addStoryToJournal(story: NewsStory) {
     news.quoteStory(story)
-    pendingPrefill.current = buildNewsJournalPrefill(story, {
-      withSymbols: (symbols) => t("news.journalPrefillWithSymbols", { symbols }),
-      noSymbols: () => t("news.journalPrefillNoSymbols"),
-    })
+    pendingPrefill.current = {
+      text: buildNewsJournalPrefill(story, {
+        withSymbols: (symbols) => t("news.journalPrefillWithSymbols", { symbols }),
+        noSymbols: () => t("news.journalPrefillNoSymbols"),
+      }),
+      mode: "if_empty",
+    }
     chrome.assistant(true)
     requestFocus()
   }
@@ -294,6 +310,12 @@ export function App({ setup }: { setup: Setup }) {
                   journal={journal}
                   methods={methods.items}
                   askAssistant={focus}
+                  hasAssistantDraft={() => hasAnyAssistantDraft()}
+                  prefillAssistant={(prompt, mode = "if_empty") => {
+                    pendingPrefill.current = { text: prompt, mode }
+                    chrome.assistant(true)
+                    requestFocus()
+                  }}
                   openMethods={(id) => nav.methods("rule", id)}
                   notify={notify}
                 />
@@ -539,6 +561,43 @@ export function App({ setup }: { setup: Setup }) {
             configure={configure}
             notify={notify}
           />
+          {draftConflictPrompt && (
+            <Modal title={t("journal.run.title")} close={() => setDraftConflictPrompt(null)}>
+              <div className="jr-modal">
+                <p className="secondary">{t("journal.run.draftConflictDesc")}</p>
+                <div className="actions">
+                  <Button size="small" variant="tertiary" onClick={() => setDraftConflictPrompt(null)}>
+                    {t("common.cancel")}
+                  </Button>
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    onClick={() => {
+                      const prompt = draftConflictPrompt
+                      setDraftConflictPrompt(null)
+                      pendingPrefill.current = { text: prompt, mode: "append" }
+                      chrome.assistant(true)
+                      requestFocus()
+                    }}
+                  >
+                    {t("journal.run.appendDraft")}
+                  </Button>
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      const prompt = draftConflictPrompt
+                      setDraftConflictPrompt(null)
+                      pendingPrefill.current = { text: prompt, mode: "replace" }
+                      chrome.assistant(true)
+                      requestFocus()
+                    }}
+                  >
+                    {t("journal.run.replaceDraft")}
+                  </Button>
+                </div>
+              </div>
+            </Modal>
+          )}
         </div>
       </ThemeProvider>
     </DataContext.Provider>

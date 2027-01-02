@@ -8,6 +8,7 @@ mod installation;
 mod ipc_types;
 mod journal;
 mod links;
+mod local_mcp;
 mod menu;
 mod methods;
 mod model;
@@ -104,6 +105,7 @@ fn main() {
             app.manage(root);
             app.manage(Runs::default());
             app.manage(model::Connections::default());
+            app.manage(local_mcp::LocalMcpManager::default());
             app.manage(news_rt);
             #[cfg(feature = "native-test")]
             {

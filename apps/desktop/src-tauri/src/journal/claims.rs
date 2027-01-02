@@ -606,7 +606,7 @@ fn predicate_matches(op: PredicateOp, observed: f64, threshold: f64) -> bool {
     }
 }
 
-fn observed_civil_date(raw: &str) -> Option<NaiveDate> {
+pub(super) fn observed_civil_date(raw: &str) -> Option<NaiveDate> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
