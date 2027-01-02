@@ -1,56 +1,22 @@
 import { workspacePrefs } from "../settings/preferences"
 import type { JournalEntry, JournalRealization, ResearchClaim } from "./types"
 
-export type ComparisonMode = "none" | "expected_return" | "downside_adjusted"
-
-export type LocalComparisonPrefs = {
-  mode: ComparisonMode
-  downsidePenalty: number
-  compactDensity: boolean
-}
-
-export const DEFAULT_COMPARISON_PREFS: LocalComparisonPrefs = {
-  mode: "none",
-  downsidePenalty: 1.5,
-  compactDensity: false,
-}
-
 const PREFS_KEY = "traday.journal.localComparison.v1"
 
-export function clampDownsidePenalty(v: number): number {
-  if (!Number.isFinite(v)) return DEFAULT_COMPARISON_PREFS.downsidePenalty
-  return Math.max(0, Math.min(5, Math.round(v * 10) / 10))
-}
-
-export function loadLocalComparisonPrefs(): LocalComparisonPrefs {
+export function loadMatrixCompactDensity(): boolean {
   try {
     const raw = workspacePrefs().getItem(PREFS_KEY)
-    if (!raw) return { ...DEFAULT_COMPARISON_PREFS }
-    const parsed = JSON.parse(raw) as Partial<LocalComparisonPrefs>
-    const mode: ComparisonMode =
-      parsed.mode === "expected_return" || parsed.mode === "downside_adjusted" ? parsed.mode : "none"
-    return {
-      mode,
-      downsidePenalty: clampDownsidePenalty(
-        parsed.downsidePenalty ?? DEFAULT_COMPARISON_PREFS.downsidePenalty,
-      ),
-      compactDensity: Boolean(parsed.compactDensity),
-    }
+    if (!raw) return false
+    const parsed = JSON.parse(raw) as { compactDensity?: unknown }
+    return Boolean(parsed.compactDensity)
   } catch {
-    return { ...DEFAULT_COMPARISON_PREFS }
+    return false
   }
 }
 
-export function saveLocalComparisonPrefs(prefs: LocalComparisonPrefs): void {
+export function saveMatrixCompactDensity(compactDensity: boolean): void {
   try {
-    workspacePrefs().setItem(
-      PREFS_KEY,
-      JSON.stringify({
-        mode: prefs.mode,
-        downsidePenalty: clampDownsidePenalty(prefs.downsidePenalty),
-        compactDensity: Boolean(prefs.compactDensity),
-      }),
-    )
+    workspacePrefs().setItem(PREFS_KEY, JSON.stringify({ compactDensity }))
   } catch {
     // Ignore storage quota / private mode failures.
   }
@@ -141,8 +107,7 @@ export function targetDeltasForEntry(
   }
 }
 
-export type LocalComparisonScore = {
-  score: number
+export type ExpectedReturnScore = {
   expectedReturnPct: number
   downsidePct: number | null
   usedDistribution: boolean
@@ -175,14 +140,13 @@ function formatHorizonShort(
   return d || "—"
 }
 
-/** Local read-only ranking heuristic (never persisted to SQLite or fed back as an AI conclusion). */
-export function computeLocalComparisonScore(
+/** Local read-only expected return used solely for client-side matrix sorting (never persisted to SQLite). */
+export function computeExpectedReturn(
   entry: JournalEntry | undefined,
   refPrice: number | null | undefined,
-  prefs: LocalComparisonPrefs,
   priceSource: "live" | "anchor" = "live",
-): LocalComparisonScore | null {
-  if (prefs.mode === "none" || !entry || !refPrice || !Number.isFinite(refPrice) || refPrice <= 0) {
+): ExpectedReturnScore | null {
+  if (!entry || !refPrice || !Number.isFinite(refPrice) || refPrice <= 0) {
     return null
   }
 
@@ -240,20 +204,9 @@ export function computeLocalComparisonScore(
   }
 
   const hasBear = bearPrice !== null && Number.isFinite(bearPrice)
-  if (prefs.mode === "downside_adjusted" && !hasBear) {
-    // Missing downside data MUST NOT be treated as 0% risk or rewarded in downside-adjusted ranking.
-    return null
-  }
-
   const downsidePct = hasBear ? Math.max(0, -(((bearPrice! - refPrice) / refPrice) * 100)) : null
 
-  const score =
-    prefs.mode === "downside_adjusted"
-      ? expectedReturnPct - clampDownsidePenalty(prefs.downsidePenalty) * (downsidePct ?? 0)
-      : expectedReturnPct
-
   return {
-    score: Math.round(score * 10) / 10,
     expectedReturnPct: Math.round(expectedReturnPct * 10) / 10,
     downsidePct: downsidePct !== null ? Math.round(downsidePct * 10) / 10 : null,
     usedDistribution,

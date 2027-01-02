@@ -70,7 +70,7 @@ export type Suggestion = { kind: Kind, title: string, body: string, quote: strin
 
 export type Method = { id: string, revision: number, kind: Kind, title: string, body: string, group: string, tags: Array<string>, scope: string, quote: string, enabled: boolean, constraints?: PortfolioConstraints | null, clauses: Array<PolicyClause>, updatedAt: string, };
 
-export type ResearchProtocol = { enabled: boolean, customPrompt: string, defaultPrompt: string, effectivePrompt: string, isCustom: boolean, updatedAt: string, };
+export type ResearchProtocol = { customPrompt: string, defaultPrompt: string, effectivePrompt: string, isCustom: boolean, updatedAt: string, };
 
 export type Stance = "holding" | "focused" | "watching" | "abandoned";
 

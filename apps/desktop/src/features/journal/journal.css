@@ -672,7 +672,7 @@
 }
 
 /* =====================================================================
-   Stock Detail View with 4-Way Matrix D-Pad
+   Stock Detail View
 ===================================================================== */
 .jd-header {
   display: flex;
@@ -712,60 +712,11 @@
   font-size: 12px;
   color: var(--muted);
 }
-
-/* Streamlined Inline 4-Way Matrix D-Pad (zero bulky outer box) */
-.jd-dpad-box {
+.jd-header-nav {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 2px 0;
-}
-.jd-dpad-hints {
-  font-size: 11px;
-  color: var(--muted);
-  line-height: 1.5;
-  text-align: right;
-}
-.jd-dpad {
-  display: grid;
-  grid-template-columns: repeat(3, 26px);
-  grid-template-rows: repeat(2, 22px);
-  gap: 3px;
-}
-.jd-dpad-btn {
-  border: 1px solid var(--hair);
-  border-radius: 5px;
-  background: var(--panel);
-  color: var(--ink);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-}
-.jd-dpad-btn:hover:not(:disabled) {
-  background: var(--tint);
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.jd-dpad-btn:disabled {
-  opacity: 0.32;
-  background: transparent;
-  cursor: default;
-}
-.jd-dpad-btn.is-up-btn {
-  grid-column: 2;
-  grid-row: 1;
-}
-.jd-dpad-btn.is-left-btn {
-  grid-column: 1;
-  grid-row: 2;
-}
-.jd-dpad-btn.is-down-btn {
-  grid-column: 2;
-  grid-row: 2;
-}
-.jd-dpad-btn.is-right-btn {
-  grid-column: 3;
-  grid-row: 2;
+  gap: 6px;
+  flex: none;
 }
 
 .jd-scroll {
@@ -1323,16 +1274,13 @@
 .jday-macro-row:last-child {
   border-bottom: 0;
 }
-.jday-macro-body h3 {
+.jday-macro-body > h3 {
   font-size: 13.5px;
   font-weight: 650;
   margin: 0 0 3px;
 }
-.jday-macro-body p {
-  margin: 0;
-  font-size: 12.5px;
+.jday-macro-body .md-prose {
   color: var(--muted);
-  line-height: 1.55;
 }
 .jday-evidence {
   flex: none;
@@ -1712,7 +1660,7 @@
 }
 
 /* =====================================================================
-   Manual Claims Editor (in JournalEntryModal)
+   Claims Summary List (in JournalEntryModal)
 ===================================================================== */
 .jf-claims-editor {
   border: 1px solid var(--hair);
@@ -1731,13 +1679,14 @@
   cursor: pointer;
   user-select: none;
 }
-.jf-claims-editor[open] .jf-claims-toolbar,
 .jf-claims-editor[open] .jf-claims-items {
-  padding: 0 12px 10px;
-}
-.jf-claims-editor[open] .jf-claims-toolbar {
-  padding-top: 8px;
+  padding: 8px 12px 10px;
   border-top: 1px solid var(--hair);
+}
+.jf-claims-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 .jf-analysis-field {
   display: flex;
@@ -1793,51 +1742,35 @@
 .jf-event-extra[open] > .jf-grid-2 {
   margin-top: 8px;
 }
-.jf-claims-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
 .jf-claims-items {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 .jf-claim-box {
-  padding: 10px;
+  padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid var(--hair);
-  background: var(--page);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  background: var(--panel);
 }
 .jf-claim-box-head {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+.jf-claim-summary-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .jf-claim-box-head .jf-del-icon {
   margin-left: auto;
-}
-.jf-prob-hint {
-  font-size: 11px;
-  color: var(--muted);
-}
-.jf-prob-hint.is-warn {
-  color: var(--j-down);
-  font-weight: 600;
-}
-.jf-outcomes-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.jf-outcome-row {
-  display: grid;
-  grid-template-columns: 1.1fr 1fr 0.85fr 28px;
-  gap: 6px;
-  align-items: center;
+  flex: none;
 }
 
 /* =====================================================================
@@ -2034,31 +1967,6 @@
 .jm-delta.is-down {
   color: var(--alert);
 }
-.jm-comp-picker {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.jm-penalty-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 11px;
-  color: var(--muted);
-  padding: 2px 6px;
-  border: 1px solid var(--hair);
-  border-radius: 7px;
-  background: var(--page);
-}
-.jm-penalty-wrap input {
-  width: 38px;
-  border: 0;
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  font-size: 11.5px;
-  outline: none;
-}
 .jm-matrix-shell.is-compact .jm-spark-row,
 .jm-matrix-shell.is-compact .jm-val-row,
 .jm-matrix-shell.is-compact .jm-catalyst-line {
@@ -2219,68 +2127,6 @@
   flex-wrap: wrap;
   gap: 6px;
 }
-.jr-modal {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.jr-stage {
-  padding: 10px 12px;
-  border: 1px solid var(--hair);
-  border-radius: 10px;
-  background: var(--page);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font-size: 12.5px;
-}
-.jr-stage-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.jr-stage-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.jr-symbol-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 220px;
-  overflow-y: auto;
-}
-.jr-symbol-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--hair);
-  background: var(--panel);
-  cursor: pointer;
-}
-.jr-symbol-row.is-checked {
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--hair));
-}
-.jr-symbol-tags {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-  font-size: 11px;
-}
-.jr-note {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
 
 @container (max-width: 780px) {
   .jplan-layout {
@@ -2288,12 +2134,6 @@
   }
   .jplan-kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .jf-outcome-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .jd-dpad-hints {
-    display: none;
   }
   .jd-realization-strip {
     grid-template-columns: minmax(0, 1fr);

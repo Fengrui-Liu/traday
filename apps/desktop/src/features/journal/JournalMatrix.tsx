@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@openuidev/react-ui"
 import {
@@ -16,24 +16,25 @@ import {
 import { EmptyState, LoadingPanel, PageHeader, SearchInput, Select } from "../../components/Controls"
 import type { PrefillMode } from "../assistant/composerInput"
 import { MetricTerm } from "../../components/MetricTerm"
-import { formatStalenessReasonLabel, ResearchRunModal } from "./ResearchRunModal"
 import {
+  buildScopedResearchPrompt,
+  canonicalJournalSymbol,
   cellKey,
-  clampDownsidePenalty,
   DEFAULT_MATRIX_FILTERS,
   formatDateSlash,
   formatPrice,
   formatRatio,
   formatShortMonthDay,
   formatSignedPct,
+  formatStalenessReasonLabel,
   formatTargetPrice,
   isCarriedJudgment,
   targetDeltasForEntry,
   upsidePct,
-  type ComparisonMode,
+  type EntryStaleness,
+  type ExpectedReturnScore,
   type JournalEntry,
   type JournalQuote,
-  type LocalComparisonScore,
   type MatrixColumn,
   type MatrixScope,
   type TargetDeltas,
@@ -78,14 +79,14 @@ function TickerHeader({
   quote,
   selected,
   hideWeight,
-  localScore,
+  expectedReturn,
   onOpenTimeline,
 }: {
   col: MatrixColumn
   quote?: JournalQuote
   selected: boolean
   hideWeight: boolean
-  localScore?: LocalComparisonScore | null
+  expectedReturn?: ExpectedReturnScore | null
   onOpenTimeline: (symbol: string) => void
 }) {
   const { t } = useTranslation()
@@ -129,21 +130,22 @@ function TickerHeader({
           <div className="jm-th-pills">
             <span className={`jm-pill jm-stance-${col.stance}`}>{stanceTag}</span>
             {showSyncedBadge && <span className="jm-pill is-pine">{syncedBadgeText}</span>}
-            {localScore && (
+            {expectedReturn && (
               <span
-                className={"jm-pill " + (localScore.score >= 0 ? "is-pine" : "is-bronze")}
+                className={"jm-pill " + (expectedReturn.expectedReturnPct >= 0 ? "is-pine" : "is-bronze")}
                 title={t("journal.comparison.scoreTooltip", {
-                  basis: localScore.usedDistribution
+                  basis: expectedReturn.usedDistribution
                     ? t("journal.comparison.basisEv")
                     : t("journal.comparison.basisBase"),
-                  ev: formatSignedPct(localScore.expectedReturnPct, 1),
-                  down: localScore.downsidePct !== null ? `${localScore.downsidePct.toFixed(1)}%` : "—",
-                  horizon: localScore.horizonLabel,
-                  priceSrc: t(`journal.comparison.priceSource.${localScore.priceSource}`),
+                  ev: formatSignedPct(expectedReturn.expectedReturnPct, 1),
+                  down:
+                    expectedReturn.downsidePct !== null ? `${expectedReturn.downsidePct.toFixed(1)}%` : "—",
+                  horizon: expectedReturn.horizonLabel,
+                  priceSrc: t(`journal.comparison.priceSource.${expectedReturn.priceSource}`),
                 })}
               >
                 {t("journal.comparison.scorePill", {
-                  score: formatSignedPct(localScore.score, 1),
+                  score: formatSignedPct(expectedReturn.expectedReturnPct, 1),
                 })}
               </span>
             )}
@@ -259,27 +261,24 @@ function TargetStrip({
 export function JournalMatrix({
   journal,
   askAssistant,
-  hasAssistantDraft,
   prefillAssistant,
 }: {
   journal: JournalStore
   askAssistant: () => void
-  hasAssistantDraft?: () => boolean
   prefillAssistant?: (prompt: string, mode?: PrefillMode) => void
 }) {
   const { t } = useTranslation()
-  const [runModalOpen, setRunModalOpen] = useState(false)
   const {
     matrix,
     displayMatrix,
-    localScoresBySym,
+    expectedReturnBySym,
     quotes,
     filters,
     setFilters,
     hideWeight,
     setHideWeight,
-    comparisonPrefs,
-    setComparisonPrefs,
+    compactDensity,
+    setCompactDensity,
     selectedCell,
     setSelectedCell,
   } = journal
@@ -308,6 +307,54 @@ export function JournalMatrix({
   }, [journal.bundle.entries])
 
   const displayColumns = displayMatrix.columns
+
+  const { affectedSymbols, staleBySymbol, dueSymbols } = useMemo(() => {
+    const staleMap = new Map<string, EntryStaleness>()
+    for (const info of Object.values(journal.bundle.staleEntries ?? {})) {
+      staleMap.set(info.symbol, info)
+    }
+    const dueSet = new Set<string>()
+    const latestBySym = new Map<string, JournalEntry>()
+    for (const e of journal.bundle.entries) {
+      const prev = latestBySym.get(e.symbol)
+      if (
+        !prev ||
+        e.sessionDate > prev.sessionDate ||
+        (e.sessionDate === prev.sessionDate && e.revision > prev.revision)
+      ) {
+        latestBySym.set(e.symbol, e)
+      }
+    }
+    for (const [sym, e] of latestBySym) {
+      if (matrix.latestDueIds.has(e.id)) dueSet.add(sym)
+    }
+    const heldSet = new Set<string>(
+      (journal.bundle.holdings ?? []).map((h) => canonicalJournalSymbol(h.symbol)),
+    )
+    const syms = new Set<string>([...staleMap.keys(), ...dueSet])
+    const sorted = Array.from(syms).sort((a, b) => {
+      const score = (s: string) =>
+        (staleMap.has(s) ? 4 : 0) + (dueSet.has(s) ? 2 : 0) + (heldSet.has(canonicalJournalSymbol(s)) ? 1 : 0)
+      return score(b) - score(a) || a.localeCompare(b)
+    })
+    return { affectedSymbols: sorted, staleBySymbol: staleMap, dueSymbols: dueSet }
+  }, [journal.bundle.entries, journal.bundle.holdings, journal.bundle.staleEntries, matrix.latestDueIds])
+
+  function launchAffectedReview() {
+    const prompt = buildScopedResearchPrompt(
+      {
+        includeMacro: true,
+        symbols: affectedSymbols,
+        includePortfolio: (journal.bundle.holdings ?? []).length > 0,
+        staleBySymbol,
+        dueSymbols,
+        asOfDate: journal.bundle.asOfDate,
+      },
+      (key, opts) => String(t(key as never, opts as never)),
+    )
+    if (prefillAssistant) prefillAssistant(prompt, "if_empty")
+    else askAssistant()
+  }
 
   const scopeTabs: { id: MatrixScope; label: string; count: number; alwaysShow?: boolean }[] = [
     { id: "all", label: t("common.all"), count: journal.bundle.entries.length, alwaysShow: true },
@@ -346,14 +393,16 @@ export function JournalMatrix({
               </Button>
               {!isEmpty && (
                 <>
-                  <Button
-                    size="small"
-                    variant="secondary"
-                    iconLeft={<Play size={12} />}
-                    onClick={() => setRunModalOpen(true)}
-                  >
-                    {t("journal.run.openBtn")}
-                  </Button>
+                  {affectedSymbols.length > 0 && (
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      iconLeft={<Play size={12} />}
+                      onClick={launchAffectedReview}
+                    >
+                      {t("journal.run.reviewUpdatesBtn", { count: affectedSymbols.length })}
+                    </Button>
+                  )}
                   <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
                     {t("journal.matrix.askAssistant")}
                   </Button>
@@ -411,15 +460,13 @@ export function JournalMatrix({
           <div className="wp-bar-tools">
             <button
               type="button"
-              className={"jm-icon-btn" + (comparisonPrefs.compactDensity ? " is-active" : "")}
+              className={"jm-icon-btn" + (compactDensity ? " is-active" : "")}
               title={
-                comparisonPrefs.compactDensity
-                  ? t("journal.matrix.densityDetailed")
-                  : t("journal.matrix.densityCompact")
+                compactDensity ? t("journal.matrix.densityDetailed") : t("journal.matrix.densityCompact")
               }
               aria-label={t("journal.matrix.densityAria")}
-              aria-pressed={comparisonPrefs.compactDensity}
-              onClick={() => setComparisonPrefs((p) => ({ ...p, compactDensity: !p.compactDensity }))}
+              aria-pressed={compactDensity}
+              onClick={() => setCompactDensity((c) => !c)}
             >
               <ListCollapse size={13} />
             </button>
@@ -435,38 +482,6 @@ export function JournalMatrix({
                 {hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
               </button>
             )}
-            <div className="jm-comp-picker" title={t("journal.comparison.disclaimer")}>
-              <Select
-                aria-label={t("journal.comparison.modeAria")}
-                value={comparisonPrefs.mode}
-                onChange={(e) =>
-                  setComparisonPrefs((p) => ({ ...p, mode: e.target.value as ComparisonMode }))
-                }
-              >
-                <option value="none">{t("journal.comparison.mode.none")}</option>
-                <option value="expected_return">{t("journal.comparison.mode.expected_return")}</option>
-                <option value="downside_adjusted">{t("journal.comparison.mode.downside_adjusted")}</option>
-              </Select>
-              {comparisonPrefs.mode === "downside_adjusted" && (
-                <label className="jm-penalty-wrap">
-                  <span>λ</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={5}
-                    step={0.5}
-                    aria-label={t("journal.comparison.penaltyAria")}
-                    value={comparisonPrefs.downsidePenalty}
-                    onChange={(e) =>
-                      setComparisonPrefs((p) => ({
-                        ...p,
-                        downsidePenalty: clampDownsidePenalty(Number(e.target.value)),
-                      }))
-                    }
-                  />
-                </label>
-              )}
-            </div>
             <Select
               aria-label={t("journal.matrix.sortAria")}
               value={filters.sort}
@@ -475,6 +490,7 @@ export function JournalMatrix({
               <option value="stance">{t("journal.matrix.sortStance")}</option>
               <option value="recent">{t("journal.matrix.sortRecent")}</option>
               <option value="symbol">{t("journal.matrix.sortSymbol")}</option>
+              <option value="expected_return">{t("journal.matrix.sortExpectedReturn")}</option>
             </Select>
 
             <SearchInput
@@ -520,7 +536,7 @@ export function JournalMatrix({
           }
         />
       ) : (
-        <div className={"jm-matrix-shell" + (comparisonPrefs.compactDensity ? " is-compact" : "")}>
+        <div className={"jm-matrix-shell" + (compactDensity ? " is-compact" : "")}>
           <div className="jm-matrix-scroll">
             <table className="jm-table">
               <thead>
@@ -542,7 +558,7 @@ export function JournalMatrix({
                       quote={quotes[col.symbol]}
                       selected={selectedCell?.symbol === col.symbol}
                       hideWeight={hideWeight}
-                      localScore={localScoresBySym.get(col.symbol)}
+                      expectedReturn={expectedReturnBySym.get(col.symbol)}
                       onOpenTimeline={journal.openTimeline}
                     />
                   ))}
@@ -802,18 +818,6 @@ export function JournalMatrix({
             </table>
           </div>
         </div>
-      )}
-      {runModalOpen && (
-        <ResearchRunModal
-          bundle={journal.bundle}
-          latestDueIds={matrix.latestDueIds}
-          hasExistingDraft={hasAssistantDraft}
-          close={() => setRunModalOpen(false)}
-          onLaunch={(prompt, mode) => {
-            if (prefillAssistant) prefillAssistant(prompt, mode)
-            else askAssistant()
-          }}
-        />
       )}
     </div>
   )

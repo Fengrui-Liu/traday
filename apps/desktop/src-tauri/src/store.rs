@@ -616,13 +616,11 @@ impl Store {
 
     pub fn save_research_protocol(
         &self,
-        enabled: bool,
         custom_prompt: String,
         locale: &str,
     ) -> Result<crate::model::ResearchProtocol> {
         let cleaned = crate::model::validate_research_protocol_prompt(&custom_prompt)?;
         let stored = crate::model::StoredResearchProtocol {
-            enabled,
             custom_prompt: cleaned,
             updated_at: chrono::Utc::now().to_rfc3339(),
         };

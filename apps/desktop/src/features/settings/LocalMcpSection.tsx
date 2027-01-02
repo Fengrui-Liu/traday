@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Button, Input } from "@openuidev/react-ui"
-import { Check, Copy, Play, ShieldCheck, Square } from "lucide-react"
+import { Check, Copy, Play, Square } from "lucide-react"
 import {
   localMcpClientConfig,
   localMcpStatus,
@@ -116,9 +116,6 @@ export function LocalMcpSection({ epoch, notify }: { epoch?: number; notify: (me
       <summary className="settings-sub-summary">
         <span className="local-mcp-head-title">
           <strong>{t("settings.localMcp.title")}</strong>
-          <span className="jm-pill is-pine">
-            <ShieldCheck size={11} /> {t("settings.localMcp.readOnlyBadge")}
-          </span>
         </span>
         <span className={`settings-status-pill${status.running ? " is-ready" : ""}`}>
           {status.running && <span className="ai-dot is-ready" aria-hidden="true" />}

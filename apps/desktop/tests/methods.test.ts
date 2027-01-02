@@ -9,10 +9,8 @@ import {
   type Review,
 } from "../src/features/methods/methods"
 import {
-  createEmptyClause,
   METRICS_BY_SCOPE,
   normalizeClausesForSave,
-  patchPolicyClause,
   REQUIRED_CLAIM_KINDS,
 } from "../src/features/methods/PolicyClausesEditor"
 import { getStylePresets } from "../src/features/methods/presets"
@@ -81,32 +79,16 @@ describe("研究方法", () => {
       }
     }
   })
-  it("策略条款编辑：删除再新增不会产生重复 ID，切换非区间操作符会清空 thresholdMax", () => {
-    const c1 = createEmptyClause([])
-    const c2 = createEmptyClause([c1])
-    expect(c1.id).not.toBe(c2.id)
-    // Deleting the first row and adding a new row must never collide with c2.id.
-    const c3 = createEmptyClause([c2])
-    expect(c3.id).not.toBe(c2.id)
-
-    const ranged = patchPolicyClause(c2, { op: "between", threshold: 10, thresholdMax: 25 })
-    expect(ranged.thresholdMax).toBe(25)
-    const backToLte = patchPolicyClause(ranged, { op: "lte" })
-    expect(backToLte.op).toBe("lte")
-    expect(backToLte.thresholdMax).toBeNull()
-
-    const backToGte = patchPolicyClause(ranged, { op: "gte" })
-    expect(backToGte.op).toBe("gte")
-    expect(backToGte.thresholdMax).toBeNull()
-
-    // Save normalization strips stale thresholdMax and repairs duplicate IDs if any existed.
+  it("策略条款保存规范化：清理失效 thresholdMax、修复重复 ID 并过滤空标题", () => {
+    const sample = getStylePresets()[0].clauses[0]
     const normalized = normalizeClausesForSave([
-      { ...ranged, id: "dup", label: "First", op: "lte", thresholdMax: 30 },
-      { ...c3, id: "dup", label: "Second" },
-      { ...c1, label: "   " },
+      { ...sample, id: "dup", label: "First", op: "lte", thresholdMax: 30 },
+      { ...sample, id: "dup", label: "Second", op: "between", threshold: 10, thresholdMax: 25 },
+      { ...sample, id: "empty", label: "   " },
     ])
     expect(normalized).toHaveLength(2)
     expect(normalized[0].thresholdMax).toBeNull()
+    expect(normalized[1].thresholdMax).toBe(25)
     expect(normalized[0].id).not.toBe(normalized[1].id)
   })
   it("将历史经验记录平滑映射到研究规则标签页", () => {

@@ -7,7 +7,7 @@ export type MatrixFilters = {
   query: string
   fromDate: string
   toDate: string
-  sort: "stance" | "symbol" | "recent"
+  sort: "stance" | "symbol" | "recent" | "expected_return"
   scope: MatrixScope
 }
 

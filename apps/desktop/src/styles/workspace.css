@@ -134,7 +134,7 @@
   margin-right: auto;
   font-size: 11px;
 }
-.method-detail h2 {
+.method-detail > h2 {
   font-size: 19px;
   line-height: 1.5;
   margin: 18px 0 12px;
@@ -144,7 +144,8 @@
   font-size: 12px;
   margin-bottom: 14px;
 }
-.method-detail h3 {
+.method-detail > h3,
+.method-links-panel h3 {
   font-size: 12px;
   font-weight: 500;
   color: var(--muted);
@@ -268,7 +269,7 @@
   margin-bottom: 10px;
 }
 .method-profile-chips {
-  margin: 14px 0 12px;
+  margin: 0 0 12px;
 }
 .method-profile-title-field {
   display: flex;
@@ -360,11 +361,6 @@
   font-weight: 600;
   color: var(--muted);
 }
-.method-clause-quick {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
 .method-form-foot {
   margin-top: 14px;
   padding-top: 12px;
@@ -381,65 +377,39 @@
 .method-form-foot .actions {
   margin-top: 0;
 }
-.method-presets-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+.method-clauses-list {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
   gap: 6px;
 }
-.method-preset-btn {
-  text-align: left;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--hair);
-  background: var(--page);
-  color: var(--ink);
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  transition:
-    border-color 120ms ease,
-    background 120ms ease;
-}
-.method-preset-btn:hover {
-  border-color: var(--accent);
-  background: var(--tint);
-}
-.method-preset-btn b {
-  font-size: 12px;
-  font-weight: 600;
-}
-.method-preset-btn span {
-  font-size: 11px;
-  color: var(--muted);
-  line-height: 1.35;
-}
-.method-clauses-list {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.method-clauses-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 .method-clause-row {
-  padding: 8px;
+  padding: 8px 10px;
   border: 1px solid var(--hair);
   border-radius: 8px;
   background: var(--panel);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 .method-clause-top {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;
-  gap: 6px;
+  gap: 8px;
   align-items: center;
 }
-.method-clause-fields {
+.method-clause-summary {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12px;
+}
+.method-clause-summary strong {
+  font-weight: 550;
+  color: var(--ink);
 }
 .method-links-panel {
   margin-top: 16px;
@@ -497,12 +467,7 @@
 .method-link-note {
   color: var(--ink);
 }
-/* Research Strategy Reading Layout */
-.method-strategy-md {
-  margin-top: 14px;
-  border-top: 1px solid var(--hair);
-  padding-top: 14px;
-}
+/* Research Strategy & Inline Markdown Editor */
 .method-md-mode-tabs {
   display: inline-flex;
   align-items: center;
@@ -533,26 +498,14 @@
   background: var(--page);
   min-height: 240px;
 }
-.method-strategy-paused {
-  margin-top: 14px;
-  padding: 16px;
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.method-strategy-paused p {
-  margin: 0;
-  line-height: 1.55;
-}
 .method-strategy-editor {
   margin-top: 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.method-strategy-editor:first-child {
+  margin-top: 0;
 }
 .method-strategy-editor textarea {
   resize: vertical;
@@ -1170,10 +1123,10 @@
 .settings-advanced-summary:hover {
   color: var(--ink);
 }
-.settings-advanced-details > .settings-filings-bar {
+.settings-filings-bar {
   border: 0;
   border-radius: 0;
-  background: var(--page);
+  background: transparent;
   border-top: 1px solid var(--hair);
 }
 .settings-rss-body {
@@ -2578,11 +2531,6 @@
   flex-wrap: wrap;
   gap: 6px;
   font-size: 13px;
-}
-.local-mcp-head-title .jm-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
 }
 .local-mcp-body {
   margin-top: 10px;

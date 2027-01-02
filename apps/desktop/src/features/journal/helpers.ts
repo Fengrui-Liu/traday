@@ -1,6 +1,8 @@
+import { tr } from "../../lib/i18n"
 import type { Method } from "../methods/methods"
 import { isPseudoNewsSymbol, type NewsStory } from "../news/types"
-import type { EntityLink, JournalBundle, JournalEntry } from "./types"
+import { formatSignedPct } from "./format"
+import type { EntityLink, EntryStaleness, JournalBundle, JournalEntry, StalenessReason } from "./types"
 
 /** Splits tracked journal tickers into sorted holdings vs watchlist groups (excluding abandoned). */
 export function groupJournalTickers(bundle: JournalBundle): { holdings: string[]; watchlist: string[] } {
@@ -101,4 +103,66 @@ export function resolveLinkedMethod(
     return { methodId, methodRev, pinned: exact, current, unavailable: exact === null }
   }
   return { methodId, methodRev, pinned: null, current, unavailable: false }
+}
+
+export type ScopedResearchPromptOptions = {
+  includeMacro: boolean
+  symbols: string[]
+  includePortfolio: boolean
+  staleBySymbol: ReadonlyMap<string, EntryStaleness>
+  dueSymbols: ReadonlySet<string>
+  asOfDate: string
+}
+
+export function formatStalenessReasonLabel(
+  reason: StalenessReason,
+  info: EntryStaleness | undefined,
+  translate: (key: string, opts?: Record<string, unknown>) => string = (k, o) => tr(k as never, o),
+): string {
+  if (reason === "price_move" && info?.priceMovePct != null) {
+    return translate("journal.stale.reason.price_move_pct", {
+      pct: formatSignedPct(info.priceMovePct, 1),
+    })
+  }
+  if (reason === "new_filing" && info?.latestFilingDate) {
+    return translate("journal.stale.reason.new_filing_date", { date: info.latestFilingDate })
+  }
+  return translate(`journal.stale.reason.${reason}`)
+}
+
+export function buildScopedResearchPrompt(
+  opts: ScopedResearchPromptOptions,
+  translate: (key: string, opts?: Record<string, unknown>) => string = (k, o) => tr(k as never, o),
+): string {
+  const lines: string[] = [translate("journal.run.promptHeader", { date: opts.asOfDate })]
+  let step = 1
+  if (opts.includeMacro) {
+    lines.push(`${step}. ${translate("journal.run.promptMacro")}`)
+    step += 1
+  }
+  if (opts.symbols.length > 0) {
+    const detailList = opts.symbols.map((sym) => {
+      const tags: string[] = []
+      const stale = opts.staleBySymbol.get(sym)
+      if (stale) {
+        for (const r of stale.reasons) {
+          tags.push(formatStalenessReasonLabel(r, stale, translate))
+        }
+      }
+      if (opts.dueSymbols.has(sym)) {
+        tags.push(translate("journal.matrix.dueFilter"))
+      }
+      return tags.length > 0 ? `${sym} (${tags.join("; ")})` : sym
+    })
+    lines.push(
+      `${step}. ${translate("journal.run.promptStocks", {
+        symbols: detailList.join(", "),
+      })}`,
+    )
+    step += 1
+  }
+  if (opts.includePortfolio) {
+    lines.push(`${step}. ${translate("journal.run.promptPortfolio")}`)
+  }
+  return lines.join("\n")
 }

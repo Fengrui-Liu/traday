@@ -72,16 +72,17 @@ function JournalProposalResult({ value }: { value: JournalReview }) {
         title={`${value.symbol}${value.companyName ? " · " + value.companyName : ""}`}
         subtitle={`${value.sessionDate} · ${stanceText} · ${status ?? t("common.pending")}`}
       />
-      <div className="js-meta">
-        <span>{t("artifact.stanceLabel", { stance: stanceText })}</span>
-        {value.direction && (
-          <span className="jm-pill is-neutral">{t(`journal.direction.${value.direction}`)}</span>
-        )}
-        {value.conviction && (
-          <span className="jm-pill is-neutral">{t(`journal.conviction.${value.conviction}`)}</span>
-        )}
-        {refPrice !== null && <b>{t("artifact.anchorLabel", { price: formatPrice(refPrice) })}</b>}
-      </div>
+      {(value.direction || value.conviction || refPrice !== null) && (
+        <div className="js-meta">
+          {value.direction && (
+            <span className="jm-pill is-neutral">{t(`journal.direction.${value.direction}`)}</span>
+          )}
+          {value.conviction && (
+            <span className="jm-pill is-neutral">{t(`journal.conviction.${value.conviction}`)}</span>
+          )}
+          {refPrice !== null && <b>{t("artifact.anchorLabel", { price: formatPrice(refPrice) })}</b>}
+        </div>
+      )}
       {hasTargets && (
         <div className="js-targets">
           {tiers.map(([key, label, price]) => (
