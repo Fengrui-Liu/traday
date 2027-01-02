@@ -9,7 +9,7 @@ import {
   MarkDownRenderer,
   defineArtifactRenderer,
 } from "@openuidev/react-ui"
-import remarkGfm from "remark-gfm"
+import { MarkdownText, SAFE_MARKDOWN_OPTIONS } from "../../components/MarkdownText"
 import {
   BookOpen,
   Briefcase,
@@ -134,7 +134,7 @@ function MethodResult({ value }: { value: Review }) {
         title={value.title}
         subtitle={t(`methods.kind.${value.kind}`) + " · " + (status ?? t("common.pending"))}
       />
-      <p className="prose">{value.body}</p>
+      <MarkdownText text={value.body} className="is-compact" />
       {value.scope && <p className="secondary">{t("artifact.scope", { scope: value.scope })}</p>}
       <details>
         <summary>{t("artifact.viewQuote")}</summary>
@@ -350,12 +350,7 @@ export const assistantComponents = {
   AssistantMessage: ({ message }: { message: { content?: unknown } }) => (
     <MarkDownRenderer
       textMarkdown={typeof message.content === "string" ? message.content : ""}
-      options={{
-        skipHtml: true,
-        remarkPlugins: [remarkGfm],
-        disallowedElements: ["a", "img", "iframe", "video", "audio"],
-        unwrapDisallowed: true,
-      }}
+      options={SAFE_MARKDOWN_OPTIONS}
     />
   ),
 }

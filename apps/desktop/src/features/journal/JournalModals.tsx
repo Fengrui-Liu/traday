@@ -5,6 +5,7 @@ import { Plus, Trash2 } from "lucide-react"
 import { getResolvedLocale } from "../../lib/i18n"
 import { Modal } from "../../components/Modal"
 import { Select } from "../../components/Controls"
+import { MarkdownText } from "../../components/MarkdownText"
 import { tagsOf } from "../../lib/tags"
 import {
   addDaysIso,
@@ -28,6 +29,7 @@ import {
   type Stance,
 } from "./index"
 import type { JournalDayEditorState, JournalEntryEditorState, JournalStore } from "./useJournal"
+import { ClaimsEditor } from "./ClaimsEditor"
 
 function numOrNull(raw: string): number | null {
   const trimmed = raw.trim()
@@ -73,6 +75,7 @@ export function JournalEntryModal({
       : "",
   )
   const [tagsStr, setTagsStr] = useState(state.value.tags.join(getResolvedLocale() === "en" ? ", " : "、"))
+  const [previewAnalysis, setPreviewAnalysis] = useState(false)
   const [error, setError] = useState("")
 
   const horizonPreset =
@@ -139,6 +142,18 @@ export function JournalEntryModal({
   const parsedBear = numOrNull(bearStr)
   const parsedBase = numOrNull(baseStr)
   const parsedBull = numOrNull(bullStr)
+  const moreFieldsCount =
+    (item.companyName.trim() ? 1 : 0) +
+    (item.direction ? 1 : 0) +
+    (item.conviction ? 1 : 0) +
+    (parsedPrice !== null ? 1 : 0) +
+    (numOrNull(chgStr) !== null ? 1 : 0) +
+    (item.anchorObservedAt.trim() ? 1 : 0) +
+    (item.targetHorizonDays !== null && item.targetHorizonDays !== undefined ? 1 : 0) +
+    (item.targetDate ? 1 : 0) +
+    (item.reviewDate ? 1 : 0) +
+    (item.reviewNote.trim() ? 1 : 0) +
+    (tagsStr.trim() ? 1 : 0)
 
   function onSymbolChange(raw: string) {
     const sym = raw.toUpperCase()
@@ -220,7 +235,7 @@ export function JournalEntryModal({
       <div className="jf-form">
         {item.sourceQuote && <blockquote>“{item.sourceQuote}”</blockquote>}
 
-        <div className="jf-grid-4">
+        <div className="jf-grid-3">
           <label>
             {t("journal.modal.symbol")}
             <Input
@@ -229,15 +244,6 @@ export function JournalEntryModal({
               maxLength={15}
               value={item.symbol}
               onChange={(e) => onSymbolChange(e.target.value)}
-            />
-          </label>
-          <label>
-            {t("journal.modal.company")}
-            <Input
-              placeholder={t("journal.modal.optional")}
-              maxLength={80}
-              value={item.companyName}
-              onChange={(e) => setItem({ ...item, companyName: e.target.value })}
             />
           </label>
           <label>
@@ -262,91 +268,6 @@ export function JournalEntryModal({
                 </option>
               ))}
             </Select>
-          </label>
-        </div>
-
-        <div className="jf-grid-4">
-          <label>
-            {t("journal.modal.direction")}
-            <Select
-              size="md"
-              fullWidth
-              value={item.direction ?? ""}
-              onChange={(e) => onDirectionChange(e.target.value)}
-            >
-              <option value="">{t("journal.modal.optional")}</option>
-              {(Object.keys(directionLabel) as ResearchDirection[]).map((d) => (
-                <option key={d} value={d}>
-                  {t(`journal.direction.${d}`)}
-                </option>
-              ))}
-            </Select>
-          </label>
-          <label>
-            {t("journal.modal.conviction")}
-            <Select
-              size="md"
-              fullWidth
-              disabled={item.direction === "no_consensus"}
-              value={item.direction === "no_consensus" ? "" : (item.conviction ?? "")}
-              onChange={(e) =>
-                setItem({
-                  ...item,
-                  conviction: (e.target.value || null) as Conviction | null,
-                })
-              }
-            >
-              <option value="">
-                {item.direction === "no_consensus"
-                  ? t("journal.modal.noConsensusConvictionDisabled")
-                  : t("journal.modal.optional")}
-              </option>
-              {(Object.keys(convictionLabel) as Conviction[]).map((c) => (
-                <option key={c} value={c}>
-                  {t(`journal.conviction.${c}`)}
-                </option>
-              ))}
-            </Select>
-          </label>
-          <label>
-            {t("journal.modal.anchorPrice")}
-            <Input
-              type="number"
-              step="0.01"
-              placeholder={t("journal.modal.anchorPricePlaceholder")}
-              value={priceStr}
-              onChange={(e) => setPriceStr(e.target.value)}
-            />
-          </label>
-          <label>
-            {t("journal.modal.changePct")}
-            <Input
-              type="number"
-              step="0.01"
-              placeholder={t("journal.modal.optional")}
-              value={chgStr}
-              onChange={(e) => setChgStr(e.target.value)}
-            />
-          </label>
-        </div>
-
-        <div className="jf-grid-2">
-          <label>
-            {t("journal.modal.reviewDate")}
-            <Input
-              type="date"
-              value={item.reviewDate}
-              onChange={(e) => setItem({ ...item, reviewDate: e.target.value })}
-            />
-          </label>
-          <label>
-            {t("journal.modal.tagsPlaceholder")}
-            <Input
-              maxLength={120}
-              placeholder={t("journal.modal.tagsPlaceholder")}
-              value={tagsStr}
-              onChange={(e) => setTagsStr(e.target.value)}
-            />
           </label>
         </div>
 
@@ -380,49 +301,6 @@ export function JournalEntryModal({
               </label>
             ))}
           </div>
-          <div className="jf-grid-3 jf-horizon-row">
-            <label>
-              {t("journal.modal.targetHorizon")}
-              <Select
-                size="md"
-                fullWidth
-                value={horizonPreset}
-                onChange={(e) => onHorizonPresetChange(e.target.value)}
-              >
-                <option value="">{t("journal.modal.horizonNone")}</option>
-                <option value="30">{t("journal.modal.horizonDays", { days: 30 })}</option>
-                <option value="90">{t("journal.modal.horizonDays", { days: 90 })}</option>
-                <option value="180">{t("journal.modal.horizonDays", { days: 180 })}</option>
-                <option value="365">{t("journal.modal.horizon1Y")}</option>
-              </Select>
-            </label>
-            <label>
-              {t("journal.modal.horizonUnit")}
-              <Select
-                size="md"
-                fullWidth
-                value={item.targetHorizonUnit}
-                onChange={(e) => onHorizonUnitChange(e.target.value as HorizonUnit)}
-              >
-                <option value="calendar_days">{t("journal.horizonUnit.calendar_days")}</option>
-                <option value="us_trading_days">{t("journal.horizonUnit.us_trading_days")}</option>
-              </Select>
-            </label>
-            <label>
-              {t("journal.modal.targetDate")}
-              <Input
-                type="date"
-                min={item.sessionDate || undefined}
-                placeholder={
-                  item.targetHorizonUnit === "us_trading_days" && item.targetHorizonDays
-                    ? t("journal.modal.autoTradingDate")
-                    : undefined
-                }
-                value={item.targetDate}
-                onChange={(e) => setItem({ ...item, targetDate: e.target.value, targetHorizonDays: null })}
-              />
-            </label>
-          </div>
         </div>
 
         <label>
@@ -435,82 +313,285 @@ export function JournalEntryModal({
           />
         </label>
 
+        <div className="jf-analysis-field">
+          <div className="jf-analysis-head">
+            <span>{t("journal.modal.analysis")}</span>
+            <div className="method-md-mode-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!previewAnalysis}
+                className={"method-md-tab" + (!previewAnalysis ? " is-active" : "")}
+                onClick={() => setPreviewAnalysis(false)}
+              >
+                {t("methods.strategy.tabWrite")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={previewAnalysis}
+                className={"method-md-tab" + (previewAnalysis ? " is-active" : "")}
+                onClick={() => setPreviewAnalysis(true)}
+              >
+                {t("methods.strategy.tabPreview")}
+              </button>
+            </div>
+          </div>
+          {previewAnalysis ? (
+            <div className="jf-analysis-preview">
+              <MarkdownText
+                text={item.analysis.trim() || item.summary.trim() || t("journal.modal.analysisPlaceholder")}
+                className="is-compact"
+              />
+            </div>
+          ) : (
+            <TextArea
+              rows={5}
+              maxLength={6000}
+              placeholder={t("journal.modal.analysisPlaceholder")}
+              value={item.analysis}
+              onChange={(e) => setItem({ ...item, analysis: e.target.value })}
+              aria-label={t("journal.modal.analysis")}
+            />
+          )}
+        </div>
+
         <label>
-          {t("journal.modal.analysis")}
-          <TextArea
-            rows={4}
-            maxLength={6000}
-            placeholder={t("journal.modal.analysisPlaceholder")}
-            value={item.analysis}
-            onChange={(e) => setItem({ ...item, analysis: e.target.value })}
+          {t("journal.modal.invalidation")}
+          <Input
+            maxLength={600}
+            placeholder={t("journal.modal.invalidationPlaceholder")}
+            value={item.invalidation}
+            onChange={(e) => setItem({ ...item, invalidation: e.target.value })}
           />
         </label>
 
-        <div className="jf-grid-2">
-          <label>
-            {t("journal.modal.invalidation")}
-            <Input
-              maxLength={600}
-              placeholder={t("journal.modal.invalidationPlaceholder")}
-              value={item.invalidation}
-              onChange={(e) => setItem({ ...item, invalidation: e.target.value })}
-            />
-          </label>
-          <label>
-            {t("journal.modal.reviewNote")}
-            <Input
-              maxLength={80}
-              placeholder={t("journal.modal.reviewNotePlaceholder")}
-              value={item.reviewNote}
-              onChange={(e) => setItem({ ...item, reviewNote: e.target.value })}
-            />
-          </label>
-        </div>
-
-        <div className="jf-sublist">
-          <div className="jf-sublist-head">
-            <span>{t("journal.detail.catalystsHeading")}</span>
-            <Button size="small" variant="tertiary" iconLeft={<Plus size={12} />} onClick={addCatalyst}>
-              {t("journal.modal.addEvent")}
-            </Button>
-          </div>
-          {item.catalysts.map((c, idx) => (
-            <div key={idx} className="jf-catalyst-row">
-              <Select
-                size="md"
-                fullWidth
-                value={c.kind}
-                onChange={(e) => updateCatalyst(idx, { kind: e.target.value as CatalystKind })}
-              >
-                <option value="upcoming">{t("journal.modal.upcoming")}</option>
-                <option value="past">{t("journal.detail.occurred")}</option>
-              </Select>
-              <Input
-                placeholder={t("journal.modal.eventTitle")}
-                value={c.title}
-                onChange={(e) => updateCatalyst(idx, { title: e.target.value })}
-              />
-              <Input
-                type="date"
-                value={c.date}
-                onChange={(e) => updateCatalyst(idx, { date: e.target.value })}
-              />
-              <Input
-                placeholder={t("journal.modal.eventNote")}
-                value={c.note}
-                onChange={(e) => updateCatalyst(idx, { note: e.target.value })}
-              />
-              <button
-                type="button"
-                className="jf-del-icon"
-                aria-label={t("journal.modal.removeEvent")}
-                onClick={() => removeCatalyst(idx)}
-              >
-                <Trash2 size={14} />
-              </button>
+        <details className="jf-advanced-box">
+          <summary>
+            <span>{t("journal.modal.moreFields")}</span>
+            {moreFieldsCount > 0 && (
+              <span className="jm-pill is-neutral">
+                {t("journal.modal.filledCount", { count: moreFieldsCount })}
+              </span>
+            )}
+          </summary>
+          <div className="jf-advanced-body">
+            <div className="jf-grid-3">
+              <label>
+                {t("journal.modal.company")}
+                <Input
+                  placeholder={t("journal.modal.optional")}
+                  maxLength={80}
+                  value={item.companyName}
+                  onChange={(e) => setItem({ ...item, companyName: e.target.value })}
+                />
+              </label>
+              <label>
+                {t("journal.modal.direction")}
+                <Select
+                  size="md"
+                  fullWidth
+                  value={item.direction ?? ""}
+                  onChange={(e) => onDirectionChange(e.target.value)}
+                >
+                  <option value="">{t("journal.modal.optional")}</option>
+                  {(Object.keys(directionLabel) as ResearchDirection[]).map((d) => (
+                    <option key={d} value={d}>
+                      {t(`journal.direction.${d}`)}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+              <label>
+                {t("journal.modal.conviction")}
+                <Select
+                  size="md"
+                  fullWidth
+                  disabled={item.direction === "no_consensus"}
+                  value={item.direction === "no_consensus" ? "" : (item.conviction ?? "")}
+                  onChange={(e) =>
+                    setItem({
+                      ...item,
+                      conviction: (e.target.value || null) as Conviction | null,
+                    })
+                  }
+                >
+                  <option value="">
+                    {item.direction === "no_consensus"
+                      ? t("journal.modal.noConsensusConvictionDisabled")
+                      : t("journal.modal.optional")}
+                  </option>
+                  {(Object.keys(convictionLabel) as Conviction[]).map((c) => (
+                    <option key={c} value={c}>
+                      {t(`journal.conviction.${c}`)}
+                    </option>
+                  ))}
+                </Select>
+              </label>
             </div>
-          ))}
-        </div>
+
+            <div className="jf-grid-3">
+              <label>
+                {t("journal.modal.anchorPrice")}
+                <Input
+                  type="number"
+                  step="0.01"
+                  placeholder={t("journal.modal.anchorPricePlaceholder")}
+                  value={priceStr}
+                  onChange={(e) => setPriceStr(e.target.value)}
+                />
+              </label>
+              <label>
+                {t("journal.modal.changePct")}
+                <Input
+                  type="number"
+                  step="0.01"
+                  placeholder={t("journal.modal.optional")}
+                  value={chgStr}
+                  onChange={(e) => setChgStr(e.target.value)}
+                />
+              </label>
+              <label>
+                {t("journal.modal.anchorObservedAt")}
+                <Input
+                  maxLength={40}
+                  placeholder={t("journal.modal.optional")}
+                  value={item.anchorObservedAt}
+                  onChange={(e) => setItem({ ...item, anchorObservedAt: e.target.value })}
+                />
+              </label>
+            </div>
+
+            <div className="jf-grid-3">
+              <label>
+                {t("journal.modal.targetHorizon")}
+                <Select
+                  size="md"
+                  fullWidth
+                  value={horizonPreset}
+                  onChange={(e) => onHorizonPresetChange(e.target.value)}
+                >
+                  <option value="">{t("journal.modal.horizonNone")}</option>
+                  <option value="30">{t("journal.modal.horizonDays", { days: 30 })}</option>
+                  <option value="90">{t("journal.modal.horizonDays", { days: 90 })}</option>
+                  <option value="180">{t("journal.modal.horizonDays", { days: 180 })}</option>
+                  <option value="365">{t("journal.modal.horizon1Y")}</option>
+                </Select>
+              </label>
+              <label>
+                {t("journal.modal.horizonUnit")}
+                <Select
+                  size="md"
+                  fullWidth
+                  value={item.targetHorizonUnit}
+                  onChange={(e) => onHorizonUnitChange(e.target.value as HorizonUnit)}
+                >
+                  <option value="calendar_days">{t("journal.horizonUnit.calendar_days")}</option>
+                  <option value="us_trading_days">{t("journal.horizonUnit.us_trading_days")}</option>
+                </Select>
+              </label>
+              <label>
+                {t("journal.modal.targetDate")}
+                <Input
+                  type="date"
+                  min={item.sessionDate || undefined}
+                  placeholder={
+                    item.targetHorizonUnit === "us_trading_days" && item.targetHorizonDays
+                      ? t("journal.modal.autoTradingDate")
+                      : undefined
+                  }
+                  value={item.targetDate}
+                  onChange={(e) => setItem({ ...item, targetDate: e.target.value, targetHorizonDays: null })}
+                />
+              </label>
+            </div>
+
+            <div className="jf-grid-3">
+              <label>
+                {t("journal.modal.reviewDate")}
+                <Input
+                  type="date"
+                  value={item.reviewDate}
+                  onChange={(e) => setItem({ ...item, reviewDate: e.target.value })}
+                />
+              </label>
+              <label>
+                {t("journal.modal.reviewNote")}
+                <Input
+                  maxLength={80}
+                  placeholder={t("journal.modal.reviewNotePlaceholder")}
+                  value={item.reviewNote}
+                  onChange={(e) => setItem({ ...item, reviewNote: e.target.value })}
+                />
+              </label>
+              <label>
+                {t("journal.modal.tagsPlaceholder")}
+                <Input
+                  maxLength={120}
+                  placeholder={t("journal.modal.tagsPlaceholder")}
+                  value={tagsStr}
+                  onChange={(e) => setTagsStr(e.target.value)}
+                />
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <details className="jf-advanced-box">
+          <summary>
+            <span>{t("journal.detail.catalystsHeading")}</span>
+            <span className="jm-pill is-neutral">{item.catalysts.length}</span>
+          </summary>
+          <div className="jf-advanced-body">
+            {item.catalysts.map((c, idx) => (
+              <div key={idx} className="jf-catalyst-row">
+                <Select
+                  size="md"
+                  fullWidth
+                  value={c.kind}
+                  onChange={(e) => updateCatalyst(idx, { kind: e.target.value as CatalystKind })}
+                >
+                  <option value="upcoming">{t("journal.modal.upcoming")}</option>
+                  <option value="past">{t("journal.detail.occurred")}</option>
+                </Select>
+                <Input
+                  placeholder={t("journal.modal.eventTitle")}
+                  value={c.title}
+                  onChange={(e) => updateCatalyst(idx, { title: e.target.value })}
+                />
+                <Input
+                  type="date"
+                  value={c.date}
+                  onChange={(e) => updateCatalyst(idx, { date: e.target.value })}
+                />
+                <Input
+                  placeholder={t("journal.modal.eventNote")}
+                  value={c.note}
+                  onChange={(e) => updateCatalyst(idx, { note: e.target.value })}
+                />
+                <button
+                  type="button"
+                  className="jf-del-icon"
+                  aria-label={t("journal.modal.removeEvent")}
+                  onClick={() => removeCatalyst(idx)}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+            <div>
+              <Button size="small" variant="tertiary" iconLeft={<Plus size={12} />} onClick={addCatalyst}>
+                {t("journal.modal.addEvent")}
+              </Button>
+            </div>
+          </div>
+        </details>
+
+        <ClaimsEditor
+          claims={item.claims}
+          onChange={(claims) => setItem((old) => ({ ...old, claims }))}
+          defaultOpen={false}
+        />
 
         {error && (
           <p className="danger" role="alert">
@@ -652,35 +733,64 @@ export function JournalDayModal({
             </Button>
           </div>
           {day.sharedEvents.map((ev, i) => (
-            <div key={i} className="jf-catalyst-row">
-              <Select
-                size="md"
-                fullWidth
-                value={ev.category}
-                onChange={(e) => updateEvent(i, { category: e.target.value })}
-              >
-                <option value="宏观">{t("journal.day.catMacro")}</option>
-                <option value="行业">{t("journal.day.catSector")}</option>
-              </Select>
-              <Input
-                placeholder={t("journal.modal.eventTitle")}
-                value={ev.title}
-                onChange={(e) => updateEvent(i, { title: e.target.value })}
-              />
-              <Input type="date" value={ev.date} onChange={(e) => updateEvent(i, { date: e.target.value })} />
-              <Input
-                placeholder={t("journal.modal.eventImpact")}
-                value={ev.impact}
-                onChange={(e) => updateEvent(i, { impact: e.target.value })}
-              />
-              <button
-                type="button"
-                className="jf-del-icon"
-                aria-label={t("journal.modal.deleteEvent")}
-                onClick={() => removeEvent(i)}
-              >
-                <Trash2 size={14} />
-              </button>
+            <div key={i} className="jf-macro-edit-card">
+              <div className="jf-catalyst-row">
+                <Select
+                  size="md"
+                  fullWidth
+                  value={ev.category}
+                  onChange={(e) => updateEvent(i, { category: e.target.value })}
+                >
+                  <option value="宏观">{t("journal.day.catMacro")}</option>
+                  <option value="行业">{t("journal.day.catSector")}</option>
+                </Select>
+                <Input
+                  placeholder={t("journal.modal.eventTitle")}
+                  value={ev.title}
+                  onChange={(e) => updateEvent(i, { title: e.target.value })}
+                />
+                <Input
+                  type="date"
+                  aria-label={t("journal.detail.eventDate")}
+                  value={ev.date}
+                  onChange={(e) => updateEvent(i, { date: e.target.value })}
+                />
+                <Input
+                  placeholder={t("journal.modal.eventImpact")}
+                  value={ev.impact}
+                  onChange={(e) => updateEvent(i, { impact: e.target.value })}
+                />
+                <button
+                  type="button"
+                  className="jf-del-icon"
+                  aria-label={t("journal.modal.deleteEvent")}
+                  onClick={() => removeEvent(i)}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+              <details className="jf-event-extra" open={Boolean(ev.publishedDate || ev.sourceUrl)}>
+                <summary>{t("journal.modal.eventSourceExtra")}</summary>
+                <div className="jf-grid-2">
+                  <label>
+                    {t("journal.modal.eventPublishedDate")}
+                    <Input
+                      type="date"
+                      value={ev.publishedDate}
+                      onChange={(e) => updateEvent(i, { publishedDate: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    {t("journal.modal.eventSourceUrl")}
+                    <Input
+                      type="url"
+                      placeholder="https://..."
+                      value={ev.sourceUrl}
+                      onChange={(e) => updateEvent(i, { sourceUrl: e.target.value })}
+                    />
+                  </label>
+                </div>
+              </details>
             </div>
           ))}
         </div>

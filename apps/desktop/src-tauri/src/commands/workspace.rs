@@ -19,6 +19,22 @@ pub(crate) fn change_method(
 ) -> Result<Option<methods::Method>> {
     state.change_method(item, remove)
 }
+#[tauri::command]
+pub(crate) fn get_research_protocol(
+    state: State<store::Store>,
+    locale: Option<String>,
+) -> Result<model::ResearchProtocol> {
+    state.research_protocol(locale.as_deref().unwrap_or("zh-CN"))
+}
+#[tauri::command]
+pub(crate) fn save_research_protocol(
+    state: State<store::Store>,
+    enabled: bool,
+    custom_prompt: String,
+    locale: Option<String>,
+) -> Result<model::ResearchProtocol> {
+    state.save_research_protocol(enabled, custom_prompt, locale.as_deref().unwrap_or("zh-CN"))
+}
 
 #[tauri::command]
 pub(crate) fn list_journal(
@@ -51,6 +67,13 @@ pub(crate) fn save_journal_day(
     day: journal::JournalDay,
 ) -> Result<journal::JournalDay> {
     state.save_journal_day(day)
+}
+#[tauri::command]
+pub(crate) fn journal_day_history(
+    state: State<store::Store>,
+    session_date: String,
+) -> Result<Vec<journal::JournalDay>> {
+    state.journal_day_history(&session_date)
 }
 #[tauri::command]
 pub(crate) fn list_entity_links(

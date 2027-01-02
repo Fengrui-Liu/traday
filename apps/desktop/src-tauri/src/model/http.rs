@@ -691,6 +691,7 @@ mod tests {
     fn request() -> Request {
         Request {
             endpoint: None,
+            research_protocol: None,
             research: Default::default(),
             journal: Default::default(),
             news: Default::default(),

@@ -1615,3 +1615,172 @@ fn atomic_plan_insert_rejects_midflight_sync_or_policy_changes() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn snapshot_twr_funding_spread_and_split_anomaly_warning_work() {
+    let wh = Warehouse::temporary();
+    let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+
+    // Sync with explicit twrPct and verify persistence in portfolio_snapshots.
+    let receipt = sync_batch(
+        &wh,
+        json!({
+            "broker": "ibkr",
+            "accountId": "U99",
+            "asOf": "2026-06-01",
+            "netLiquidation": 100_000.0,
+            "totalCash": 20_000.0,
+            "twrPct": 14.25,
+            "positions": [
+                {"symbol": "AAPL", "quantity": 250.0, "marketPrice": 200.0, "marketValue": 50_000.0},
+                {"symbol": "NVDA", "quantity": 300.0, "marketPrice": 100.0, "marketValue": 30_000.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    assert_eq!(receipt["summary"]["twrPct"], 14.25);
+    let snaps = query_snapshots(
+        &wh,
+        QuerySnapshotsArgs {
+            broker: Some(Broker::Ibkr),
+            account_id: Some("U99".into()),
+            limit: 10,
+        },
+        Caller::Agent,
+    )
+    .unwrap();
+    assert_eq!(snaps["rows"][0]["twr_pct"], 14.25);
+
+    // Seed comparable 90D calendar journal entries (AAPL BASE +10%, NVDA BASE +40%) and closes.
+    for (sym, px, base) in [("AAPL", 200.0, 220.0), ("NVDA", 100.0, 140.0)] {
+        wh.with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source)
+                 VALUES(?1,'2026-06-01',?2,'2026-06-01T20:00:00Z','yahoo')",
+                params![sym, px],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        store
+            .save_journal_entry(
+                crate::journal::JournalEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    revision: 0,
+                    symbol: sym.into(),
+                    company_name: String::new(),
+                    session_date: "2026-06-01".into(),
+                    stance: crate::journal::Stance::Holding,
+                    previous_stance: None,
+                    direction: Some(crate::journal::ResearchDirection::Bullish),
+                    conviction: Some(crate::journal::Conviction::High),
+                    anchor_price: Some(px),
+                    anchor_observed_at: "2026-06-01T20:00:00Z".into(),
+                    anchor_change_pct: None,
+                    target_bear: Some(px * 0.85),
+                    target_base: Some(base),
+                    target_bull: Some(px * 1.6),
+                    target_horizon_days: Some(90),
+                    target_horizon_unit: crate::calendar::HorizonUnit::CalendarDays,
+                    target_date: String::new(),
+                    target_calendar_version: String::new(),
+                    summary: format!("{sym} thesis"),
+                    analysis: String::new(),
+                    invalidation: "Margin drop".into(),
+                    review_date: String::new(),
+                    review_note: String::new(),
+                    catalysts: vec![],
+                    claims: vec![],
+                    tags: vec![],
+                    review_verdict: None,
+                    source_quote: String::new(),
+                    updated_at: String::new(),
+                },
+                false,
+            )
+            .unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sources = crate::sources::Sources::with_warehouse(
+        false,
+        crate::sources::Config::default(),
+        wh,
+        dir.path(),
+    )
+    .unwrap()
+    .with_store(store.clone());
+
+    let fp = portfolio_context_fingerprint(
+        &sources.warehouse,
+        Some(&store),
+        Some(Broker::Ibkr),
+        Some("U99"),
+    )
+    .unwrap();
+    // Trim AAPL 50% -> 30% (+10% base), Add NVDA 30% -> 50% (+40% base) => funding spread = +30pp.
+    let prop = build_portfolio_plan_proposal(
+        &sources,
+        0,
+        json!({
+            "title": "Rotate AAPL into NVDA",
+            "broker": "ibkr",
+            "accountId": "U99",
+            "contextFingerprint": fp,
+            "cashTargetWeightPct": 20.0,
+            "targetAllocations": [
+                {"symbol": "AAPL", "targetWeightPct": 30.0, "rationale": "trim"},
+                {"symbol": "NVDA", "targetWeightPct": 50.0, "rationale": "add"}
+            ],
+            "rationale": "Better base risk/reward"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(prop.scenario_bridge.comparable);
+    assert_eq!(
+        prop.scenario_bridge.funding_source_base_return_pct,
+        Some(10.0)
+    );
+    assert_eq!(
+        prop.scenario_bridge.funded_target_base_return_pct,
+        Some(40.0)
+    );
+    assert_eq!(prop.scenario_bridge.funding_spread_pp, Some(30.0));
+
+    let saved = save_portfolio_plan(&sources, &store, prop).await.unwrap();
+    let cmp = compare_portfolio_plan(&sources.warehouse, Some(&store), &saved.id, saved.revision)
+        .unwrap();
+    assert_eq!(cmp.plan.revision, 1);
+    assert_eq!(cmp.scenario_bridge.funding_spread_pp, Some(30.0));
+
+    // Verify split-like 2:1 discontinuity triggers an explicit warning in EWMA risk engine.
+    let mut closes = BTreeMap::new();
+    let mut series = BTreeMap::new();
+    let mut day = chrono::NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+    for i in 0..140 {
+        let px = if i < 100 {
+            200.0 + (i as f64) * 0.2
+        } else {
+            100.0 + ((i - 100) as f64) * 0.2
+        };
+        series.insert(day.format("%Y-%m-%d").to_string(), px);
+        day = day.checked_add_days(chrono::Days::new(1)).unwrap();
+    }
+    closes.insert("SPLIT".into(), series);
+    let risk = risk::calculate_portfolio_risk(
+        "2026-01-01",
+        &[risk::PositionWeight {
+            symbol: "SPLIT".into(),
+            weight_pct: 100.0,
+        }],
+        &closes,
+        None,
+        None,
+    );
+    assert!(risk
+        .issues
+        .iter()
+        .any(|s| s.contains("possible unadjusted split")));
+}

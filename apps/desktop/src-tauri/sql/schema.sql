@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS method_versions (
   document TEXT NOT NULL CHECK(json_valid(document)),
   PRIMARY KEY (id, revision)
 ) STRICT;
+CREATE TRIGGER IF NOT EXISTS freeze_method_versions_update
+BEFORE UPDATE ON method_versions
+BEGIN
+  SELECT RAISE(ABORT, 'method_versions rows are immutable');
+END;
 
 -- External CLI providers own transcripts. Only link chats explicitly started in this workspace.
 CREATE TABLE IF NOT EXISTS provider_chats (
@@ -51,6 +56,11 @@ CREATE TABLE IF NOT EXISTS journal_entry_versions (
   document TEXT NOT NULL CHECK(json_valid(document)),
   PRIMARY KEY (id, revision)
 ) STRICT;
+CREATE TRIGGER IF NOT EXISTS freeze_journal_entry_versions_update
+BEFORE UPDATE ON journal_entry_versions
+BEGIN
+  SELECT RAISE(ABORT, 'journal_entry_versions rows are immutable');
+END;
 CREATE INDEX IF NOT EXISTS idx_journal_entry_symbol_date
   ON journal_entry_versions(symbol, session_date);
 CREATE INDEX IF NOT EXISTS idx_journal_entry_date
@@ -112,6 +122,12 @@ CREATE TABLE IF NOT EXISTS news_saved (
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS news_config (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  config TEXT NOT NULL CHECK(json_valid(config))
+) STRICT;
+
+-- User-editable investment research protocol prompt injected into model instructions.
+CREATE TABLE IF NOT EXISTS research_protocol (
   id INTEGER PRIMARY KEY CHECK(id=1),
   config TEXT NOT NULL CHECK(json_valid(config))
 ) STRICT;

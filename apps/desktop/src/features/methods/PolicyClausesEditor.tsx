@@ -123,14 +123,218 @@ function parseOptNum(raw: string): number | null {
 export function PolicyClausesEditor({
   clauses,
   onChange,
+  embedded = false,
 }: {
   clauses: PolicyClause[]
   onChange: (next: PolicyClause[]) => void
+  embedded?: boolean
 }) {
   const { t } = useTranslation()
 
   function updateClause(idx: number, patch: Partial<PolicyClause>) {
     onChange(clauses.map((c, i) => (i === idx ? patchPolicyClause(c, patch) : c)))
+  }
+
+  function addQuickClause(preset: "vol" | "group" | "claim") {
+    const base = createEmptyClause(clauses)
+    if (preset === "vol") {
+      onChange([
+        ...clauses,
+        {
+          ...base,
+          label: t("methods.clauses.quickVolLabel"),
+          enforcement: "guidance",
+          scope: "portfolio",
+          metric: "portfolio.ewma_volatility_pct",
+          op: "lte",
+          threshold: 22,
+        },
+      ])
+    } else if (preset === "group") {
+      onChange([
+        ...clauses,
+        patchPolicyClause(base, {
+          label: t("methods.clauses.quickGroupLabel"),
+          enforcement: "guidance",
+          scope: "group",
+          metric: "group.weight_pct",
+          op: "lte",
+          threshold: 30,
+          filterKey: "market",
+          filterValue: "HK",
+        }),
+      ])
+    } else {
+      onChange([
+        ...clauses,
+        patchPolicyClause(base, {
+          label: t("methods.clauses.quickClaimLabel"),
+          enforcement: "guidance",
+          scope: "research",
+          requiredClaimKind: "condition_invalidation",
+        }),
+      ])
+    }
+  }
+
+  const content = (
+    <div className="method-clauses-list">
+      <div className="method-clause-quick">
+        <Button
+          size="extra-small"
+          variant="secondary"
+          disabled={clauses.length >= 16}
+          iconLeft={<Plus size={11} />}
+          onClick={() => addQuickClause("vol")}
+        >
+          {t("methods.clauses.quickVol")}
+        </Button>
+        <Button
+          size="extra-small"
+          variant="secondary"
+          disabled={clauses.length >= 16}
+          iconLeft={<Plus size={11} />}
+          onClick={() => addQuickClause("group")}
+        >
+          {t("methods.clauses.quickGroup")}
+        </Button>
+        <Button
+          size="extra-small"
+          variant="secondary"
+          disabled={clauses.length >= 16}
+          iconLeft={<Plus size={11} />}
+          onClick={() => addQuickClause("claim")}
+        >
+          {t("methods.clauses.quickClaim")}
+        </Button>
+      </div>
+      {clauses.map((c, idx) => (
+        <div key={c.id} className="method-clause-row">
+          <div className="method-clause-top">
+            <Input
+              placeholder={t("methods.clauses.labelPlaceholder")}
+              value={c.label}
+              onChange={(e) => updateClause(idx, { label: e.target.value })}
+            />
+            <Select
+              size="md"
+              value={c.enforcement}
+              onChange={(e) => updateClause(idx, { enforcement: e.target.value as ConstraintMode })}
+            >
+              <option value="guidance">{t("methods.constraints.mode.guidance")}</option>
+              <option value="strict">{t("methods.constraints.mode.strict")}</option>
+            </Select>
+            <button
+              type="button"
+              className="jf-del-icon"
+              aria-label={t("methods.clauses.remove")}
+              onClick={() => onChange(clauses.filter((_, i) => i !== idx))}
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+          <div className="method-clause-fields">
+            <Select
+              size="md"
+              value={c.scope}
+              onChange={(e) => updateClause(idx, { scope: e.target.value as PolicyScope })}
+            >
+              <option value="portfolio">{t("methods.clauses.scope.portfolio")}</option>
+              <option value="group">{t("methods.clauses.scope.group")}</option>
+              <option value="research">{t("methods.clauses.scope.research")}</option>
+            </Select>
+            <Select
+              size="md"
+              value={c.metric}
+              onChange={(e) => updateClause(idx, { metric: e.target.value as PolicyMetric })}
+            >
+              {METRICS_BY_SCOPE[c.scope].map((m) => (
+                <option key={m} value={m}>
+                  {t(`methods.clauses.metric.${m}`)}
+                </option>
+              ))}
+            </Select>
+            {c.scope === "research" ? (
+              <Select
+                size="md"
+                value={c.requiredClaimKind ?? "condition_invalidation"}
+                onChange={(e) =>
+                  updateClause(idx, { requiredClaimKind: e.target.value as RequiredClaimKind })
+                }
+              >
+                {REQUIRED_CLAIM_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>
+                    {t(`methods.clauses.claimKind.${kind}`)}
+                  </option>
+                ))}
+              </Select>
+            ) : (
+              <>
+                <Select
+                  size="md"
+                  value={c.op}
+                  onChange={(e) => updateClause(idx, { op: e.target.value as PolicyOp })}
+                >
+                  <option value="lte">≤</option>
+                  <option value="gte">≥</option>
+                  <option value="between">{t("methods.clauses.opBetween")}</option>
+                </Select>
+                <Input
+                  type="number"
+                  step={c.metric === "group.count" ? "1" : "0.5"}
+                  placeholder={t("methods.clauses.threshold")}
+                  value={c.threshold !== null && c.threshold !== undefined ? String(c.threshold) : ""}
+                  onChange={(e) => updateClause(idx, { threshold: parseOptNum(e.target.value) })}
+                />
+                {c.op === "between" && (
+                  <Input
+                    type="number"
+                    step={c.metric === "group.count" ? "1" : "0.5"}
+                    placeholder={t("methods.clauses.thresholdMax")}
+                    value={
+                      c.thresholdMax !== null && c.thresholdMax !== undefined ? String(c.thresholdMax) : ""
+                    }
+                    onChange={(e) => updateClause(idx, { thresholdMax: parseOptNum(e.target.value) })}
+                  />
+                )}
+              </>
+            )}
+          </div>
+          {c.scope === "group" && (
+            <div className="method-clause-fields">
+              <Select
+                size="md"
+                value={c.filterKey ?? "market"}
+                onChange={(e) => updateClause(idx, { filterKey: e.target.value as GroupFilterKey })}
+              >
+                {GROUP_FILTER_KEYS.map((fk) => (
+                  <option key={fk} value={fk}>
+                    {t(`methods.clauses.filter.${fk}`)}
+                  </option>
+                ))}
+              </Select>
+              <Input
+                placeholder={t("methods.clauses.filterValuePlaceholder")}
+                value={c.filterValue ?? ""}
+                onChange={(e) => updateClause(idx, { filterValue: e.target.value })}
+              />
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  )
+
+  if (embedded) {
+    return (
+      <div className="method-clauses-embedded">
+        <div className="method-clauses-embedded-head">
+          <span>{t("methods.clauses.heading")}</span>
+          {clauses.length > 0 && <span className="jm-pill is-neutral">{clauses.length}</span>}
+        </div>
+        {content}
+      </div>
+    )
   }
 
   return (
@@ -140,131 +344,7 @@ export function PolicyClausesEditor({
         <span className="jm-pill is-neutral">{clauses.length}</span>
       </summary>
       <p className="secondary">{t("methods.clauses.desc")}</p>
-      <div className="method-clauses-list">
-        {clauses.map((c, idx) => (
-          <div key={c.id} className="method-clause-row">
-            <div className="method-clause-top">
-              <Input
-                placeholder={t("methods.clauses.labelPlaceholder")}
-                value={c.label}
-                onChange={(e) => updateClause(idx, { label: e.target.value })}
-              />
-              <Select
-                size="md"
-                value={c.enforcement}
-                onChange={(e) => updateClause(idx, { enforcement: e.target.value as ConstraintMode })}
-              >
-                <option value="guidance">{t("methods.constraints.mode.guidance")}</option>
-                <option value="strict">{t("methods.constraints.mode.strict")}</option>
-              </Select>
-              <button
-                type="button"
-                className="jf-del-icon"
-                aria-label={t("methods.clauses.remove")}
-                onClick={() => onChange(clauses.filter((_, i) => i !== idx))}
-              >
-                <Trash2 size={14} />
-              </button>
-            </div>
-            <div className="method-clause-fields">
-              <Select
-                size="md"
-                value={c.scope}
-                onChange={(e) => updateClause(idx, { scope: e.target.value as PolicyScope })}
-              >
-                <option value="portfolio">{t("methods.clauses.scope.portfolio")}</option>
-                <option value="group">{t("methods.clauses.scope.group")}</option>
-                <option value="research">{t("methods.clauses.scope.research")}</option>
-              </Select>
-              <Select
-                size="md"
-                value={c.metric}
-                onChange={(e) => updateClause(idx, { metric: e.target.value as PolicyMetric })}
-              >
-                {METRICS_BY_SCOPE[c.scope].map((m) => (
-                  <option key={m} value={m}>
-                    {t(`methods.clauses.metric.${m}`)}
-                  </option>
-                ))}
-              </Select>
-              {c.scope === "research" ? (
-                <Select
-                  size="md"
-                  value={c.requiredClaimKind ?? "condition_invalidation"}
-                  onChange={(e) =>
-                    updateClause(idx, { requiredClaimKind: e.target.value as RequiredClaimKind })
-                  }
-                >
-                  {REQUIRED_CLAIM_KINDS.map((kind) => (
-                    <option key={kind} value={kind}>
-                      {t(`methods.clauses.claimKind.${kind}`)}
-                    </option>
-                  ))}
-                </Select>
-              ) : (
-                <>
-                  <Select
-                    size="md"
-                    value={c.op}
-                    onChange={(e) => updateClause(idx, { op: e.target.value as PolicyOp })}
-                  >
-                    <option value="lte">≤</option>
-                    <option value="gte">≥</option>
-                    <option value="between">{t("methods.clauses.opBetween")}</option>
-                  </Select>
-                  <Input
-                    type="number"
-                    step={c.metric === "group.count" ? "1" : "0.5"}
-                    placeholder={t("methods.clauses.threshold")}
-                    value={c.threshold !== null && c.threshold !== undefined ? String(c.threshold) : ""}
-                    onChange={(e) => updateClause(idx, { threshold: parseOptNum(e.target.value) })}
-                  />
-                  {c.op === "between" && (
-                    <Input
-                      type="number"
-                      step={c.metric === "group.count" ? "1" : "0.5"}
-                      placeholder={t("methods.clauses.thresholdMax")}
-                      value={
-                        c.thresholdMax !== null && c.thresholdMax !== undefined ? String(c.thresholdMax) : ""
-                      }
-                      onChange={(e) => updateClause(idx, { thresholdMax: parseOptNum(e.target.value) })}
-                    />
-                  )}
-                </>
-              )}
-            </div>
-            {c.scope === "group" && (
-              <div className="method-clause-fields">
-                <Select
-                  size="md"
-                  value={c.filterKey ?? "market"}
-                  onChange={(e) => updateClause(idx, { filterKey: e.target.value as GroupFilterKey })}
-                >
-                  {GROUP_FILTER_KEYS.map((fk) => (
-                    <option key={fk} value={fk}>
-                      {t(`methods.clauses.filter.${fk}`)}
-                    </option>
-                  ))}
-                </Select>
-                <Input
-                  placeholder={t("methods.clauses.filterValuePlaceholder")}
-                  value={c.filterValue ?? ""}
-                  onChange={(e) => updateClause(idx, { filterValue: e.target.value })}
-                />
-              </div>
-            )}
-          </div>
-        ))}
-        <Button
-          size="small"
-          variant="tertiary"
-          disabled={clauses.length >= 16}
-          iconLeft={<Plus size={12} />}
-          onClick={() => onChange([...clauses, createEmptyClause(clauses)])}
-        >
-          {t("methods.clauses.add")}
-        </Button>
-      </div>
+      {content}
     </details>
   )
 }

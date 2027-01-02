@@ -181,6 +181,42 @@ pub enum ResearchClaim {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionEvalStatus {
+    Pending,
+    Triggered,
+    Expired,
+    Confirmed,
+    Refuted,
+    MissingPrice,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct ConditionEvaluation {
+    pub claim_id: String,
+    pub role: ConditionRole,
+    pub statement: String,
+    pub status: ConditionEvalStatus,
+    pub valid_until: String,
+    pub metric: Option<String>,
+    pub op: Option<PredicateOp>,
+    pub threshold: Option<f64>,
+    pub trigger_date: Option<String>,
+    pub trigger_value: Option<f64>,
+    pub price_basis: Option<String>,
+    pub days_remaining: Option<i64>,
+}
+
+pub(super) struct PriceBarSample {
+    pub trade_date: String,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub close: f64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields = nullable)]
@@ -556,6 +592,130 @@ where
             }
         }
         out.push(cr);
+    }
+    out
+}
+
+fn predicate_matches(op: PredicateOp, observed: f64, threshold: f64) -> bool {
+    const EPS: f64 = 1e-6;
+    match op {
+        PredicateOp::Lte => observed <= threshold + EPS,
+        PredicateOp::Lt => observed < threshold - EPS,
+        PredicateOp::Gte => observed + EPS >= threshold,
+        PredicateOp::Gt => observed > threshold + EPS,
+    }
+}
+
+/// Evaluates all `ResearchClaim::Condition` items on an entry against cached `stock_daily` bars
+/// (`trade_date >= session_date`, up to `min(today, valid_until)`) and US Eastern `today`.
+pub(super) fn evaluate_condition_claims<F>(
+    entry: &JournalEntry,
+    canonical_symbol: &str,
+    today: &str,
+    today_date: Option<NaiveDate>,
+    load_bars: &F,
+) -> Vec<ConditionEvaluation>
+where
+    F: Fn(&str, &str, &str) -> Vec<PriceBarSample>,
+{
+    let mut out = Vec::new();
+    for claim in &entry.claims {
+        let ResearchClaim::Condition {
+            id,
+            role,
+            statement,
+            metric,
+            op,
+            threshold,
+            valid_until,
+            status,
+            ..
+        } = claim
+        else {
+            continue;
+        };
+        let valid_str = valid_until.trim();
+        let valid_parsed = (!valid_str.is_empty())
+            .then(|| NaiveDate::parse_from_str(valid_str, "%Y-%m-%d").ok())
+            .flatten();
+        let days_remaining = today_date
+            .zip(valid_parsed)
+            .map(|(t, v)| (v - t).num_days());
+
+        let mut eval = ConditionEvaluation {
+            claim_id: id.clone(),
+            role: *role,
+            statement: statement.clone(),
+            status: match status {
+                ConditionStatus::Pending => ConditionEvalStatus::Pending,
+                ConditionStatus::Triggered => ConditionEvalStatus::Triggered,
+                ConditionStatus::Expired => ConditionEvalStatus::Expired,
+                ConditionStatus::Confirmed => ConditionEvalStatus::Confirmed,
+                ConditionStatus::Refuted => ConditionEvalStatus::Refuted,
+            },
+            valid_until: valid_str.to_owned(),
+            metric: metric.clone(),
+            op: *op,
+            threshold: *threshold,
+            trigger_date: None,
+            trigger_value: None,
+            price_basis: None,
+            days_remaining,
+        };
+
+        if *status != ConditionStatus::Pending {
+            out.push(eval);
+            continue;
+        }
+
+        let is_price_predicate = metric.as_deref() == Some("price");
+        if let (true, Some(pred_op), Some(thresh)) = (is_price_predicate, *op, *threshold) {
+            let end_date = if !valid_str.is_empty() && valid_str < today {
+                valid_str
+            } else {
+                today
+            };
+            let bars = if entry.session_date.as_str() <= end_date {
+                load_bars(canonical_symbol, &entry.session_date, end_date)
+            } else {
+                Vec::new()
+            };
+            let mut matched = None;
+            for bar in &bars {
+                let (observed, basis) = match pred_op {
+                    PredicateOp::Lte | PredicateOp::Lt => match bar.low {
+                        Some(lo) if lo.is_finite() && lo > 0.0 => (lo, "daily_low"),
+                        _ => (bar.close, "daily_close"),
+                    },
+                    PredicateOp::Gte | PredicateOp::Gt => match bar.high {
+                        Some(hi) if hi.is_finite() && hi > 0.0 => (hi, "daily_high"),
+                        _ => (bar.close, "daily_close"),
+                    },
+                };
+                if predicate_matches(pred_op, observed, thresh) {
+                    matched = Some((
+                        bar.trade_date.clone(),
+                        (observed * 10000.0).round() / 10000.0,
+                        basis.to_owned(),
+                    ));
+                    break;
+                }
+            }
+            if let Some((t_date, t_val, basis)) = matched {
+                eval.status = ConditionEvalStatus::Triggered;
+                eval.trigger_date = Some(t_date);
+                eval.trigger_value = Some(t_val);
+                eval.price_basis = Some(basis);
+            } else if !valid_str.is_empty() && valid_str < today {
+                eval.status = ConditionEvalStatus::Expired;
+            } else if bars.is_empty() {
+                eval.status = ConditionEvalStatus::MissingPrice;
+            }
+        } else if !valid_str.is_empty() && valid_str < today {
+            eval.status = ConditionEvalStatus::Expired;
+        }
+
+        out.push(eval);
     }
     out
 }

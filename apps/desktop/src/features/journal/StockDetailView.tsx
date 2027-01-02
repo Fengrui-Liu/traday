@@ -19,6 +19,7 @@ import {
   Unlink,
 } from "lucide-react"
 import { LoadingPanel } from "../../components/Controls"
+import { MarkdownText } from "../../components/MarkdownText"
 import { getResolvedLocale } from "../../lib/i18n"
 import { openExternalUrl } from "../../lib/ipc"
 import { listMethods } from "../../lib/ipc/methods"
@@ -380,6 +381,12 @@ export function StockDetailView({
                       ({formatSignedPct(entry.anchorChangePct, 1)})
                     </span>
                   )}
+                  {entry.anchorObservedAt && (
+                    <span className="secondary">
+                      {" "}
+                      · {t("journal.detail.anchorObservedAt", { at: entry.anchorObservedAt })}
+                    </span>
+                  )}
                 </span>
                 <span>·</span>
                 <span>
@@ -448,8 +455,8 @@ export function StockDetailView({
           </div>
         </header>
 
-        {/* Inner Tabs + Actions (unified .wp-bar + .wp-tab) */}
-        <div className="wp-bar">
+        {/* Inner Tabs + Actions (unified .wp-bar.is-section-tabs) */}
+        <div className="wp-bar is-section-tabs">
           <div className="wp-bar-left" role="tablist">
             <button
               type="button"
@@ -476,7 +483,10 @@ export function StockDetailView({
               className={"wp-tab" + (tab === "methods" ? " is-active" : "")}
               onClick={() => setTab("methods")}
             >
-              {t("journal.detail.tabMethods")} <span>{entryMethodLinks.length + relatedMethods.length}</span>
+              {t("journal.detail.tabMethods")}
+              {entryMethodLinks.length + relatedMethods.length > 0 && (
+                <span>{entryMethodLinks.length + relatedMethods.length}</span>
+              )}
             </button>
           </div>
 
@@ -517,7 +527,11 @@ export function StockDetailView({
                       ? t("journal.detail.liveClose", { price: formatPrice(livePrice), date: liveAsOf })
                       : t("journal.detail.livePrice", { price: formatPrice(livePrice) })}
                     {baseGap !== null &&
-                      ` · ${baseGap < 0 ? t("journal.detail.belowBase") : t("journal.detail.aboveBase")} BASE ${formatSignedPct(baseGap, 1)}`}
+                      ` · ${
+                        baseGap < 0
+                          ? t("journal.detail.belowBase", { pct: formatSignedPct(baseGap, 1) })
+                          : t("journal.detail.aboveBase", { pct: formatSignedPct(baseGap, 1) })
+                      }`}
                   </span>
                 ) : (
                   <span className="jm-pill is-neutral">{t("journal.detail.livePriceMissing")}</span>
@@ -572,7 +586,7 @@ export function StockDetailView({
                             {t("journal.detail.refreshQuotes")}
                           </Button>
                         </span>
-                      ) : realization?.status === "pending" ? (
+                      ) : realization?.status === "pending" && Boolean(realization.targetDate) ? (
                         t("journal.detail.realizationPending", {
                           date: realization.targetDate,
                           days: Math.max(0, realization.daysRemaining ?? 0),
@@ -655,7 +669,7 @@ export function StockDetailView({
                 </div>
               </div>
 
-              <p className="jd-prose">{entry.analysis || entry.summary}</p>
+              <MarkdownText text={entry.analysis || entry.summary} />
               {entry.analysis && entry.summary && entry.analysis !== entry.summary && (
                 <div className="jd-summary-quote">
                   {t("journal.detail.coreConclusion", { text: entry.summary })}
@@ -667,7 +681,11 @@ export function StockDetailView({
                   <div className="jd-sub-head">
                     <span>
                       <History size={13} /> {t("journal.detail.historyCompare")}
-                      {prevSession ? ` (vs ${formatShortMonthDay(prevSession.sessionDate)})` : ""}
+                      {prevSession
+                        ? t("journal.detail.historyCompareVs", {
+                            date: formatShortMonthDay(prevSession.sessionDate),
+                          })
+                        : ""}
                     </span>
                   </div>
                   <p>
@@ -699,17 +717,14 @@ export function StockDetailView({
             </section>
 
             {/* Group 2.5 (Structured Claims): Distribution Scenarios, Conditions & Arguments */}
-            <JournalClaimsSection claims={entry.claims} realization={realization} />
+            <JournalClaimsSection claims={entry.claims} realization={realization} anchorPrice={anchorPrice} />
 
             {/* Group 3 (Catalysts): Clean Flat Hairline List */}
             <section className="jd-card">
               <div className="jd-card-head">
-                <div className="jd-review-title">
-                  <h2>
-                    <Calendar size={14} className="jd-bronze-ico" /> {t("journal.detail.catalystsHeading")}
-                  </h2>
-                  <span className="secondary">{t("journal.detail.catalystsSub")}</span>
-                </div>
+                <h2>
+                  <Calendar size={14} className="jd-bronze-ico" /> {t("journal.detail.catalystsHeading")}
+                </h2>
                 <Button
                   size="small"
                   variant="tertiary"

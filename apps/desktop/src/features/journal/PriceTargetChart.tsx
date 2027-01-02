@@ -13,6 +13,72 @@ function isFiniteNum(v: number | null | undefined): v is number {
   return typeof v === "number" && Number.isFinite(v)
 }
 
+export type VisibleTargetSelection = {
+  bear: number | null
+  base: number | null
+  bull: number | null
+  clipped: Array<{ key: "bear" | "base" | "bull"; value: number }>
+  lowerBound: number
+  upperBound: number
+}
+
+/**
+ * 1.75x viewport clamp protection: prevents extreme Bear/Bull price targets from
+ * compressing the historical price curve into a flat line while keeping all exact
+ * targets visible in the tier strip below and annotating any clipped guide lines.
+ */
+export function selectVisibleTargets(
+  anchorPrices: number[],
+  targets: { bear?: number | null; base?: number | null; bull?: number | null },
+): VisibleTargetSelection {
+  const prices = anchorPrices.filter(isFiniteNum)
+  const bearVal = isFiniteNum(targets.bear) ? targets.bear : null
+  const baseVal = isFiniteNum(targets.base) ? targets.base : null
+  const bullVal = isFiniteNum(targets.bull) ? targets.bull : null
+
+  if (prices.length === 0) {
+    return {
+      bear: bearVal,
+      base: baseVal,
+      bull: bullVal,
+      clipped: [],
+      lowerBound: -Infinity,
+      upperBound: Infinity,
+    }
+  }
+
+  const pMin = Math.min(...prices)
+  const pMax = Math.max(...prices)
+  const pMid = (pMin + pMax) / 2
+  const trendSpan = Math.max(pMax - pMin, pMid * 0.12, 1)
+  const margin = trendSpan * 1.75
+  const lowerBound = pMin - margin
+  const upperBound = pMax + margin
+
+  const clipped: Array<{ key: "bear" | "base" | "bull"; value: number }> = []
+  const keepOrClip = (key: "bear" | "base" | "bull", val: number | null): number | null => {
+    if (val === null) return null
+    if (val >= lowerBound && val <= upperBound) return val
+    clipped.push({ key, value: val })
+    return null
+  }
+
+  return {
+    bear: keepOrClip("bear", bearVal),
+    base: keepOrClip("base", baseVal),
+    bull: keepOrClip("bull", bullVal),
+    clipped,
+    lowerBound,
+    upperBound,
+  }
+}
+
+function isoDateMs(iso: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null
+  const ms = Date.parse(`${iso}T00:00:00Z`)
+  return Number.isFinite(ms) ? ms : null
+}
+
 export function PriceTargetChart({
   entry,
   history,
@@ -128,15 +194,36 @@ function TrajectorySvg({
   onSelectEntry: (target: JournalEntry) => void
 }) {
   const { t } = useTranslation()
-  const values: number[] = []
+  const priceSeries: number[] = []
   for (const item of points) {
-    if (isFiniteNum(item.anchorPrice)) values.push(item.anchorPrice)
-    if (isFiniteNum(item.targetBase)) values.push(item.targetBase)
+    if (isFiniteNum(item.anchorPrice)) priceSeries.push(item.anchorPrice)
   }
-  if (isFiniteNum(entry.targetBear)) values.push(entry.targetBear)
-  if (isFiniteNum(entry.targetBase)) values.push(entry.targetBase)
-  if (isFiniteNum(entry.targetBull)) values.push(entry.targetBull)
-  if (isFiniteNum(livePrice)) values.push(livePrice)
+  if (isFiniteNum(livePrice)) priceSeries.push(livePrice)
+
+  const selected = selectVisibleTargets(priceSeries, {
+    bear: entry.targetBear,
+    base: entry.targetBase,
+    bull: entry.targetBull,
+  })
+
+  const values: number[] = [...priceSeries]
+  for (const item of points) {
+    if (
+      isFiniteNum(item.targetBase) &&
+      item.targetBase >= selected.lowerBound &&
+      item.targetBase <= selected.upperBound
+    ) {
+      values.push(item.targetBase)
+    }
+  }
+  if (selected.bear !== null) values.push(selected.bear)
+  if (selected.base !== null) values.push(selected.base)
+  if (selected.bull !== null) values.push(selected.bull)
+  if (values.length === 0) {
+    if (isFiniteNum(entry.targetBear)) values.push(entry.targetBear)
+    if (isFiniteNum(entry.targetBase)) values.push(entry.targetBase)
+    if (isFiniteNum(entry.targetBull)) values.push(entry.targetBull)
+  }
 
   const rawMin = Math.min(...values)
   const rawMax = Math.max(...values)
@@ -156,15 +243,19 @@ function TrajectorySvg({
   const xOf = (idx: number) =>
     points.length === 1 ? xEnd : xStart + (idx / (points.length - 1)) * (xEnd - xStart)
 
-  const yBull = isFiniteNum(entry.targetBull) ? yOf(entry.targetBull) : null
-  const yBase = isFiniteNum(entry.targetBase) ? yOf(entry.targetBase) : null
-  const yBear = isFiniteNum(entry.targetBear) ? yOf(entry.targetBear) : null
+  const yBull = selected.bull !== null ? yOf(selected.bull) : null
+  const yBase = selected.base !== null ? yOf(selected.base) : null
+  const yBear = selected.bear !== null ? yOf(selected.bear) : null
   const yLive = isFiniteNum(livePrice) ? yOf(livePrice) : null
 
-  // Build stepped Base target trajectory across sessions.
+  // Build stepped Base target trajectory across sessions (only targets inside the viewport band).
   const baseSteps: { x: number; y: number }[] = []
   points.forEach((item, idx) => {
-    if (isFiniteNum(item.targetBase)) {
+    if (
+      isFiniteNum(item.targetBase) &&
+      item.targetBase >= selected.lowerBound &&
+      item.targetBase <= selected.upperBound
+    ) {
       baseSteps.push({ x: xOf(idx), y: yOf(item.targetBase) })
     }
   })
@@ -177,6 +268,36 @@ function TrajectorySvg({
     }
     segs.push(`H ${xRightEdge.toFixed(1)}`)
     basePath = segs.join(" ")
+  }
+
+  // Map catalyst disclosure markers (publishedDate || date) onto the plotted session date range.
+  const firstMs = points.length >= 2 ? isoDateMs(points[0].sessionDate) : null
+  const lastMs = points.length >= 2 ? isoDateMs(points[points.length - 1].sessionDate) : null
+  const catalystMarkers: Array<{
+    key: string
+    x: number
+    title: string
+    publishedDate: string
+    eventDate: string
+  }> = []
+  if (firstMs !== null && lastMs !== null && lastMs > firstMs) {
+    const seen = new Set<string>()
+    for (const c of entry.catalysts) {
+      const plotDate = c.publishedDate || c.date
+      const ms = isoDateMs(plotDate)
+      if (ms === null || ms < firstMs || ms > lastMs) continue
+      const dedup = `${plotDate}|${c.title}`
+      if (seen.has(dedup)) continue
+      seen.add(dedup)
+      const ratio = (ms - firstMs) / (lastMs - firstMs)
+      catalystMarkers.push({
+        key: dedup,
+        x: xStart + ratio * (xEnd - xStart),
+        title: c.title,
+        publishedDate: c.publishedDate,
+        eventDate: c.date,
+      })
+    }
   }
 
   // Build chronological anchor price line.
@@ -305,6 +426,20 @@ function TrajectorySvg({
           </g>
         )}
 
+        {catalystMarkers.map((m) => (
+          <g key={m.key} className="jd-traj-event">
+            <title>
+              {m.title}
+              {m.publishedDate ? ` · ${t("journal.detail.publishDate")} ${m.publishedDate}` : ""}
+              {m.eventDate && m.eventDate !== m.publishedDate
+                ? ` · ${t("journal.detail.eventDate")} ${m.eventDate}`
+                : ""}
+            </title>
+            <line x1={m.x} y1={yBottom - 10} x2={m.x} y2={yBottom + 4} className="jd-traj-event-stem" />
+            <circle cx={m.x} cy={yBottom + 4} r={3} className="jd-traj-event-dot" />
+          </g>
+        ))}
+
         {points.map((item, idx) => {
           const isActive = item.id === entry.id
           const x = xOf(idx)
@@ -328,6 +463,15 @@ function TrajectorySvg({
           )
         })}
       </svg>
+      {selected.clipped.length > 0 && (
+        <div className="jd-clipped-note secondary">
+          {t("journal.detail.clippedTargetsNote", {
+            targets: selected.clipped
+              .map((c) => `${t(`journal.tier.${c.key}`)} ${formatTargetPrice(c.value)}`)
+              .join(" · "),
+          })}
+        </div>
+      )}
     </div>
   )
 }

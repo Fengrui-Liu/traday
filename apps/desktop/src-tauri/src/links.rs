@@ -6,7 +6,7 @@
 //! - `supersedes` edges must form an acyclic DAG (checked via BFS before insert).
 use crate::{store::Store, tools::i18n_err};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -225,6 +225,19 @@ fn would_create_supersedes_cycle(
     Ok(false)
 }
 
+pub(crate) fn has_links_for_conn(conn: &Connection, kind: EntityKind, id: &str) -> Result<bool> {
+    let kind_str = kind.as_str();
+    conn.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM entity_links
+           WHERE (from_kind=?1 AND from_id=?2) OR (to_kind=?1 AND to_id=?2)
+         )",
+        params![kind_str, id],
+        |r| r.get(0),
+    )
+    .map_err(db)
+}
+
 pub(crate) fn list_journal_links_with_conn(conn: &Connection) -> Result<Vec<EntityLink>> {
     let mut stmt = conn
         .prepare(
@@ -356,6 +369,21 @@ impl Store {
     pub fn delete_entity_link(&self, id: &str) -> Result<bool> {
         Uuid::parse_str(id).map_err(|_| "error.linkInvalidId")?;
         let conn = self.conn()?;
+        let edge: Option<(String, String)> = conn
+            .query_row(
+                "SELECT from_kind, relation FROM entity_links WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db)?;
+        if let Some((from_kind, relation)) = edge {
+            if from_kind == EntityKind::PortfolioPlan.as_str()
+                && relation == LinkRelation::BacksAllocation.as_str()
+            {
+                return Err("error.linkImmutablePlanEdge".into());
+            }
+        }
         let changed = conn
             .execute("DELETE FROM entity_links WHERE id=?1", [id])
             .map_err(db)?;

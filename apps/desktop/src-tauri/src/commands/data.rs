@@ -126,3 +126,19 @@ pub(crate) async fn save_portfolio_plan(
 ) -> Result<crate::portfolio::PortfolioPlan> {
     crate::portfolio::save_portfolio_plan(&sources, &state, proposal).await
 }
+#[tauri::command]
+pub(crate) fn list_portfolio_plans(
+    sources: State<'_, Arc<sources::Sources>>,
+    account_scope: Option<String>,
+) -> Result<Vec<crate::portfolio::PortfolioPlan>> {
+    crate::portfolio::list_portfolio_plans(&sources.warehouse, account_scope.as_deref())
+}
+#[tauri::command]
+pub(crate) fn compare_portfolio_plan(
+    state: State<'_, store::Store>,
+    sources: State<'_, Arc<sources::Sources>>,
+    plan_id: String,
+    revision: i64,
+) -> Result<crate::portfolio::PortfolioPlanComparison> {
+    crate::portfolio::compare_portfolio_plan(&sources.warehouse, Some(&state), &plan_id, revision)
+}

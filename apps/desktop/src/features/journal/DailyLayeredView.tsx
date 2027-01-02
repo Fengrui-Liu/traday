@@ -1,14 +1,27 @@
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@openuidev/react-ui"
-import { ArrowLeft, ChevronLeft, ChevronRight, MessageSquareText, Pencil } from "lucide-react"
+import {
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  History,
+  MessageSquareText,
+  Pencil,
+} from "lucide-react"
 import { PageHeader } from "../../components/Controls"
+import { MarkdownText } from "../../components/MarkdownText"
+import { Modal } from "../../components/Modal"
+import { getResolvedLocale } from "../../lib/i18n"
+import { openExternalUrl } from "../../lib/ipc"
 import {
   daysUntil,
   formatPrice,
   formatShortMonthDay,
   formatSignedPct,
   freshDay,
+  type JournalDay,
   type JournalEntry,
 } from "./index"
 import type { JournalStore } from "./useJournal"
@@ -25,6 +38,21 @@ export function DailyLayeredView({
   const { t } = useTranslation()
   const today = journal.matrix.asOfDate
   const day = journal.matrix.daysByDate.get(sessionDate) ?? freshDay(sessionDate)
+  const [dayHistory, setDayHistory] = useState<JournalDay[] | null>(null)
+  const [loadingHistory, setLoadingHistory] = useState(false)
+  const dateLocale = getResolvedLocale() === "en" ? "en-US" : "zh-CN"
+
+  async function openHistory() {
+    setLoadingHistory(true)
+    try {
+      const rows = await journal.journalDayHistory(sessionDate)
+      setDayHistory(rows.length > 0 ? rows : [day])
+    } catch {
+      setDayHistory([day])
+    } finally {
+      setLoadingHistory(false)
+    }
+  }
 
   const allDates = journal.matrix.dates
   const idx = allDates.indexOf(sessionDate)
@@ -76,6 +104,17 @@ export function DailyLayeredView({
             >
               {newerDate ? formatShortMonthDay(newerDate) : t("common.latest")}
             </Button>
+            {day.revision > 0 && (
+              <Button
+                size="small"
+                variant="secondary"
+                disabled={loadingHistory}
+                iconLeft={<History size={13} />}
+                onClick={() => void openHistory()}
+              >
+                {t("journal.day.historyBtn", { rev: day.revision })}
+              </Button>
+            )}
             <Button
               size="small"
               variant="secondary"
@@ -92,9 +131,9 @@ export function DailyLayeredView({
       />
 
       <div className="wp-bar">
-        <p className="jday-note secondary">
-          {day.marketNote || day.headline || t("journal.day.fallbackNote", { count: entries.length })}
-        </p>
+        {(day.marketNote || day.headline) && (
+          <p className="jday-note secondary">{day.marketNote || day.headline}</p>
+        )}
         <div className="jday-counters">
           <span>
             {t("journal.day.cntEvents")} <b>{day.sharedEvents.length}</b>
@@ -116,9 +155,6 @@ export function DailyLayeredView({
         <section className="jday-section">
           <div className="jday-sec-head">
             <h2>{t("journal.day.eventsHeading")}</h2>
-            <span className="secondary">
-              {t("journal.day.eventsSub", { count: day.sharedEvents.length })}
-            </span>
           </div>
 
           {day.sharedEvents.length === 0 ? (
@@ -158,6 +194,22 @@ export function DailyLayeredView({
                     </div>
                     <h3>{ev.title}</h3>
                     {ev.impact && <p className="secondary">{ev.impact}</p>}
+                    {(ev.publishedDate || ev.sourceUrl) && (
+                      <div className="jday-event-meta secondary">
+                        {ev.publishedDate && (
+                          <span>{t("journal.day.publishedDate", { date: ev.publishedDate })}</span>
+                        )}
+                        {ev.sourceUrl && (
+                          <button
+                            type="button"
+                            className="jd-link-url"
+                            onClick={() => void openExternalUrl(ev.sourceUrl)}
+                          >
+                            <ExternalLink size={11} /> {t("journal.day.sourceLink")}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </article>
                 )
               })}
@@ -169,9 +221,6 @@ export function DailyLayeredView({
         <section className="jday-section">
           <div className="jday-sec-head">
             <h2>{t("journal.day.macroHeading")}</h2>
-            <span className="secondary">
-              {t("journal.day.macroSub", { count: day.macroJudgments.length })}
-            </span>
           </div>
 
           {day.macroJudgments.length === 0 ? (
@@ -191,7 +240,7 @@ export function DailyLayeredView({
                 <article key={`${item.title}-${i}`} className="jday-macro-row">
                   <div className="jday-macro-body">
                     <h3>{item.title}</h3>
-                    <p>{item.rationale}</p>
+                    <MarkdownText text={item.rationale} className="is-compact" />
                   </div>
                   <span className={`jday-evidence is-${item.evidence}`}>
                     {t(`journal.evidence.${item.evidence}`)}
@@ -273,6 +322,42 @@ export function DailyLayeredView({
           </div>
         </section>
       </div>
+
+      {dayHistory && (
+        <Modal
+          title={t("journal.day.historyTitle", { date: sessionDate })}
+          close={() => setDayHistory(null)}
+          large
+        >
+          <div className="jd-history-list">
+            {dayHistory.map((ver) => (
+              <article key={ver.revision} className="jd-history-row">
+                <div className="jd-history-head">
+                  <strong>{t("journal.day.versionLabel", { rev: ver.revision })}</strong>
+                  <span className="secondary">
+                    {ver.updatedAt ? new Date(ver.updatedAt).toLocaleString(dateLocale) : ""}
+                  </span>
+                </div>
+                {ver.headline && <p className="jd-prose">{ver.headline}</p>}
+                {ver.marketNote && <p className="secondary">{ver.marketNote}</p>}
+                {ver.sharedEvents.length > 0 && (
+                  <p className="secondary">
+                    {t("journal.day.eventsHeading")}: {ver.sharedEvents.map((e) => e.title).join(" / ")}
+                  </p>
+                )}
+                {ver.macroJudgments.length > 0 && (
+                  <p className="secondary">
+                    {t("journal.day.macroHeading")}:{" "}
+                    {ver.macroJudgments
+                      .map((m) => `${m.title} (${t(`journal.evidence.${m.evidence}`)})`)
+                      .join(" / ")}
+                  </p>
+                )}
+              </article>
+            ))}
+          </div>
+        </Modal>
+      )}
     </div>
   )
 }

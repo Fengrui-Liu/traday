@@ -254,6 +254,7 @@ CREATE TABLE IF NOT EXISTS _portfolio_snapshots (
   realized_pnl REAL,
   day_pnl REAL,
   buying_power REAL,
+  twr_pct REAL,
   positions_count INTEGER NOT NULL CHECK(positions_count >= 0),
   source_provider TEXT NOT NULL,
   notes TEXT NOT NULL,

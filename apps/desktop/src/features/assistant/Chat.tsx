@@ -227,7 +227,10 @@ export function Chat(props: ChatProps) {
           ? [
               {
                 displayText: t(`chat.starter.method.${props.methodKind}`),
-                prompt: t("chat.starter.methodPrompt", { kind: t(`methods.kind.${props.methodKind}`) }),
+                prompt:
+                  props.methodKind === "strategy"
+                    ? t("chat.starter.strategyPrompt")
+                    : t("chat.starter.methodPrompt", { kind: t(`methods.kind.${props.methodKind}`) }),
                 icon: <BookOpen size={16} />,
               },
             ]
@@ -475,7 +478,10 @@ export function Chat(props: ChatProps) {
                     ? t("chat.composerJournal")
                     : props.methodKind && prefs.suggest
                       ? t("chat.composerMethod", {
-                          kind: t(`methods.kind.${props.methodKind}`),
+                          kind:
+                            props.methodKind === "strategy"
+                              ? t("methods.tab.strategy")
+                              : t(`methods.kind.${props.methodKind}`),
                         })
                       : t("chat.composerDefault")
                 }

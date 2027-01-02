@@ -22,6 +22,7 @@ import {
   type MatrixFilters,
 } from "../src/features/journal"
 import { applyAssistantPrefill, findVisibleAssistantInput } from "../src/features/assistant/composerInput"
+import { selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
 import { NEWS_CUSTOM_TAG, NEWS_MACRO_TAG } from "../src/features/news/types"
 
 const defaultFilters: MatrixFilters = DEFAULT_MATRIX_FILTERS
@@ -610,5 +611,31 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(existingDraft.value).toBe("我写了一半的草稿")
     expect(existingDraft.state.focused).toBe(true)
     expect(existingDraft.state.inputEvents).toBe(0)
+  })
+
+  it("clamps extreme outer price targets at 1.75x trend span while keeping moderate targets visible", () => {
+    // Prices around $95–$105 -> trendSpan = max(10, 12, 1) = 12, margin = 21 -> band [$74, $126].
+    const normal = selectVisibleTargets([95, 100, 105], { bear: 85, base: 112, bull: 124 })
+    expect(normal.bear).toBe(85)
+    expect(normal.base).toBe(112)
+    expect(normal.bull).toBe(124)
+    expect(normal.clipped).toEqual([])
+
+    // Extreme Bear ($20) and Bull ($350) are folded off-scale so price trajectory isn't flattened.
+    const extreme = selectVisibleTargets([95, 100, 105], { bear: 20, base: 115, bull: 350 })
+    expect(extreme.bear).toBeNull()
+    expect(extreme.base).toBe(115)
+    expect(extreme.bull).toBeNull()
+    expect(extreme.clipped).toEqual([
+      { key: "bear", value: 20 },
+      { key: "bull", value: 350 },
+    ])
+
+    // Without anchor prices, no targets are clipped.
+    const noPrices = selectVisibleTargets([], { bear: 20, base: 115, bull: 350 })
+    expect(noPrices.bear).toBe(20)
+    expect(noPrices.base).toBe(115)
+    expect(noPrices.bull).toBe(350)
+    expect(noPrices.clipped).toEqual([])
   })
 })

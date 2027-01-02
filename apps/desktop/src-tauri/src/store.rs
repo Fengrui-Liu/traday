@@ -65,6 +65,22 @@ const STORE_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 3,
+        name: "freeze_entry_and_method_versions",
+        run: |tx| {
+            tx.execute_batch(include_str!("../sql/schema.sql"))?;
+            Ok(())
+        },
+    },
+    Migration {
+        version: 4,
+        name: "add_research_protocol_config",
+        run: |tx| {
+            tx.execute_batch(include_str!("../sql/schema.sql"))?;
+            Ok(())
+        },
+    },
 ];
 
 pub fn open(path: &std::path::Path) -> Result<Store> {
@@ -575,6 +591,49 @@ impl Store {
         let result = read(&tx, next_rev)?;
         tx.commit().map_err(db)?;
         Ok(result)
+    }
+
+    pub fn research_protocol_stored(&self) -> Result<crate::model::StoredResearchProtocol> {
+        let conn = self.0.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row("SELECT config FROM research_protocol WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db)?;
+        match raw {
+            Some(text) => {
+                serde_json::from_str(&text).map_err(|_| "error.researchProtocolCorrupt".to_string())
+            }
+            None => Ok(crate::model::StoredResearchProtocol::default()),
+        }
+    }
+
+    pub fn research_protocol(&self, locale: &str) -> Result<crate::model::ResearchProtocol> {
+        let stored = self.research_protocol_stored()?;
+        Ok(crate::model::resolve_research_protocol(&stored, locale))
+    }
+
+    pub fn save_research_protocol(
+        &self,
+        enabled: bool,
+        custom_prompt: String,
+        locale: &str,
+    ) -> Result<crate::model::ResearchProtocol> {
+        let cleaned = crate::model::validate_research_protocol_prompt(&custom_prompt)?;
+        let stored = crate::model::StoredResearchProtocol {
+            enabled,
+            custom_prompt: cleaned,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let encoded = serde_json::to_string(&stored).map_err(|_| "error.methodSerialize")?;
+        let conn = self.0.lock().unwrap();
+        conn.execute(
+            "INSERT INTO research_protocol(id,config) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET config=excluded.config",
+            [encoded],
+        )
+        .map_err(db)?;
+        Ok(crate::model::resolve_research_protocol(&stored, locale))
     }
 }
 

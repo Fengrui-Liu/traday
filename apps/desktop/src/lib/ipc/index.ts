@@ -10,6 +10,7 @@ import type {
   HttpConnectionInput,
   McpInput,
   PortfolioPlan,
+  PortfolioPlanComparison,
   PortfolioPlanProposal,
   Provider,
   TableInput,
@@ -33,6 +34,7 @@ export type {
   PortfolioDiffRemoved,
   PortfolioHoldingSummary,
   PortfolioPlan,
+  PortfolioPlanComparison,
   PortfolioPlanProposal,
   PortfolioReceipt,
   PortfolioSummary,
@@ -171,3 +173,9 @@ export const undoPortfolioBatch = (batchId: string) =>
 
 export const savePortfolioPlan = (proposal: PortfolioPlanProposal) =>
   mutate<PortfolioPlan>("save_portfolio_plan", { proposal })
+
+export const listPortfolioPlans = (accountScope?: string) =>
+  invoke<PortfolioPlan[]>("list_portfolio_plans", { accountScope: accountScope ?? null })
+
+export const comparePortfolioPlan = (planId: string, revision: number) =>
+  invoke<PortfolioPlanComparison>("compare_portfolio_plan", { planId, revision })

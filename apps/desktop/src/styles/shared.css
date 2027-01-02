@@ -301,6 +301,70 @@
   opacity: 0.72;
   font-variant-numeric: tabular-nums;
 }
+.wp-bar.is-section-tabs {
+  padding-bottom: 0;
+  align-items: flex-end;
+  min-height: 36px;
+}
+.wp-bar.is-section-tabs .wp-bar-left {
+  gap: 20px;
+  align-items: stretch;
+}
+.wp-bar.is-section-tabs .wp-tab {
+  position: relative;
+  border: 0;
+  border-radius: 0;
+  padding: 6px 0 10px;
+  font-size: 13px;
+  font-weight: 500;
+  gap: 6px;
+  background: transparent;
+  color: var(--muted);
+  transition: color 140ms ease;
+}
+.wp-bar.is-section-tabs .wp-tab:hover {
+  background: transparent;
+  color: var(--ink);
+}
+.wp-bar.is-section-tabs .wp-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.wp-bar.is-section-tabs .wp-tab.is-active {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink);
+  font-weight: 600;
+}
+.wp-bar.is-section-tabs .wp-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+}
+.wp-bar.is-section-tabs .wp-tab span {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  opacity: 1;
+}
+.wp-bar.is-section-tabs .wp-tab.is-active span {
+  background: var(--tint);
+  color: var(--accent);
+}
+.wp-bar.is-section-tabs .wp-bar-tools,
+.wp-bar.is-section-tabs .wp-actions {
+  padding-bottom: 6px;
+}
 .wp-bar-sep {
   width: 1px;
   height: 15px;
@@ -633,6 +697,124 @@
 .wp-skeleton-tile {
   height: 44px;
   border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+/* Shared Markdown Reading Typography (powered by react-markdown + remark-gfm) */
+.md-prose {
+  max-width: 74ch;
+  font-size: 13.5px;
+  line-height: 1.72;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.md-prose.is-compact {
+  max-width: none;
+  font-size: 12.5px;
+  line-height: 1.58;
+}
+.md-prose :is(h1, h2, h3, h4) {
+  margin: 16px 0 7px;
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.4;
+}
+.md-prose.is-compact :is(h1, h2, h3, h4) {
+  margin: 10px 0 4px;
+}
+.md-prose :is(h1, h2, h3, h4):first-child {
+  margin-top: 0;
+}
+.md-prose h1 {
+  font-size: 17px;
+}
+.md-prose h2 {
+  font-size: 15px;
+}
+.md-prose h3,
+.md-prose h4 {
+  font-size: 13.5px;
+}
+.md-prose.is-compact :is(h1, h2, h3, h4) {
+  font-size: 12.5px;
+}
+.md-prose p {
+  margin: 0 0 10px;
+}
+.md-prose.is-compact p {
+  margin: 0 0 6px;
+}
+.md-prose p:last-child,
+.md-prose ul:last-child,
+.md-prose ol:last-child,
+.md-prose blockquote:last-child,
+.md-prose pre:last-child,
+.md-prose table:last-child {
+  margin-bottom: 0;
+}
+.md-prose :is(ul, ol) {
+  margin: 0 0 10px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.md-prose.is-compact :is(ul, ol) {
+  margin: 0 0 6px;
+  padding-left: 18px;
+  gap: 3px;
+}
+.md-prose li {
+  margin: 0;
+}
+.md-prose strong {
+  font-weight: 650;
+  color: var(--ink);
+}
+.md-prose code {
+  font-family: "SF Mono", Menlo, monospace;
+  font-size: 0.88em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface);
+}
+.md-prose pre {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hair);
+  background: var(--surface);
+  overflow-x: auto;
+}
+.md-prose pre code {
+  padding: 0;
+  background: transparent;
+}
+.md-prose blockquote {
+  margin: 0 0 10px;
+  padding: 3px 12px;
+  border-left: 2px solid var(--accent);
+  color: var(--muted);
+}
+.md-prose hr {
+  border: 0;
+  border-top: 1px solid var(--hair);
+  margin: 14px 0;
+}
+.md-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+.md-prose :is(th, td) {
+  padding: 6px 8px;
+  border: 1px solid var(--hair);
+  text-align: left;
+}
+.md-prose th {
+  font-weight: 600;
   background: var(--surface);
 }
 

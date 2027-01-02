@@ -2,6 +2,7 @@ import type { Method } from "../methods/methods"
 import { DailyLayeredView } from "./DailyLayeredView"
 import { JournalMatrix } from "./JournalMatrix"
 import { JournalDayModal, JournalEntryModal } from "./JournalModals"
+import { PortfolioPlansView } from "./PortfolioPlansView"
 import { StockDetailView } from "./StockDetailView"
 import type { JournalStore } from "./useJournal"
 
@@ -43,6 +44,8 @@ export function JournalPage({
           sessionDate={journal.view.sessionDate}
           askAssistant={askAssistant}
         />
+      ) : journal.view.mode === "plans" ? (
+        <PortfolioPlansView journal={journal} askAssistant={askAssistant} />
       ) : (
         <JournalMatrix journal={journal} askAssistant={askAssistant} />
       )}

@@ -142,9 +142,7 @@ export function NewsPage({
                 time: formatNewsTime(news.batch.fetchedAt),
                 count: stories.length,
               })
-            : news.status.finnhubConfigured
-              ? t("news.finnhubReady")
-              : t("news.defaultSub")
+            : undefined
         }
         actions={
           <>

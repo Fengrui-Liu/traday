@@ -317,6 +317,16 @@ export function App({ setup }: { setup: Setup }) {
                   canRead={settings.prefs.useMethods}
                   settings={nav.settings}
                   notify={notify}
+                  journalEntries={journal.bundle.entries}
+                  onOpenEntry={(entry) => nav.journal(entry)}
+                  onOpenDay={(sessionDate) => {
+                    navigate("journal")
+                    journal.openDay(sessionDate)
+                  }}
+                  onOpenPlans={() => {
+                    navigate("journal")
+                    journal.openPlans()
+                  }}
                 />
               ) : page === "settings" ? (
                 <Suspense fallback={null}>
@@ -456,10 +466,11 @@ export function App({ setup }: { setup: Setup }) {
                 confirmPortfolioPlan={async (value, done) => {
                   const { key: _key, ...proposal } = value
                   const saved = await savePortfolioPlan(proposal)
+                  void journal.refreshPlansCount()
                   done(saved)
                   notify(t("modals.portfolioPlanSaved", { title: saved.title, rev: saved.revision }))
                 }}
-                methodKind={page === "methods" ? methods.kind : undefined}
+                methodKind={page === "methods" ? methods.tab : undefined}
                 startThread={startThread}
                 queuedPrompt={queuedPrompt}
                 consumeQueuedPrompt={consumeQueuedPrompt}

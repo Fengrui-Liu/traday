@@ -1,6 +1,12 @@
 import { describe, it, expect } from "vitest"
 import { tagsOf } from "../src/lib/tags"
-import { fresh, matchesMethod, reviewDraft, type Review } from "../src/features/methods/methods"
+import {
+  fresh,
+  matchesMethod,
+  reviewDraft,
+  tabForMethodKind,
+  type Review,
+} from "../src/features/methods/methods"
 import {
   createEmptyClause,
   METRICS_BY_SCOPE,
@@ -101,5 +107,12 @@ describe("研究方法", () => {
     expect(normalized).toHaveLength(2)
     expect(normalized[0].thresholdMax).toBeNull()
     expect(normalized[0].id).not.toBe(normalized[1].id)
+  })
+  it("将历史经验记录平滑映射到研究规则标签页", () => {
+    // Legacy experience records route cleanly into the Rules tab.
+    expect(tabForMethodKind("strategy")).toBe("strategy")
+    expect(tabForMethodKind("rule")).toBe("rule")
+    expect(tabForMethodKind("experience")).toBe("rule")
+    expect(tabForMethodKind("profile")).toBe("profile")
   })
 })
