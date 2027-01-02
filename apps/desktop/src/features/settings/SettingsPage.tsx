@@ -6,6 +6,7 @@ import { Checkbox, PageHeader, Select } from "../../components/Controls"
 import { AIRuntimePicker } from "./AIRuntimePicker"
 import type { BrokerSyncRequest } from "./brokerages"
 import { ConnectionsPanel } from "./Connections"
+import { LocalMcpSection } from "./LocalMcpSection"
 import { activeRuntimeId, runtimeCopy } from "./runtime"
 import { getNewsStatus, saveNewsFeeds } from "../../lib/ipc/news"
 import type { CustomFeed } from "../news/types"
@@ -429,6 +430,7 @@ export function SettingsPage({
                   footerSlot={
                     <>
                       <CustomRssSection onChanged={onKeysChanged} notify={notify} />
+                      <LocalMcpSection notify={notify} />
                       {(date || catalog.tools.some((tool) => tool.name === "reports")) && (
                         <details
                           className="settings-advanced-details"

@@ -1,6 +1,6 @@
 import type { Stance, JournalEntry, JournalHolding, JournalTicker, JournalDay, JournalBundle } from "./types"
 import { todayIso, stanceOrder, stanceLabel } from "./format"
-export type MatrixScope = "all" | "review" | "held" | "exited" | "abandoned"
+export type MatrixScope = "all" | "review" | "stale" | "held" | "exited" | "abandoned"
 
 export type MatrixFilters = {
   query: string
@@ -35,9 +35,11 @@ export type MatrixModel = {
   cells: Map<string, JournalEntry>
   daysByDate: Map<string, JournalDay>
   latestDueIds: Set<string>
+  latestStaleIds: Set<string>
   totalDates: number
   totalSymbols: number
   dueCount: number
+  staleCount: number
   heldCount: number
   abandonedCount: number
   exitedCount: number
@@ -52,6 +54,7 @@ export function buildMatrixModel(
   today = bundle.asOfDate || todayIso(),
 ): MatrixModel {
   const dueIdSet = new Set(bundle.reviewDueIds ?? [])
+  const staleEntriesMap = bundle.staleEntries ?? {}
   const q = filters.query.trim().toLowerCase()
   const holdingsList = bundle.holdings ?? []
   const holdingMap = new Map<string, JournalHolding>(holdingsList.map((h) => [h.symbol, h]))
@@ -62,7 +65,7 @@ export function buildMatrixModel(
 
   const entriesBySymbol = new Map<string, JournalEntry[]>()
   const allDatesSet = new Set<string>()
-  const everHeldSymbols = new Set<string>()
+  const everHeldSymbols = new Set<string>(bundle.everHeldSymbols ?? [])
   for (const entry of bundle.entries) {
     allDatesSet.add(entry.sessionDate)
     if (entry.stance === "holding" || entry.previousStance === "holding") {
@@ -92,7 +95,9 @@ export function buildMatrixModel(
 
   const latestBySymbol = new Map<string, JournalEntry>()
   const latestDueIds = new Set<string>()
+  const latestStaleIds = new Set<string>()
   let dueCount = 0
+  let staleCount = 0
   const abandonedSymbols = new Set<string>()
   const exitedSymbols = new Set<string>()
   for (const [sym, list] of entriesBySymbol) {
@@ -103,6 +108,10 @@ export function buildMatrixModel(
       if (dueIdSet.has(latest.id)) {
         dueCount += 1
         latestDueIds.add(latest.id)
+      }
+      if (staleEntriesMap[latest.id]) {
+        staleCount += 1
+        latestStaleIds.add(latest.id)
       }
       if (latest.stance === "abandoned") abandonedSymbols.add(sym)
       if (everHeldSymbols.has(sym) && !holdingMap.has(sym) && latest.stance !== "holding") {
@@ -124,6 +133,7 @@ export function buildMatrixModel(
     if (filters.fromDate && e.sessionDate < filters.fromDate) return false
     if (filters.toDate && e.sessionDate > filters.toDate) return false
     if (filters.scope === "review" && !latestDueIds.has(e.id)) return false
+    if (filters.scope === "stale" && !latestStaleIds.has(e.id)) return false
     if (!symbolPassesScope(e.symbol)) return false
     if (!q) return true
     const ticker = tickerMap.get(e.symbol)
@@ -161,11 +171,11 @@ export function buildMatrixModel(
     for (const sym of tickerMap.keys()) {
       activeSymbols.add(sym)
     }
-  } else if (hasScopeFilter && !q && filters.scope !== "review") {
+  } else if (hasScopeFilter && !q && filters.scope !== "review" && filters.scope !== "stale") {
     for (const sym of tickerMap.keys()) {
       if (symbolPassesScope(sym)) activeSymbols.add(sym)
     }
-  } else if (q && filters.scope !== "review") {
+  } else if (q && filters.scope !== "review" && filters.scope !== "stale") {
     for (const [sym, t] of tickerMap) {
       if (!symbolPassesScope(sym)) continue
       if ((sym + " " + t.companyName + " " + t.nextCatalyst).toLowerCase().includes(q)) {
@@ -216,9 +226,11 @@ export function buildMatrixModel(
     cells,
     daysByDate,
     latestDueIds,
+    latestStaleIds,
     totalDates: allDatesSet.size,
     totalSymbols: tickerMap.size,
     dueCount,
+    staleCount,
     heldCount,
     abandonedCount: abandonedSymbols.size,
     exitedCount: exitedSymbols.size,

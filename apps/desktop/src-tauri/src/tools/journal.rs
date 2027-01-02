@@ -4,9 +4,10 @@ use super::{ConnectionSource, SourceTool, ToolSpec, SHARED};
 use crate::{
     calendar::{us_eastern_today, HorizonUnit},
     journal::{
-        enrich_bundle, primary_comparability_key, ConditionEvalStatus, Conviction,
+        enrich_bundle_with_methods, primary_comparability_key, ConditionEvalStatus, Conviction,
         JournalDayProposal, JournalEntry, JournalHolding, JournalProposal, JournalTicker,
-        RealizationStatus, RealizationTier, ResearchDirection, ReviewVerdict, Stance,
+        RealizationStatus, RealizationTier, ResearchDirection, ReviewVerdict, StalenessReason,
+        Stance,
     },
     links::{EntityKind, EntityLinkQuery, LinkRelation},
 };
@@ -102,6 +103,7 @@ struct JournalEntryRow<'a> {
     expired_conditions: usize,
     review_date: &'a str,
     review_verdict: Option<ReviewVerdict>,
+    stale_reasons: Vec<StalenessReason>,
     summary: &'a str,
     invalidation: &'a str,
     updated_at: &'a str,
@@ -149,7 +151,7 @@ pub(crate) fn source() -> ConnectionSource {
                         "holding_pnl_pct", "realization_status", "realized_price",
                         "realized_return_pct", "nearest_tier", "claims_count",
                         "triggered_conditions", "expired_conditions", "review_date",
-                        "review_verdict", "summary", "invalidation", "updated_at"
+                        "review_verdict", "stale_reasons", "summary", "invalidation", "updated_at"
                     ],
                     "rows": [{
                         "id": "string", "revision": "integer", "symbol": "string", "company_name": "string",
@@ -166,7 +168,7 @@ pub(crate) fn source() -> ConnectionSource {
                         "realized_return_pct": "number | null", "nearest_tier": "string | null",
                         "claims_count": "integer", "triggered_conditions": "integer",
                         "expired_conditions": "integer", "review_date": "string",
-                        "review_verdict": "string | null", "summary": "string",
+                        "review_verdict": "string | null", "stale_reasons": ["string"], "summary": "string",
                         "invalidation": "string", "updated_at": "string"
                     }],
                     "truncated": false
@@ -181,7 +183,12 @@ pub(crate) fn source() -> ConnectionSource {
                                 "truncated": false
                             }));
                         };
-                        let bundle = enrich_bundle(store.journal_bundle()?, &ctx.sources.warehouse);
+                        let methods = store.methods(None).unwrap_or_default();
+                        let bundle = enrich_bundle_with_methods(
+                            store.journal_bundle()?,
+                            &ctx.sources.warehouse,
+                            &methods,
+                        );
                         let today = bundle.as_of_date.clone();
                         let due_ids: BTreeSet<&str> =
                             bundle.review_due_ids.iter().map(String::as_str).collect();
@@ -341,6 +348,11 @@ pub(crate) fn source() -> ConnectionSource {
                                         .unwrap_or(0),
                                     review_date: &e.review_date,
                                     review_verdict: e.review_verdict,
+                                    stale_reasons: bundle
+                                        .stale_entries
+                                        .get(&e.id)
+                                        .map(|s| s.reasons.clone())
+                                        .unwrap_or_default(),
                                     summary: &e.summary,
                                     invalidation: &e.invalidation,
                                     updated_at: &e.updated_at,

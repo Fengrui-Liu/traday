@@ -20,6 +20,7 @@ import {
 } from "lucide-react"
 import { LoadingPanel } from "../../components/Controls"
 import { MarkdownText } from "../../components/MarkdownText"
+import { MetricTerm } from "../../components/MetricTerm"
 import { getResolvedLocale } from "../../lib/i18n"
 import { openExternalUrl } from "../../lib/ipc"
 import { listMethods } from "../../lib/ipc/methods"
@@ -39,12 +40,14 @@ import {
   pinnedMethodKey,
   previousEntryFor,
   resolveLinkedMethod,
+  targetDeltasForEntry,
   type JournalEntry,
   type LinkRelation,
   type ReviewVerdict,
 } from "./index"
 import { JournalClaimsSection } from "./JournalClaimsSection"
 import { PriceTargetChart } from "./PriceTargetChart"
+import { formatStalenessReasonLabel } from "./ResearchRunModal"
 import type { JournalStore } from "./useJournal"
 
 type DetailTab = "summary" | "history" | "methods"
@@ -76,7 +79,8 @@ export function StockDetailView({
 
   const ticker = journal.bundle.tickers.find((t) => t.symbol === entry.symbol)
   const holding = (journal.bundle.holdings ?? []).find((h) => h.symbol === entry.symbol)
-  const hasSyncedPortfolio = (journal.bundle.holdings ?? []).length > 0
+  const historicalHolding = journal.bundle.historicalHoldings?.[entry.id]
+  const hasSyncedPortfolio = (journal.bundle.holdings ?? []).length > 0 || Boolean(historicalHolding)
   const realization = journal.bundle.realizations?.[entry.id]
   const quote = journal.quotes[entry.symbol] ?? null
   const livePrice = quote?.close ?? null
@@ -92,6 +96,10 @@ export function StockDetailView({
   const prevSession = useMemo(
     () => previousEntryFor(journal.bundle.entries, entry),
     [journal.bundle.entries, entry],
+  )
+  const targetDeltas = useMemo(
+    () => targetDeltasForEntry(entry, prevSession, journal.bundle.realizations),
+    [entry, prevSession, journal.bundle.realizations],
   )
 
   const symbolHistory = useMemo(
@@ -330,6 +338,7 @@ export function StockDetailView({
       : null
   const isLatestForSymbol = entry.sessionDate === latestDateForSymbol
   const pendingReview = journal.matrix.latestDueIds.has(entry.id)
+  const staleInfo = journal.bundle.staleEntries?.[entry.id]
   const dateLocale = getResolvedLocale() === "en" ? "en-US" : "zh-CN"
 
   return (
@@ -493,6 +502,14 @@ export function StockDetailView({
           <div className="wp-actions">
             <Button
               size="small"
+              variant="tertiary"
+              iconLeft={<History size={13} />}
+              onClick={() => journal.openTimeline(entry.symbol)}
+            >
+              {t("journal.timeline.openShort")}
+            </Button>
+            <Button
+              size="small"
               variant="secondary"
               iconLeft={<Pencil size={13} />}
               onClick={() => journal.setEntryEditor({ value: { ...entry }, isNew: false })}
@@ -508,6 +525,18 @@ export function StockDetailView({
 
       {/* Scrollable Detail Content ordered by Apple HIG visual hierarchy */}
       <div className="jd-scroll">
+        {staleInfo && tab === "summary" && (
+          <div className="jd-stale-banner" role="status">
+            <strong>{t("journal.stale.detailHeading")}</strong>
+            <div className="jd-stale-reasons">
+              {staleInfo.reasons.map((r) => (
+                <span key={r} className="jm-pill is-bronze">
+                  {formatStalenessReasonLabel(r, staleInfo, (k, o) => String(t(k as never, o as never)))}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
         {tab === "summary" && (
           <>
             {/* Group 1 (Hero): Promoted Flat 2D Target Trajectory & 3-Tier Range */}
@@ -516,7 +545,8 @@ export function StockDetailView({
                 <div className="jd-review-title">
                   <h2>{t("journal.detail.reviewCardHeading")}</h2>
                   <span className="secondary">
-                    PE {formatRatio(ticker?.pe)} · Fwd PE {formatRatio(ticker?.forwardPe)}
+                    <MetricTerm term="pe">PE</MetricTerm> {formatRatio(ticker?.pe)} ·{" "}
+                    <MetricTerm term="forwardPe">Fwd PE</MetricTerm> {formatRatio(ticker?.forwardPe)}
                     {symbolHistory.length >= 2 &&
                       ` · ${t("journal.detail.sessionsCount", { count: symbolHistory.length })}`}
                   </span>
@@ -543,6 +573,7 @@ export function StockDetailView({
                 history={symbolHistory}
                 livePrice={livePrice}
                 liveDate={liveAsOf}
+                deltas={targetDeltas}
                 onSelectEntry={journal.openDetail}
               />
 
@@ -614,27 +645,84 @@ export function StockDetailView({
                   </div>
 
                   <div className="jd-real-col">
-                    <span className="jd-real-k">{t("journal.detail.realizationPosition")}</span>
+                    <span className="jd-real-k">
+                      {historicalHolding
+                        ? t("journal.detail.realizationPositionHistorical")
+                        : t("journal.detail.realizationPosition")}
+                    </span>
                     <span className="jd-real-v">
-                      {holding
-                        ? journal.hideWeight
-                          ? t("journal.detail.positionSyncedHidden", {
-                              broker: brokerDisplayName(holding.broker),
-                              date: holding.asOf,
-                            })
-                          : t("journal.detail.positionSynced", {
-                              qty: formatPortfolioQty(holding.quantity),
-                              weight:
-                                holding.weightPct !== null && holding.weightPct !== undefined
-                                  ? `${holding.weightPct.toFixed(1)}%`
-                                  : "—",
-                              pnl: formatSignedPct(holding.unrealizedPnlPct, 1),
-                              broker: brokerDisplayName(holding.broker),
-                              date: holding.asOf,
-                            })
-                        : hasSyncedPortfolio
-                          ? t("journal.detail.positionZero")
-                          : t("journal.detail.positionUnsynced")}
+                      {historicalHolding ? (
+                        <>
+                          {historicalHolding.status === "held"
+                            ? journal.hideWeight
+                              ? t("journal.detail.positionHistHeldHidden", {
+                                  broker: brokerDisplayName(historicalHolding.broker),
+                                  date: historicalHolding.asOf,
+                                })
+                              : t("journal.detail.positionHistHeld", {
+                                  qty: formatPortfolioQty(historicalHolding.quantity ?? 0),
+                                  weight:
+                                    historicalHolding.weightPct !== null &&
+                                    historicalHolding.weightPct !== undefined
+                                      ? `${historicalHolding.weightPct.toFixed(1)}%`
+                                      : "—",
+                                  pnl: formatSignedPct(historicalHolding.unrealizedPnlPct, 1),
+                                  broker: brokerDisplayName(historicalHolding.broker),
+                                  date: historicalHolding.asOf,
+                                })
+                            : historicalHolding.status === "cleared"
+                              ? t("journal.detail.positionHistCleared", {
+                                  broker: brokerDisplayName(historicalHolding.broker),
+                                  date: historicalHolding.asOf,
+                                })
+                              : t("journal.detail.positionHistNotHeld", {
+                                  broker: brokerDisplayName(historicalHolding.broker),
+                                  date: historicalHolding.asOf,
+                                })}
+                          {holding &&
+                            (historicalHolding.status !== "held" ||
+                              holding.asOf !== historicalHolding.asOf) && (
+                              <span className="jd-real-sub">
+                                {" · "}
+                                {journal.hideWeight
+                                  ? t("journal.detail.positionNowHeldHidden", { date: holding.asOf })
+                                  : t("journal.detail.positionNowHeld", {
+                                      qty: formatPortfolioQty(holding.quantity),
+                                      weight:
+                                        holding.weightPct !== null && holding.weightPct !== undefined
+                                          ? `${holding.weightPct.toFixed(1)}%`
+                                          : "—",
+                                      date: holding.asOf,
+                                    })}
+                              </span>
+                            )}
+                          {!holding && historicalHolding.status === "held" && (
+                            <span className="jd-real-sub"> · {t("journal.detail.positionNowCleared")}</span>
+                          )}
+                        </>
+                      ) : holding ? (
+                        journal.hideWeight ? (
+                          t("journal.detail.positionSyncedHidden", {
+                            broker: brokerDisplayName(holding.broker),
+                            date: holding.asOf,
+                          })
+                        ) : (
+                          t("journal.detail.positionSynced", {
+                            qty: formatPortfolioQty(holding.quantity),
+                            weight:
+                              holding.weightPct !== null && holding.weightPct !== undefined
+                                ? `${holding.weightPct.toFixed(1)}%`
+                                : "—",
+                            pnl: formatSignedPct(holding.unrealizedPnlPct, 1),
+                            broker: brokerDisplayName(holding.broker),
+                            date: holding.asOf,
+                          })
+                        )
+                      ) : hasSyncedPortfolio ? (
+                        t("journal.detail.positionZero")
+                      ) : (
+                        t("journal.detail.positionUnsynced")
+                      )}
                     </span>
                   </div>
                 </div>

@@ -13,12 +13,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   buildMatrixModel,
   DEFAULT_MATRIX_FILTERS,
+  loadLocalComparisonPrefs,
+  saveLocalComparisonPrefs,
   type CreateEntityLinkInput,
   type JournalBundle,
   type JournalDay,
   type JournalEntry,
   type JournalFocus,
   type JournalQuote,
+  type LocalComparisonPrefs,
   type MatrixFilters,
 } from "./index"
 
@@ -27,6 +30,7 @@ export type JournalViewState =
   | { mode: "detail"; symbol: string; sessionDate: string; entryId: string }
   | { mode: "day"; sessionDate: string }
   | { mode: "plans" }
+  | { mode: "timeline"; symbol: string }
 
 export type JournalEntryEditorState = {
   value: JournalEntry
@@ -48,7 +52,10 @@ export function useJournal(epoch: number, active = true) {
     days: [],
     tickers: [],
     holdings: [],
+    historicalHoldings: {},
+    everHeldSymbols: [],
     realizations: {},
+    staleEntries: {},
     reviewDueIds: [],
     links: [],
   })
@@ -59,6 +66,19 @@ export function useJournal(epoch: number, active = true) {
   const [view, setView] = useState<JournalViewState>({ mode: "matrix" })
   const [selectedCell, setSelectedCell] = useState<{ symbol: string; sessionDate: string } | null>(null)
   const [hideWeight, setHideWeight] = useState(false)
+  const [comparisonPrefs, setComparisonPrefsState] = useState<LocalComparisonPrefs>(() =>
+    loadLocalComparisonPrefs(),
+  )
+  const setComparisonPrefs = useCallback(
+    (next: LocalComparisonPrefs | ((prev: LocalComparisonPrefs) => LocalComparisonPrefs)) => {
+      setComparisonPrefsState((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next
+        saveLocalComparisonPrefs(resolved)
+        return resolved
+      })
+    },
+    [],
+  )
   const [filters, setFilters] = useState<MatrixFilters>(DEFAULT_MATRIX_FILTERS)
   const [entryEditor, setEntryEditor] = useState<JournalEntryEditorState | null>(null)
   const [dayEditor, setDayEditor] = useState<JournalDayEditorState | null>(null)
@@ -175,6 +195,9 @@ export function useJournal(epoch: number, active = true) {
     if (view.mode === "plans") {
       return { view: "plans" }
     }
+    if (view.mode === "timeline") {
+      return { view: "timeline", symbol: view.symbol }
+    }
     if (selectedCell) {
       const cell = bundle.entries.find(
         (e) => e.symbol === selectedCell.symbol && e.sessionDate === selectedCell.sessionDate,
@@ -275,6 +298,10 @@ export function useJournal(epoch: number, active = true) {
     setView({ mode: "plans" })
   }
 
+  function openTimeline(symbol: string) {
+    setView({ mode: "timeline", symbol })
+  }
+
   function backToMatrix() {
     setView({ mode: "matrix" })
   }
@@ -296,6 +323,8 @@ export function useJournal(epoch: number, active = true) {
     setSelectedCell,
     hideWeight,
     setHideWeight,
+    comparisonPrefs,
+    setComparisonPrefs,
     filters,
     setFilters,
     entryEditor,
@@ -311,6 +340,7 @@ export function useJournal(epoch: number, active = true) {
     openDetail,
     openDay,
     openPlans,
+    openTimeline,
     backToMatrix,
   }
 }

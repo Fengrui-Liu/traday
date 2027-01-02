@@ -110,10 +110,12 @@ fn host_policy(host: &str) -> HostPolicy {
                 interval_ms: 250,
             }
         }
-        "fred.stlouisfed.org" => HostPolicy {
-            concurrency: 3,
-            interval_ms: 350,
-        },
+        "fred.stlouisfed.org" | "www.frbsf.org" | "api.bls.gov" | "production.dataviz.cnn.io" => {
+            HostPolicy {
+                concurrency: 2,
+                interval_ms: 400,
+            }
+        }
         "stooq.com" => HostPolicy {
             concurrency: 3,
             interval_ms: 400,

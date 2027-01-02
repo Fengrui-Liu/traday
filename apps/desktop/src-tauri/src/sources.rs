@@ -1,6 +1,7 @@
 mod feed;
 pub(crate) mod finnhub;
 pub(crate) mod fred;
+pub(crate) mod macro_extra;
 mod mcp;
 mod prices;
 pub(crate) mod sec;
@@ -102,6 +103,7 @@ impl Config {
             crate::tools::journal::source(),
             crate::tools::macro_data::fred_source(),
             crate::tools::macro_data::treasury_source(),
+            crate::tools::macro_data::macro_pulse_source(),
             crate::tools::macro_data::finnhub_source(),
             stooq::source(if !yahoo_enabled && stooq_enabled {
                 crate::tools::market::price_tools()
@@ -412,6 +414,10 @@ impl Sources {
         })
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.session.lock().unwrap().epoch
+    }
+
     pub fn authorize_mcp(
         &self,
         db: &crate::store::Store,
@@ -492,6 +498,7 @@ impl Sources {
                         | "sec"
                         | "fred"
                         | "treasury"
+                        | "macro_pulse"
                         | "finnhub"
                         | "stooq"
                         | "financials"
@@ -602,12 +609,15 @@ impl Sources {
         }
         if !s.config.disabled.contains("portfolio") {
             tables.insert("portfolio_holdings".into(), "持仓组合".into());
+            tables.insert("portfolio_holdings_history".into(), "持仓组合".into());
             tables.insert("portfolio_cash".into(), "持仓组合".into());
             tables.insert("portfolio_snapshots".into(), "持仓组合".into());
             tables.insert("portfolio_plans".into(), "持仓组合".into());
         }
         if !s.config.disabled.contains("fred") {
             tables.insert("macro_series".into(), "FRED".into());
+        } else if !s.config.disabled.contains("macro_pulse") {
+            tables.insert("macro_series".into(), "Macro Pulse".into());
         }
         if !s.config.disabled.contains("treasury") {
             tables.insert("treasury_data".into(), "US Treasury".into());

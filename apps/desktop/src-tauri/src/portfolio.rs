@@ -38,6 +38,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Public columns exposed by `portfolio_holdings_history` view (excludes `batch_id`).
+pub(crate) const PUBLIC_HOLDING_HISTORY_COLUMNS: &[&str] = &[
+    "account_key",
+    "as_of",
+    "position_key",
+    "broker",
+    "account_id",
+    "symbol",
+    "asset_class",
+    "market",
+    "currency",
+    "quantity",
+    "market_value",
+    "weight_pct",
+    "unrealized_pnl",
+    "unrealized_pnl_pct",
+    "observed_at",
+];
+
 /// Public columns exposed by `portfolio_plans` view.
 pub(crate) const PUBLIC_PLAN_COLUMNS: &[&str] = &[
     "id",
@@ -408,12 +427,36 @@ struct StoredCash {
     observed_at: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredHoldingHistory {
+    account_key: String,
+    as_of: String,
+    position_key: String,
+    broker: String,
+    account_id: String,
+    symbol: String,
+    asset_class: String,
+    market: String,
+    currency: String,
+    quantity: f64,
+    market_value: Option<f64>,
+    weight_pct: Option<f64>,
+    unrealized_pnl: Option<f64>,
+    unrealized_pnl_pct: Option<f64>,
+    batch_id: String,
+    observed_at: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct PortfolioBatchSnapshot {
     written_as_of: String,
     prior_snapshot: Option<StoredSnapshot>,
     prior_holdings: Vec<StoredHolding>,
     prior_cash: Vec<StoredCash>,
+    #[serde(default)]
+    prior_day_history: Vec<StoredHoldingHistory>,
+    #[serde(default)]
+    prior_day_captured: Option<(String, String)>,
 }
 
 pub(crate) async fn load_risk_closes(
@@ -443,6 +486,268 @@ pub(crate) fn journal_holdings_summary(
     warehouse: &Warehouse,
 ) -> Result<Vec<crate::journal::JournalHolding>> {
     holdings_summary(warehouse, None, None)
+}
+
+/// Resolves point-in-time historical holding state (`held` / `cleared` / `not_held`) at each
+/// journal entry's `session_date` strictly from captured dates in `_portfolio_holdings_history_days`
+/// joined with `_portfolio_snapshots` and `_portfolio_holdings_history`, plus all non-option symbols
+/// ever held in synced history. Multi-account weights are normalized using compatible-currency NAVs
+/// rather than summing per-account percentages.
+pub(crate) fn journal_historical_holdings(
+    warehouse: &Warehouse,
+    entries: &[crate::journal::JournalEntry],
+) -> Result<(
+    BTreeMap<String, crate::journal::HistoricalHolding>,
+    Vec<String>,
+)> {
+    warehouse.with(|db| {
+        struct CapturedSnap {
+            as_of: String,
+            base_currency: String,
+            net_liquidation: Option<f64>,
+        }
+        let mut snap_stmt = db.prepare(
+            "SELECT s.account_key, s.as_of, s.base_currency, s.net_liquidation
+             FROM _portfolio_snapshots s
+             INNER JOIN _portfolio_holdings_history_days d
+               ON d.account_key = s.account_key AND d.as_of = s.as_of
+             ORDER BY s.as_of ASC",
+        )?;
+        let mut snaps_by_acct: BTreeMap<String, Vec<CapturedSnap>> = BTreeMap::new();
+        for row in snap_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                CapturedSnap {
+                    as_of: r.get(1)?,
+                    base_currency: r.get(2)?,
+                    net_liquidation: r.get(3)?,
+                },
+            ))
+        })? {
+            let (acct, snap) = row?;
+            snaps_by_acct.entry(acct).or_default().push(snap);
+        }
+        if snaps_by_acct.is_empty() {
+            return Ok((BTreeMap::new(), Vec::new()));
+        }
+
+        struct HistHoldingItem {
+            broker: String,
+            currency: String,
+            quantity: f64,
+            market_value: Option<f64>,
+            weight_pct: Option<f64>,
+            unrealized_pnl: Option<f64>,
+            unrealized_pnl_pct: Option<f64>,
+        }
+        let mut hist_stmt = db.prepare(
+            "SELECT h.account_key, h.as_of, h.broker, h.symbol, h.currency,
+                    h.quantity, h.market_value, h.weight_pct, h.unrealized_pnl, h.unrealized_pnl_pct
+             FROM _portfolio_holdings_history h
+             INNER JOIN _portfolio_holdings_history_days d
+               ON d.account_key = h.account_key AND d.as_of = h.as_of
+             WHERE h.asset_class != 'option' AND ABS(h.quantity) > ?1
+             ORDER BY h.as_of ASC",
+        )?;
+        let mut ever_held: BTreeSet<String> = BTreeSet::new();
+        let mut by_acct_date_sym: BTreeMap<(String, String, String), Vec<HistHoldingItem>> =
+            BTreeMap::new();
+        let mut first_held_date: BTreeMap<String, String> = BTreeMap::new();
+
+        for row in hist_stmt.query_map([QTY_EPSILON], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(3)?,
+                HistHoldingItem {
+                    broker: r.get(2)?,
+                    currency: r.get(4)?,
+                    quantity: r.get(5)?,
+                    market_value: r.get(6)?,
+                    weight_pct: r.get(7)?,
+                    unrealized_pnl: r.get(8)?,
+                    unrealized_pnl_pct: r.get(9)?,
+                },
+            ))
+        })? {
+            let (acct, as_of, sym, item) = row?;
+            let canonical = crate::sources::Sources::canonical_symbol(&sym);
+            if canonical.is_empty() {
+                continue;
+            }
+            ever_held.insert(canonical.clone());
+            first_held_date
+                .entry(canonical.clone())
+                .and_modify(|d| {
+                    if as_of < *d {
+                        *d = as_of.clone();
+                    }
+                })
+                .or_insert_with(|| as_of.clone());
+            by_acct_date_sym
+                .entry((acct, as_of, canonical))
+                .or_default()
+                .push(item);
+        }
+
+        let mut out = BTreeMap::new();
+        for entry in entries {
+            let sym = crate::sources::Sources::canonical_symbol(&entry.symbol);
+            let mut active_snaps: Vec<(&str, &CapturedSnap)> = Vec::new();
+            for (acct, snaps) in &snaps_by_acct {
+                if let Some(snap) = snaps
+                    .iter()
+                    .rfind(|s| s.as_of.as_str() <= entry.session_date.as_str())
+                {
+                    active_snaps.push((acct.as_str(), snap));
+                }
+            }
+            if active_snaps.is_empty() {
+                continue;
+            }
+
+            let as_of = active_snaps
+                .iter()
+                .map(|(_, s)| s.as_of.as_str())
+                .max()
+                .unwrap_or("")
+                .to_owned();
+
+            let single_currency_total_nav: Option<(&str, f64)> = active_snaps
+                .first()
+                .filter(|(_, first)| {
+                    !first.base_currency.is_empty()
+                        && active_snaps.iter().all(|(_, s)| {
+                            s.base_currency == first.base_currency
+                                && s.net_liquidation.is_some_and(|v| v > 0.0)
+                        })
+                })
+                .map(|(_, first)| {
+                    (
+                        first.base_currency.as_str(),
+                        active_snaps
+                            .iter()
+                            .filter_map(|(_, s)| s.net_liquidation)
+                            .sum(),
+                    )
+                });
+
+            let mut matched_rows: Vec<&HistHoldingItem> = Vec::new();
+            for (acct, snap) in &active_snaps {
+                if let Some(items) =
+                    by_acct_date_sym.get(&((*acct).to_owned(), snap.as_of.clone(), sym.clone()))
+                {
+                    matched_rows.extend(items.iter());
+                }
+            }
+
+            if !matched_rows.is_empty() {
+                let brokers: BTreeSet<&str> =
+                    matched_rows.iter().map(|r| r.broker.as_str()).collect();
+                let total_qty: f64 = matched_rows.iter().map(|r| r.quantity).sum();
+                let first_cur = matched_rows[0].currency.as_str();
+                let same_cur = matched_rows.iter().all(|r| r.currency == first_cur);
+
+                let nav_weight = |cur: &str, mv: Option<f64>| -> Option<f64> {
+                    match (single_currency_total_nav, mv) {
+                        (Some((nav_cur, total_nav)), Some(m))
+                            if nav_cur == cur && total_nav > 0.0 =>
+                        {
+                            Some(round2((m / total_nav) * 100.0))
+                        }
+                        _ => None,
+                    }
+                };
+
+                let total_mv = if same_cur && matched_rows.iter().all(|r| r.market_value.is_some())
+                {
+                    Some(matched_rows.iter().filter_map(|r| r.market_value).sum())
+                } else {
+                    None
+                };
+
+                let weight_pct = if active_snaps.len() == 1 {
+                    if matched_rows.len() == 1 {
+                        matched_rows[0]
+                            .weight_pct
+                            .or_else(|| nav_weight(first_cur, matched_rows[0].market_value))
+                    } else if let Some(w) = nav_weight(first_cur, total_mv) {
+                        Some(w)
+                    } else if matched_rows.iter().all(|r| r.weight_pct.is_some()) {
+                        Some(round2(
+                            matched_rows.iter().filter_map(|r| r.weight_pct).sum(),
+                        ))
+                    } else {
+                        None
+                    }
+                } else if same_cur {
+                    nav_weight(first_cur, total_mv)
+                } else {
+                    None
+                };
+
+                let unrealized_pnl_pct = if matched_rows.len() == 1 {
+                    matched_rows[0].unrealized_pnl_pct
+                } else if same_cur
+                    && matched_rows
+                        .iter()
+                        .all(|r| r.market_value.is_some() && r.unrealized_pnl.is_some())
+                {
+                    let mv: f64 = matched_rows.iter().filter_map(|r| r.market_value).sum();
+                    let pnl: f64 = matched_rows.iter().filter_map(|r| r.unrealized_pnl).sum();
+                    let cost_basis = mv - pnl;
+                    if cost_basis.abs() > 1e-6 {
+                        Some(round2((pnl / cost_basis.abs()) * 100.0))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                out.insert(
+                    entry.id.clone(),
+                    crate::journal::HistoricalHolding {
+                        status: crate::journal::HistoricalHoldingStatus::Held,
+                        as_of,
+                        broker: brokers.into_iter().collect::<Vec<_>>().join("+"),
+                        quantity: Some(round4(total_qty)),
+                        weight_pct,
+                        unrealized_pnl_pct,
+                    },
+                );
+            } else if first_held_date
+                .get(&sym)
+                .is_some_and(|first| first.as_str() < as_of.as_str())
+            {
+                out.insert(
+                    entry.id.clone(),
+                    crate::journal::HistoricalHolding {
+                        status: crate::journal::HistoricalHoldingStatus::Cleared,
+                        as_of,
+                        broker: String::new(),
+                        quantity: None,
+                        weight_pct: None,
+                        unrealized_pnl_pct: None,
+                    },
+                );
+            } else {
+                out.insert(
+                    entry.id.clone(),
+                    crate::journal::HistoricalHolding {
+                        status: crate::journal::HistoricalHoldingStatus::NotHeld,
+                        as_of,
+                        broker: String::new(),
+                        quantity: None,
+                        weight_pct: None,
+                        unrealized_pnl_pct: None,
+                    },
+                );
+            }
+        }
+
+        Ok((out, ever_held.into_iter().collect()))
+    })
 }
 
 fn holdings_summary(
@@ -1058,8 +1363,18 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
             let prior_holdings = read_account_holdings(&tx, &account_key)?;
             let prior_cash = read_account_cash(&tx, &account_key)?;
             let prior_same_day = read_snapshot(&tx, &account_key, &as_of)?;
+            let prior_day_history = read_day_holdings_history(&tx, &account_key, &as_of)?;
+            let prior_day_captured = read_day_history_captured(&tx, &account_key, &as_of)?;
 
             replace_account_state(&tx, &account_key, &prepared_holdings, &prepared_cash)?;
+            replace_day_holdings_history(
+                &tx,
+                &account_key,
+                &as_of,
+                &prepared_holdings,
+                &batch_id,
+                &observed_at,
+            )?;
             upsert_snapshot(&tx, &snapshot_row)?;
 
             let summary = format!(
@@ -1071,6 +1386,8 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
                 prior_snapshot: prior_same_day,
                 prior_holdings: prior_holdings.clone(),
                 prior_cash,
+                prior_day_history,
+                prior_day_captured,
             })
             .unwrap_or_else(|_| "{}".into());
             tx.execute(
@@ -1277,6 +1594,13 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
             &account_key,
             &rollback.prior_holdings,
             &rollback.prior_cash,
+        )?;
+        restore_day_holdings_history(
+            &tx,
+            &account_key,
+            &rollback.written_as_of,
+            &rollback.prior_day_history,
+            rollback.prior_day_captured.as_ref(),
         )?;
 
         tx.execute(
@@ -1620,6 +1944,166 @@ fn replace_account_state(
     )?;
     for c in cash {
         insert_cash(tx, c)?;
+    }
+    Ok(())
+}
+
+fn read_day_holdings_history(
+    c: &rusqlite::Connection,
+    account_key: &str,
+    as_of: &str,
+) -> rusqlite::Result<Vec<StoredHoldingHistory>> {
+    let mut stmt = c.prepare(
+        "SELECT account_key, as_of, position_key, broker, account_id, symbol,
+                asset_class, market, currency, quantity, market_value, weight_pct,
+                unrealized_pnl, unrealized_pnl_pct, batch_id, observed_at
+         FROM _portfolio_holdings_history
+         WHERE account_key=?1 AND as_of=?2",
+    )?;
+    let rows = stmt.query_map(params![account_key, as_of], |r| {
+        Ok(StoredHoldingHistory {
+            account_key: r.get(0)?,
+            as_of: r.get(1)?,
+            position_key: r.get(2)?,
+            broker: r.get(3)?,
+            account_id: r.get(4)?,
+            symbol: r.get(5)?,
+            asset_class: r.get(6)?,
+            market: r.get(7)?,
+            currency: r.get(8)?,
+            quantity: r.get(9)?,
+            market_value: r.get(10)?,
+            weight_pct: r.get(11)?,
+            unrealized_pnl: r.get(12)?,
+            unrealized_pnl_pct: r.get(13)?,
+            batch_id: r.get(14)?,
+            observed_at: r.get(15)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn insert_holding_history(
+    tx: &rusqlite::Connection,
+    h: &StoredHoldingHistory,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO _portfolio_holdings_history(
+            account_key, as_of, position_key, broker, account_id, symbol,
+            asset_class, market, currency, quantity, market_value, weight_pct,
+            unrealized_pnl, unrealized_pnl_pct, batch_id, observed_at
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            h.account_key,
+            h.as_of,
+            h.position_key,
+            h.broker,
+            h.account_id,
+            h.symbol,
+            h.asset_class,
+            h.market,
+            h.currency,
+            h.quantity,
+            h.market_value,
+            h.weight_pct,
+            h.unrealized_pnl,
+            h.unrealized_pnl_pct,
+            h.batch_id,
+            h.observed_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn read_day_history_captured(
+    tx: &rusqlite::Connection,
+    account_key: &str,
+    as_of: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    tx.query_row(
+        "SELECT batch_id, observed_at FROM _portfolio_holdings_history_days
+         WHERE account_key=?1 AND as_of=?2",
+        params![account_key, as_of],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+fn replace_day_holdings_history(
+    tx: &rusqlite::Connection,
+    account_key: &str,
+    as_of: &str,
+    holdings: &[StoredHolding],
+    batch_id: &str,
+    observed_at: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM _portfolio_holdings_history WHERE account_key=?1 AND as_of=?2",
+        params![account_key, as_of],
+    )?;
+    for h in holdings {
+        insert_holding_history(
+            tx,
+            &StoredHoldingHistory {
+                account_key: h.account_key.clone(),
+                as_of: as_of.to_owned(),
+                position_key: h.position_key.clone(),
+                broker: h.broker.clone(),
+                account_id: h.account_id.clone(),
+                symbol: h.symbol.clone(),
+                asset_class: h.asset_class.clone(),
+                market: h.market.clone(),
+                currency: h.currency.clone(),
+                quantity: h.quantity,
+                market_value: h.market_value,
+                weight_pct: h.weight_pct,
+                unrealized_pnl: h.unrealized_pnl,
+                unrealized_pnl_pct: h.unrealized_pnl_pct,
+                batch_id: h.batch_id.clone(),
+                observed_at: h.observed_at.clone(),
+            },
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO _portfolio_holdings_history_days(account_key, as_of, batch_id, observed_at)
+         VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(account_key, as_of) DO UPDATE SET
+           batch_id=excluded.batch_id, observed_at=excluded.observed_at",
+        params![account_key, as_of, batch_id, observed_at],
+    )?;
+    Ok(())
+}
+
+fn restore_day_holdings_history(
+    tx: &rusqlite::Connection,
+    account_key: &str,
+    as_of: &str,
+    prior: &[StoredHoldingHistory],
+    prior_captured: Option<&(String, String)>,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM _portfolio_holdings_history WHERE account_key=?1 AND as_of=?2",
+        params![account_key, as_of],
+    )?;
+    for h in prior {
+        insert_holding_history(tx, h)?;
+    }
+    match prior_captured {
+        Some((batch_id, observed_at)) => {
+            tx.execute(
+                "INSERT INTO _portfolio_holdings_history_days(account_key, as_of, batch_id, observed_at)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_key, as_of) DO UPDATE SET
+                   batch_id=excluded.batch_id, observed_at=excluded.observed_at",
+                params![account_key, as_of, batch_id, observed_at],
+            )?;
+        }
+        None => {
+            tx.execute(
+                "DELETE FROM _portfolio_holdings_history_days WHERE account_key=?1 AND as_of=?2",
+                params![account_key, as_of],
+            )?;
+        }
     }
     Ok(())
 }

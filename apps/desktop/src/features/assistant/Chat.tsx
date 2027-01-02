@@ -319,6 +319,8 @@ export function Chat(props: ChatProps) {
       "macro_series",
       "macro_snapshot",
       "treasury_data",
+      "macro_sentiment",
+      "macro_inflation_labor",
       "finnhub_metrics",
       "earnings_calendar",
       "analyst_ratings",

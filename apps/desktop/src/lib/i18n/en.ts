@@ -465,6 +465,8 @@ export const en: Record<keyof TranslationDict, string> = {
     "Official Federal Reserve macro series: Treasury yields and spreads, fed funds rate, CPI/PCE inflation, payrolls, unemployment, and liquidity.",
   "conn.treasury":
     "Official US Treasury Fiscal Data: average interest rates across US Treasury securities and the Treasury General Account (TGA) cash balance.",
+  "conn.macro_pulse":
+    "Keyless supplementary macro & sentiment: FRBSF Core PCE supply/demand inflation split, US BLS official CPI/labor/JOLTS, and CNN Fear & Greed Index.",
   "conn.finnhub":
     "Company valuation and profitability ratios (P/E, P/B, ROE), earnings calendar and estimates, analyst ratings, plus company and market news.",
   "conn.stooq":
@@ -1024,6 +1026,8 @@ export const en: Record<keyof TranslationDict, string> = {
   "chat.tool.macro_series": "FRED Macro Series",
   "chat.tool.macro_snapshot": "FRED Macro Snapshot",
   "chat.tool.treasury_data": "US Treasury Data",
+  "chat.tool.macro_sentiment": "CNN Fear & Greed Index",
+  "chat.tool.macro_inflation_labor": "FRBSF Supply/Demand PCE & BLS",
   "chat.tool.finnhub_metrics": "Finnhub Metrics",
   "chat.tool.earnings_calendar": "Earnings Calendar",
   "chat.tool.analyst_ratings": "Analyst Ratings",
@@ -1543,6 +1547,7 @@ export const en: Record<keyof TranslationDict, string> = {
   "journal.detail.realizationPrice": "Price Realization",
   "journal.detail.realizationPremise": "Premise Check",
   "journal.detail.realizationPosition": "Brokerage Fact",
+  "journal.detail.realizationPositionHistorical": "Session-Date Position Snapshot",
   "journal.detail.realizationPending": "Due {{date}} ({{days}}d left)",
   "journal.detail.realizationMatured": "{{date}} {{price}} ({{ret}}) · nearest {{tier}}",
   "journal.detail.realizationMaturedNoRet": "{{date}} {{price}} · nearest {{tier}}",
@@ -1555,6 +1560,13 @@ export const en: Record<keyof TranslationDict, string> = {
   "journal.detail.premisePending": "Awaiting review",
   "journal.detail.positionSynced": "{{qty}} sh · {{weight}} · P&L {{pnl}} ({{broker}} {{date}})",
   "journal.detail.positionSyncedHidden": "Held ({{broker}} {{date}} · weights hidden)",
+  "journal.detail.positionHistHeld": "Held {{qty}} sh · {{weight}} · P&L {{pnl}} ({{broker}} {{date}})",
+  "journal.detail.positionHistHeldHidden": "Held on session date ({{broker}} {{date}} · weights hidden)",
+  "journal.detail.positionHistCleared": "Cleared as of {{date}} ({{broker}})",
+  "journal.detail.positionHistNotHeld": "Not held as of {{date}} ({{broker}})",
+  "journal.detail.positionNowHeld": "Now {{qty}} sh · {{weight}} ({{date}})",
+  "journal.detail.positionNowHeldHidden": "Now held ({{date}})",
+  "journal.detail.positionNowCleared": "Now cleared",
   "journal.detail.positionZero": "Not held in synced accounts",
   "journal.detail.positionUnsynced": "No brokerage portfolio synced",
   "journal.detail.verdictNote": "Saves as v{{next}}, keeping prior versions",
@@ -1831,4 +1843,117 @@ export const en: Record<keyof TranslationDict, string> = {
   "news.modal.feedAdded": "Added custom subscription",
   "news.modal.deleteFeedAria": "Delete {{name}}",
   "news.macroTag": "Macro",
+
+  // Metric tooltips, timeline, local comparison, staleness, research run & local read-only MCP
+  "term.pe.label": "PE",
+  "term.pe.desc":
+    "Trailing P/E (TTM) = Price / trailing 12-month EPS, measuring valuation against reported earnings.",
+  "term.forwardPe.label": "Fwd PE",
+  "term.forwardPe.desc":
+    "Forward P/E = Price / consensus next-12-month EPS, reflecting forward earnings expectations.",
+  "term.ewma.label": "EWMA",
+  "term.ewma.desc":
+    "Exponentially Weighted Moving Average volatility (RiskMetrics λ=0.94), weighting recent shocks more heavily (annualized %).",
+  "term.rsi.label": "Wilder RSI",
+  "term.rsi.desc":
+    "Wilder-smoothed Relative Strength Index (0–100) measuring 14-session upside vs downside momentum.",
+  "term.adv.label": "ADV",
+  "term.adv.desc": "Average Daily Dollar Volume, used to gauge execution liquidity and market impact.",
+  "term.turnover.label": "1-Way Turnover",
+  "term.turnover.desc":
+    "One-way portfolio weight traded in a rebalance, measuring trading friction and churn.",
+  "term.comparability.label": "Comparability",
+  "term.comparability.desc":
+    "Targets and scenario bridges are only compared when entries share the exact same horizon and calendar unit (calendar vs US trading days).",
+  "journal.timeline.openTitle": "Open continuous timeline for {{symbol}}",
+  "journal.timeline.openShort": "Timeline",
+  "journal.timeline.sessionsTotal": "{{count}} research sessions",
+  "journal.timeline.addSession": "Add Session",
+  "journal.timeline.allSessions": "All Sessions",
+  "journal.timeline.changedOnly": "Changed Only",
+  "journal.timeline.shiftBadge": "View Shift",
+  "journal.timeline.chartHeading": "Price & Target Trajectory",
+  "journal.timeline.claimsCount": "{{count}} claims",
+  "journal.timeline.emptyTitle": "No timeline records for {{symbol}} yet",
+  "journal.timeline.emptyDesc":
+    "Add your first session note to track stance shifts, target deltas, and historical position snapshots here.",
+  "journal.comparison.modeAria": "Local comparison view formula",
+  "journal.comparison.mode.none": "Compare View: Off",
+  "journal.comparison.mode.expected_return": "Local Sort: Expected Return",
+  "journal.comparison.mode.downside_adjusted": "Local Sort: Downside-Adjusted",
+  "journal.comparison.penaltyAria": "Downside penalty weight",
+  "journal.comparison.scorePill": "View {{score}}",
+  "journal.comparison.scoreTooltip":
+    "Local read-only display calculation (EV {{ev}} / Downside {{down}}). Never saved to SQLite and not an AI rating or investment recommendation.",
+  "journal.comparison.disclaimer":
+    "Optional local read-only comparison formula (default off): adjusts display order only — never persisted or treated as an AI conclusion.",
+  "journal.comparison.deltaTooltip": "Target change vs prior same-comparability session: {{pct}}",
+  "journal.matrix.densityAria": "Toggle compact or detailed matrix density",
+  "journal.matrix.densityCompact": "Switch to compact density (hide sparklines & valuation rows)",
+  "journal.matrix.densityDetailed": "Switch to detailed density (show sparklines & valuation rows)",
+  "journal.stale.filterTab": "Inputs Changed",
+  "journal.stale.badge": "Changed",
+  "journal.stale.detailHeading": "Research inputs have changed since this session (consider re-reviewing):",
+  "journal.stale.reason.method_updated": "Method Updated",
+  "journal.stale.reason.new_filing": "New Filing",
+  "journal.stale.reason.new_filing_date": "Filing {{date}}",
+  "journal.stale.reason.price_move": "Large Price Move",
+  "journal.stale.reason.price_move_pct": "Price {{pct}}",
+  "journal.run.openBtn": "Research Run",
+  "journal.run.title": "Start Scoped Research Run (Affected Symbols Only)",
+  "journal.run.desc":
+    "Structure your session as Macro Regime → Isolated Per-Ticker Reviews → Portfolio Synthesis while skipping unaffected tickers.",
+  "journal.run.stageMacro": "Stage 1 · Macro & Sentiment",
+  "journal.run.stageMacroDesc":
+    "Review FRED, US Treasury, FRBSF supply/demand PCE, BLS labor/CPI & CNN Fear & Greed",
+  "journal.run.stageStocks": "Stage 2 · Isolated Ticker Reviews",
+  "journal.run.selectAffected": "Affected Only",
+  "journal.run.clear": "Clear",
+  "journal.run.noSymbols": "No active tickers in your journal yet.",
+  "journal.run.unchangedLabel": "Unchanged",
+  "journal.run.stagePortfolio": "Stage 3 · Portfolio Risk & Rebalance",
+  "journal.run.stagePortfolioDesc":
+    "Evaluate live holdings, EWMA risk contribution, policy clauses & target plan diff",
+  "journal.run.prefillNote":
+    "Prefills the assistant composer without auto-sending so you can review or edit first.",
+  "journal.run.launchBtn": "Prepare in Assistant",
+  "journal.run.promptHeader":
+    "Run a structured research workflow as of {{date}}. Keep each ticker analysis isolated and grounded strictly in fresh tool data:",
+  "journal.run.promptMacro":
+    "[Macro & Sentiment] Fetch current FRED, US Treasury, FRBSF supply/demand PCE, BLS labor/CPI, and CNN Fear & Greed readings; summarize regime shifts and propose a daily note update (propose_journal_day) if material.",
+  "journal.run.promptStocks":
+    "[Isolated Ticker Reviews] Re-analyze only these affected tickers independently: {{symbols}}. Pull fresh prices, financials, and indicators, follow my active research discipline (dual independent valuation, adversarial check, falsifiable invalidation), and propose entry updates (propose_journal_entry).",
+  "journal.run.promptPortfolio":
+    "[Portfolio Synthesis] After completing the ticker reviews, run portfolio_holdings, portfolio_risk, and portfolio_rebalance_check against my profile constraints/clauses, and propose a versioned plan (propose_portfolio_plan) if rebalancing is warranted.",
+  "settings.localMcp.title": "Local Read-Only MCP Server (External Agents)",
+  "settings.localMcp.readOnlyBadge": "Read-Only",
+  "settings.localMcp.runningStatus": "Running · :{{port}}",
+  "settings.localMcp.stoppedStatus": "Stopped",
+  "settings.localMcp.desc":
+    "Optionally expose a loopback-only (127.0.0.1) Streamable HTTP MCP server so local Claude Code, Codex CLI, or Cursor agents can read your Traday journal, methods, portfolio risk, SQL warehouse, and macro data.",
+  "settings.localMcp.portLabel": "Loopback port (leave blank for automatic)",
+  "settings.localMcp.portPlaceholder": "Port (auto)",
+  "settings.localMcp.portInvalid": "Port must be an integer between 1024 and 65535, or blank for auto.",
+  "settings.localMcp.startBtn": "Start Read-Only MCP",
+  "settings.localMcp.stopBtn": "Stop Server",
+  "settings.localMcp.startedToast": "Local read-only MCP started on 127.0.0.1:{{port}}",
+  "settings.localMcp.stoppedToast": "Local read-only MCP stopped and session token invalidated",
+  "settings.localMcp.toolCount": "{{count}} read-only tools exposed",
+  "settings.localMcp.clientClaude": "Copy Claude Code Cmd",
+  "settings.localMcp.clientCodex": "Copy Codex TOML",
+  "settings.localMcp.clientCursor": "Copy Cursor JSON",
+  "settings.localMcp.clientHttp": "Copy Endpoint & Header",
+  "settings.localMcp.client.claude": "Claude Code",
+  "settings.localMcp.client.codex": "Codex CLI",
+  "settings.localMcp.client.cursor": "Cursor",
+  "settings.localMcp.client.http": "HTTP",
+  "settings.localMcp.copiedToast":
+    "Copied {{client}} config to clipboard (includes ephemeral session Bearer token)",
+  "settings.localMcp.securityNote":
+    "Security boundary: binds strictly to 127.0.0.1, rejects any browser Origin header and non-loopback Host, uses an in-memory ephemeral Bearer token cleared on stop/exit, and enforces a strict read-only tool allowlist (never writes or trades).",
+  "error.localMcpPortInvalid": "Local MCP port must be between 1024 and 65535.",
+  "error.localMcpBindFailed": "Could not bind on 127.0.0.1. Choose another port or leave blank for auto.",
+  "error.localMcpNotRunning": "Local read-only MCP server is not currently running.",
+  "error.localMcpConfigFailed": "Failed to generate client configuration snippet.",
+  "error.localMcpUnsupportedClient": "Unsupported MCP client snippet format.",
 }

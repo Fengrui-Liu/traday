@@ -5,6 +5,10 @@ use crate::{
     sources::{
         finnhub::{finnhub_token, sync_calendar, sync_metrics, sync_ratings},
         fred::{build_aligned, dedup_ids, meta_for, parse_cutoff, sync_series},
+        macro_extra::{
+            fear_greed_rating, sync_bls, sync_cnn_fear_greed, sync_frbsf, BLS_SERIES,
+            FRBSF_AMBIGUOUS_ID, FRBSF_DEMAND_ID, FRBSF_SERIES, FRBSF_SUPPLY_ID,
+        },
         treasury::{read_rows, sync_dataset, TreasuryDataset},
         Sources,
     },
@@ -406,5 +410,282 @@ pub(crate) fn finnhub_source() -> ConnectionSource {
                 },
             ),
         ],
+    }
+}
+
+// =========================================================================
+// Keyless Macro Pulse Tools (FRBSF Supply/Demand Core PCE, BLS, CNN Fear & Greed)
+// =========================================================================
+
+#[derive(Deserialize, JsonSchema, Default, Clone, Copy)]
+enum SentimentRange {
+    #[serde(rename = "30d")]
+    Days30,
+    #[serde(rename = "90d")]
+    #[default]
+    Days90,
+    #[serde(rename = "1y")]
+    Year1,
+    #[serde(rename = "max")]
+    Max,
+}
+
+impl SentimentRange {
+    fn since(self, today: NaiveDate) -> Option<NaiveDate> {
+        match self {
+            Self::Days30 => Some(today - Days::new(30)),
+            Self::Days90 => Some(today - Days::new(90)),
+            Self::Year1 => Some(today - Months::new(12)),
+            Self::Max => None,
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SentimentArgs {
+    #[serde(default)]
+    range: SentimentRange,
+}
+
+#[derive(Deserialize, JsonSchema, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum InflationLaborDataset {
+    #[default]
+    All,
+    Frbsf,
+    Bls,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InflationLaborArgs {
+    #[serde(default)]
+    dataset: InflationLaborDataset,
+    #[serde(default)]
+    range: MacroRange,
+}
+
+pub(crate) fn macro_pulse_source() -> ConnectionSource {
+    ConnectionSource {
+        id: "macro_pulse".into(),
+        name: "Macro Pulse (FRBSF / BLS / CNN)".into(),
+        kind: "macro_pulse",
+        external: true,
+        summary: "免密钥宏观与情绪补充源 · 旧金山联储供需通胀拆解、美国劳工部 BLS 月度就业/CPI、CNN 恐慌贪婪指数",
+        probe: json!({"name": "macro_sentiment", "arguments": {"range": "30d"}}),
+        tools: vec![
+            SourceTool::new(
+                "macro_sentiment",
+                "查询免密钥 CNN Fear & Greed 市场情绪指数（0–100，附 Extreme Fear/Fear/Neutral/Greed/Extreme Greed 区间与近 1 日/1 周/1 月变化），支持 30d、90d、1y、max 范围。",
+                SHARED,
+                json!({
+                    "asOf": "date",
+                    "latestScore": "number | null",
+                    "latestRating": "string | null",
+                    "change1d": "number | null",
+                    "change1w": "number | null",
+                    "change1m": "number | null",
+                    "issues": ["string"],
+                    "rows": [{"date": "date", "score": "number", "rating": "string"}]
+                }),
+                |ctx, args: SentimentArgs| {
+                    Box::pin(async move {
+                        let cutoff = parse_cutoff(ctx.date)?;
+                        let cutoff_s = cutoff.to_string();
+                        let since_s = args.range.since(cutoff).map(|d| d.to_string());
+                        let (obs, issue) = sync_cnn_fear_greed(ctx.sources, ctx.epoch).await;
+                        let mut issues = Vec::new();
+                        if let Some(msg) = issue {
+                            issues.push(msg);
+                        }
+                        let eligible: Vec<(&String, &f64)> = obs
+                            .iter()
+                            .filter(|(d, _)| d.as_str() <= cutoff_s.as_str())
+                            .collect();
+                        if eligible.is_empty() {
+                            return Err(issues
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "所选截止日前暂无 CNN Fear & Greed 数据".into()));
+                        }
+                        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+                        let &(latest_date, latest_score) = eligible.last().unwrap();
+                        let delta_back = |steps: usize| -> Option<f64> {
+                            let idx = eligible.len().checked_sub(1 + steps)?;
+                            Some(round2(*latest_score - *eligible[idx].1))
+                        };
+                        let rows: Vec<Value> = eligible
+                            .iter()
+                            .filter(|(d, _)| since_s.as_ref().is_none_or(|s| d.as_str() >= s.as_str()))
+                            .map(|(d, v)| {
+                                json!({
+                                    "date": d,
+                                    "score": round2(**v),
+                                    "rating": fear_greed_rating(**v),
+                                })
+                            })
+                            .collect();
+                        Ok(json!({
+                            "asOf": latest_date,
+                            "latestScore": round2(*latest_score),
+                            "latestRating": fear_greed_rating(*latest_score),
+                            "change1d": delta_back(1),
+                            "change1w": delta_back(5),
+                            "change1m": delta_back(21),
+                            "issues": issues,
+                            "rows": rows,
+                        }))
+                    })
+                },
+            ),
+            SourceTool::new(
+                "macro_inflation_labor",
+                "查询免密钥通胀结构与官方就业指标：旧金山联储（FRBSF）核心 PCE 需求/供给/模糊驱动拆解，以及美国劳工部（BLS Public API）CPI、核心 CPI、失业率、非农就业、时薪与 JOLTS 职位空缺。支持单源降级并在 issues 标注失败源。",
+                SHARED,
+                json!({
+                    "asOf": "date",
+                    "issues": ["string"],
+                    "rows": [{
+                        "series_id": "string", "provider": "string", "name": "string",
+                        "date": "date", "value": "number", "prev_date": "date | null",
+                        "prev_value": "number | null", "change": "number | null", "unit": "string"
+                    }],
+                    "frbsfSeries": [{
+                        "date": "date", "demand_yoy": "number | null",
+                        "supply_yoy": "number | null", "ambiguous_yoy": "number | null"
+                    }]
+                }),
+                |ctx, args: InflationLaborArgs| {
+                    Box::pin(async move {
+                        let cutoff = parse_cutoff(ctx.date)?;
+                        let cutoff_s = cutoff.to_string();
+                        let since_s = args.range.since(cutoff).map(|d| d.to_string());
+                        let want_frbsf = matches!(
+                            args.dataset,
+                            InflationLaborDataset::All | InflationLaborDataset::Frbsf
+                        );
+                        let want_bls = matches!(
+                            args.dataset,
+                            InflationLaborDataset::All | InflationLaborDataset::Bls
+                        );
+
+                        let (frbsf_map, frbsf_issue) = if want_frbsf {
+                            sync_frbsf(ctx.sources, ctx.epoch).await
+                        } else {
+                            (BTreeMap::new(), None)
+                        };
+                        let (bls_map, bls_issue) = if want_bls {
+                            sync_bls(ctx.sources, ctx.epoch).await
+                        } else {
+                            (BTreeMap::new(), None)
+                        };
+
+                        let mut issues = Vec::new();
+                        if let Some(msg) = frbsf_issue {
+                            issues.push(msg);
+                        }
+                        if let Some(msg) = bls_issue {
+                            issues.push(msg);
+                        }
+
+                        let round4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+                        let mut rows = Vec::new();
+                        let mut as_of = String::new();
+                        let mut push_series =
+                            |meta: &crate::sources::macro_extra::ExtraSeriesMeta,
+                             source_map: &BTreeMap<String, BTreeMap<String, f64>>| {
+                                let Some(obs) = source_map.get(meta.id) else {
+                                    return;
+                                };
+                                let eligible: Vec<(&String, &f64)> = obs
+                                    .iter()
+                                    .filter(|(d, _)| d.as_str() <= cutoff_s.as_str())
+                                    .collect();
+                                let Some(&(date, val)) = eligible.last() else {
+                                    return;
+                                };
+                                if date.as_str() > as_of.as_str() {
+                                    as_of = date.clone();
+                                }
+                                let prev = eligible.len().checked_sub(2).map(|i| eligible[i]);
+                                rows.push(json!({
+                                    "series_id": meta.id,
+                                    "provider": meta.provider,
+                                    "name": meta.name,
+                                    "date": date,
+                                    "value": round4(*val),
+                                    "prev_date": prev.map(|(pd, _)| pd),
+                                    "prev_value": prev.map(|(_, pv)| round4(*pv)),
+                                    "change": prev.map(|(_, pv)| round4(*val - *pv)),
+                                    "unit": meta.unit,
+                                }));
+                            };
+
+                        if want_frbsf {
+                            for meta in FRBSF_SERIES {
+                                push_series(meta, &frbsf_map);
+                            }
+                        }
+                        if want_bls {
+                            for meta in BLS_SERIES {
+                                push_series(meta, &bls_map);
+                            }
+                        }
+
+                        // Build aligned FRBSF supply/demand time series for charting.
+                        let mut frbsf_dates = BTreeSet::new();
+                        for id in [FRBSF_DEMAND_ID, FRBSF_SUPPLY_ID, FRBSF_AMBIGUOUS_ID] {
+                            if let Some(obs) = frbsf_map.get(id) {
+                                for d in obs.keys() {
+                                    if d.as_str() <= cutoff_s.as_str()
+                                        && since_s.as_ref().is_none_or(|s| d.as_str() >= s.as_str())
+                                    {
+                                        frbsf_dates.insert(d.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let frbsf_series: Vec<Value> = frbsf_dates
+                            .into_iter()
+                            .map(|d| {
+                                json!({
+                                    "date": d,
+                                    "demand_yoy": frbsf_map.get(FRBSF_DEMAND_ID).and_then(|m| m.get(&d)).map(|v| round4(*v)),
+                                    "supply_yoy": frbsf_map.get(FRBSF_SUPPLY_ID).and_then(|m| m.get(&d)).map(|v| round4(*v)),
+                                    "ambiguous_yoy": frbsf_map.get(FRBSF_AMBIGUOUS_ID).and_then(|m| m.get(&d)).map(|v| round4(*v)),
+                                })
+                            })
+                            .collect();
+
+                        if rows.is_empty() {
+                            return Err(issues.join("；").if_empty_then(
+                                "所选截止日前暂无 FRBSF / BLS 宏观观测数据",
+                            ));
+                        }
+                        Ok(json!({
+                            "asOf": as_of,
+                            "issues": issues,
+                            "rows": rows,
+                            "frbsfSeries": frbsf_series,
+                        }))
+                    })
+                },
+            ),
+        ],
+    }
+}
+
+trait EmptyFallback {
+    fn if_empty_then(self, fallback: &str) -> String;
+}
+
+impl EmptyFallback for String {
+    fn if_empty_then(self, fallback: &str) -> String {
+        if self.trim().is_empty() {
+            fallback.to_owned()
+        } else {
+            self
+        }
     }
 }

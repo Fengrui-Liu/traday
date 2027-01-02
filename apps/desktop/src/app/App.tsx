@@ -294,6 +294,11 @@ export function App({ setup }: { setup: Setup }) {
                   journal={journal}
                   methods={methods.items}
                   askAssistant={focus}
+                  prefillAssistant={(prompt) => {
+                    pendingPrefill.current = prompt
+                    chrome.assistant(true)
+                    requestFocus()
+                  }}
                   openMethods={(id) => nav.methods("rule", id)}
                   notify={notify}
                 />

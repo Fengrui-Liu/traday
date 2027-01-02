@@ -297,6 +297,41 @@ CREATE INDEX IF NOT EXISTS portfolio_holdings_symbol ON _portfolio_holdings(symb
 CREATE INDEX IF NOT EXISTS portfolio_holdings_underlying ON _portfolio_holdings(underlying);
 CREATE INDEX IF NOT EXISTS portfolio_holdings_batch ON _portfolio_holdings(batch_id);
 
+-- Historical daily portfolio holdings snapshots for Point-in-Time journal & exit attribution.
+CREATE TABLE IF NOT EXISTS _portfolio_holdings_history (
+  account_key TEXT NOT NULL,
+  as_of TEXT NOT NULL,
+  position_key TEXT NOT NULL,
+  broker TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  asset_class TEXT NOT NULL CHECK(asset_class IN ('equity','etf','option','bond','cash','crypto','fund','other')),
+  market TEXT NOT NULL CHECK(market IN ('US','HK','CN','SG','JP','EU','GLOBAL','OTHER')),
+  currency TEXT NOT NULL,
+  quantity REAL NOT NULL,
+  market_value REAL,
+  weight_pct REAL,
+  unrealized_pnl REAL,
+  unrealized_pnl_pct REAL,
+  batch_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY(account_key, as_of, position_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS portfolio_holdings_history_symbol
+  ON _portfolio_holdings_history(symbol, as_of);
+CREATE INDEX IF NOT EXISTS portfolio_holdings_history_batch
+  ON _portfolio_holdings_history(batch_id);
+
+-- Tracks (account_key, as_of) dates whose complete holdings state was captured
+-- (distinguishing captured 0-holding syncs from legacy pre-v8 snapshots with unknown holdings).
+CREATE TABLE IF NOT EXISTS _portfolio_holdings_history_days (
+  account_key TEXT NOT NULL,
+  as_of TEXT NOT NULL,
+  batch_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY(account_key, as_of)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS _portfolio_cash (
   account_key TEXT NOT NULL,
   currency TEXT NOT NULL,

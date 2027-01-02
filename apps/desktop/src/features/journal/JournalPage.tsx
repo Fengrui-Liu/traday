@@ -2,6 +2,7 @@ import type { Method } from "../methods/methods"
 import { DailyLayeredView } from "./DailyLayeredView"
 import { JournalMatrix } from "./JournalMatrix"
 import { JournalDayModal, JournalEntryModal } from "./JournalModals"
+import { JournalTimelineView } from "./JournalTimelineView"
 import { PortfolioPlansView } from "./PortfolioPlansView"
 import { StockDetailView } from "./StockDetailView"
 import type { JournalStore } from "./useJournal"
@@ -10,12 +11,14 @@ export function JournalPage({
   journal,
   methods,
   askAssistant,
+  prefillAssistant,
   openMethods,
   notify,
 }: {
   journal: JournalStore
   methods: Method[]
   askAssistant: () => void
+  prefillAssistant?: (prompt: string) => void
   openMethods: (id?: string) => void
   notify: (msg: string) => void
 }) {
@@ -46,8 +49,10 @@ export function JournalPage({
         />
       ) : journal.view.mode === "plans" ? (
         <PortfolioPlansView journal={journal} askAssistant={askAssistant} />
+      ) : journal.view.mode === "timeline" ? (
+        <JournalTimelineView journal={journal} symbol={journal.view.symbol} askAssistant={askAssistant} />
       ) : (
-        <JournalMatrix journal={journal} askAssistant={askAssistant} />
+        <JournalMatrix journal={journal} askAssistant={askAssistant} prefillAssistant={prefillAssistant} />
       )}
 
       {journal.entryEditor && (

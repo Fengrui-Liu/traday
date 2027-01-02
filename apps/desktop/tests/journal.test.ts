@@ -3,14 +3,18 @@ import {
   addDaysIso,
   buildMatrixModel,
   buildNewsJournalPrefill,
+  computeLocalComparisonScore,
+  DEFAULT_COMPARISON_PREFS,
   DEFAULT_MATRIX_FILTERS,
   freshEntry,
   groupJournalTickers,
   isCarriedJudgment,
+  isEntryChangedFromPrev,
   isReviewDateDueForCompletion,
   pinnedMethodKey,
   resolveLinkedMethod,
   sameDayQuoteFor,
+  targetDeltasForEntry,
   usEasternTodayIso,
   type EntityLink,
   type JournalBundle,
@@ -24,6 +28,7 @@ import {
 import { applyAssistantPrefill, findVisibleAssistantInput } from "../src/features/assistant/composerInput"
 import { interpolateSessionX, selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
 import { clearDerivedClaimTargetDates, updateDistributionHorizon } from "../src/features/journal/ClaimsEditor"
+import { buildScopedResearchPrompt } from "../src/features/journal/ResearchRunModal"
 import { NEWS_CUSTOM_TAG, NEWS_MACRO_TAG } from "../src/features/news/types"
 
 const defaultFilters: MatrixFilters = DEFAULT_MATRIX_FILTERS
@@ -49,7 +54,10 @@ function journalRecords(): JournalBundle {
     days: [],
     tickers: [],
     holdings: [],
+    historicalHoldings: {},
+    everHeldSymbols: [],
     realizations: {},
+    staleEntries: {},
     reviewDueIds: [muLatest.id],
     links: [],
   }
@@ -64,7 +72,10 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
         days: [],
         tickers: [],
         holdings: [],
+        historicalHoldings: {},
+        everHeldSymbols: [],
         realizations: {},
+        staleEntries: {},
         reviewDueIds: [],
         links: [],
       },
@@ -388,7 +399,10 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       days: [],
       tickers: [],
       holdings: [],
+      historicalHoldings: {},
+      everHeldSymbols: [],
       realizations: {},
+      staleEntries: {},
       reviewDueIds: ["nvda-old", "amd-ldef"],
       links: [],
     }
@@ -433,7 +447,10 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       days: [],
       tickers: [],
       holdings: [],
+      historicalHoldings: {},
+      everHeldSymbols: [],
       realizations: {},
+      staleEntries: {},
       reviewDueIds: [],
       links: [],
     }
@@ -706,5 +723,110 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     // Out-of-range dates are omitted.
     expect(interpolateSessionX("2025-12-31", sessions, 54, 714)).toBeNull()
     expect(interpolateSessionX("2026-02-01", sessions, 54, 714)).toBeNull()
+  })
+
+  it("includes everHeldSymbols in exited scope and filters stale entries cleanly", () => {
+    const bundle = journalRecords()
+    bundle.everHeldSymbols = ["LITE"]
+    const muLatest = bundle.entries.find((e) => e.symbol === "MU" && e.sessionDate === "2026-12-23")!
+    const liteLatest = bundle.entries.find((e) => e.symbol === "LITE" && e.sessionDate === "2026-12-23")!
+    bundle.staleEntries = {
+      [liteLatest.id]: {
+        entryId: liteLatest.id,
+        symbol: "LITE",
+        reasons: ["price_move", "new_filing"],
+        priceMovePct: 14.2,
+        latestFilingDate: "2026-12-25",
+        latestMethodUpdatedAt: null,
+      },
+    }
+
+    const exited = buildMatrixModel(bundle, { ...defaultFilters, scope: "exited" }, "2026-12-26")
+    expect(exited.exitedCount).toBe(1)
+    expect(exited.columns.map((c) => c.symbol)).toEqual(["LITE"])
+
+    const stale = buildMatrixModel(bundle, { ...defaultFilters, scope: "stale" }, "2026-12-26")
+    expect(stale.staleCount).toBe(1)
+    expect(stale.latestStaleIds.has(liteLatest.id)).toBe(true)
+    expect(stale.latestStaleIds.has(muLatest.id)).toBe(false)
+    expect(stale.columns.map((c) => c.symbol)).toEqual(["LITE"])
+  })
+
+  it("computes same-comparability target deltas, local comparison scores, view shifts, and scoped prompts", () => {
+    const prev = {
+      ...freshEntry("NVDA", "2026-01-10"),
+      targetBear: 100,
+      targetBase: 120,
+      targetBull: 150,
+      targetHorizonDays: 90,
+      targetHorizonUnit: "us_trading_days" as const,
+    }
+    const currSame = {
+      ...freshEntry("NVDA", "2026-02-10"),
+      targetBear: 110,
+      targetBase: 132,
+      targetBull: 150,
+      targetHorizonDays: 90,
+      targetHorizonUnit: "us_trading_days" as const,
+    }
+    const currDiffHorizon = {
+      ...currSame,
+      targetHorizonDays: 180,
+    }
+
+    const dSame = targetDeltasForEntry(currSame, prev)
+    expect(dSame.comparable).toBe(true)
+    expect(dSame.bearDeltaPct).toBeCloseTo(10, 1)
+    expect(dSame.baseDeltaPct).toBeCloseTo(10, 1)
+    expect(dSame.bullDeltaPct).toBe(0)
+
+    const dDiff = targetDeltasForEntry(currDiffHorizon, prev)
+    expect(dDiff.comparable).toBe(false)
+    expect(dDiff.baseDeltaPct).toBeNull()
+
+    expect(isEntryChangedFromPrev(currSame, prev)).toBe(true)
+    expect(isEntryChangedFromPrev({ ...prev, id: "clone", sessionDate: "2026-01-15" }, prev)).toBe(false)
+
+    // Local read-only comparison formula is disabled by default.
+    expect(computeLocalComparisonScore(currSame, 120, DEFAULT_COMPARISON_PREFS)).toBeNull()
+    const evScore = computeLocalComparisonScore(currSame, 120, {
+      mode: "expected_return",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    expect(evScore?.score).toBeCloseTo(10, 1)
+
+    const downScore = computeLocalComparisonScore(currSame, 120, {
+      mode: "downside_adjusted",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    // Bear 110 vs 120 => -8.33% downside => 10 - 1.5 * 8.333 = -2.5
+    expect(downScore?.score).toBeCloseTo(-2.5, 1)
+
+    const prompt = buildScopedResearchPrompt({
+      includeMacro: true,
+      symbols: ["NVDA", "MSFT"],
+      includePortfolio: true,
+      staleBySymbol: new Map([
+        [
+          "NVDA",
+          {
+            entryId: "e1",
+            symbol: "NVDA",
+            reasons: ["price_move"],
+            priceMovePct: 12.5,
+            latestFilingDate: null,
+            latestMethodUpdatedAt: null,
+          },
+        ],
+      ]),
+      dueSymbols: new Set(["MSFT"]),
+      asOfDate: "2026-03-01",
+    })
+    expect(prompt).toContain("NVDA")
+    expect(prompt).toContain("+12.5%")
+    expect(prompt).toContain("MSFT")
+    expect(prompt).toContain("2026-03-01")
   })
 })

@@ -33,6 +33,7 @@ const SOURCE_DESCRIPTION_KEYS: Record<string, TranslationKey> = {
   journal: "conn.journal",
   fred: "conn.fred",
   treasury: "conn.treasury",
+  macro_pulse: "conn.macro_pulse",
   finnhub: "conn.finnhub",
   stooq: "conn.stooq",
 }

@@ -7,6 +7,7 @@ import {
   rulerPosition,
   upsidePct,
   type JournalEntry,
+  type TargetDeltas,
 } from "./index"
 
 function isFiniteNum(v: number | null | undefined): v is number {
@@ -123,12 +124,14 @@ export function PriceTargetChart({
   history,
   livePrice,
   liveDate,
+  deltas,
   onSelectEntry,
 }: {
   entry: JournalEntry
   history: JournalEntry[]
   livePrice: number | null
   liveDate?: string
+  deltas?: TargetDeltas
   onSelectEntry: (target: JournalEntry) => void
 }) {
   const { t } = useTranslation()
@@ -201,15 +204,26 @@ export function PriceTargetChart({
       <div className="jd-tier-strip" aria-label={t("journal.tier.aria")}>
         {(
           [
-            ["bear", t("journal.tier.bear"), entry.targetBear, bearPct],
-            ["base", t("journal.tier.baseAnchor"), entry.targetBase, basePct],
-            ["bull", t("journal.tier.bull"), entry.targetBull, bullPct],
+            ["bear", t("journal.tier.bear"), entry.targetBear, bearPct, deltas?.bearDeltaPct ?? null],
+            ["base", t("journal.tier.baseAnchor"), entry.targetBase, basePct, deltas?.baseDeltaPct ?? null],
+            ["bull", t("journal.tier.bull"), entry.targetBull, bullPct, deltas?.bullDeltaPct ?? null],
           ] as const
-        ).map(([key, label, price, pct]) => (
+        ).map(([key, label, price, pct, delta]) => (
           <div key={key} className={"jd-tier-cell" + (key === "base" ? " is-base" : "")}>
             <span className="jd-tier-k">{label}</span>
             <span className="jd-tier-val">
               <strong>{formatTargetPrice(price)}</strong>
+              {delta !== null && delta !== 0 && (
+                <em
+                  className={"jm-delta " + (delta > 0 ? "is-up" : "is-down")}
+                  title={t("journal.comparison.deltaTooltip", {
+                    pct: formatSignedPct(delta, 1),
+                  })}
+                >
+                  {delta > 0 ? "↑" : "↓"}
+                  {Math.abs(delta).toFixed(1)}%
+                </em>
+              )}
               <em className={pctTone(pct)}>{formatSignedPct(pct, 1)}</em>
             </span>
           </div>

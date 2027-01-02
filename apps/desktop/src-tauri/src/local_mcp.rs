@@ -1,0 +1,612 @@
+//! Optional persistent loopback-only Streamable HTTP MCP server exposing Traday's
+//! local research workspace (journal, methods, portfolio, warehouse SQL, indicators, macro)
+//! in strict **read-only** mode to external local agents (Codex CLI, Claude Code, Cursor).
+//!
+//! Security guarantees:
+//! - Strictly bound to `127.0.0.1` (never `0.0.0.0`).
+//! - Rejects any request carrying an `Origin` header (`403 Forbidden`) to prevent browser CSRF/XSS.
+//! - Validates `Host` strictly against loopback hosts (`127.0.0.1`, `localhost`, `[::1]`).
+//! - Requires a high-entropy per-session Bearer token stored strictly in Rust memory (never persisted
+//!   to SQLite/disk or logged) and checked in constant time.
+//! - Exposes an explicit read-only tool allowlist; mutating/proposing/trading tools are unreachable.
+use crate::{model::Result, sources::Sources, store::Store, tools::Caller};
+use bytes::Bytes;
+use http::{header, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use rmcp::{
+    handler::server::ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    },
+    service::{RequestContext, RoleServer},
+    transport::streamable_http_server::{
+        session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    },
+    ErrorData as McpError,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    convert::Infallible,
+    future::Future,
+    sync::{Arc, Mutex},
+};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const SERVER_NAME: &str = "traday-local";
+const MAX_BODY_BYTES: usize = 524_288;
+
+/// Explicit read-only source tools allowed over the persistent loopback MCP interface.
+/// Mutating / proposing / syncing / script-creation / external-write tools are never exposed here.
+pub(crate) const READ_ONLY_SOURCE_TOOLS: &[&str] = &[
+    "list_connections",
+    "sqlite_tables",
+    "sqlite_query",
+    "journal_entries",
+    "entity_links",
+    "portfolio_holdings",
+    "portfolio_snapshots",
+    "portfolio_risk",
+    "portfolio_rebalance_check",
+    "portfolio_plan_diff",
+    "price_history",
+    "market",
+    "stock_indicators",
+    "reports",
+    "sec_filings_list",
+    "sec_company_facts",
+    "sec_insider_trades",
+    "company_financials",
+    "macro_series",
+    "macro_snapshot",
+    "treasury_data",
+    "macro_sentiment",
+    "macro_inflation_labor",
+    "finnhub_metrics",
+    "earnings_calendar",
+    "analyst_ratings",
+];
+
+/// Direct read-only workspace tools served directly from `Store` / `Warehouse`.
+const WORKSPACE_READ_TOOLS: &[&str] = &["read_research_methods", "list_portfolio_plans"];
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct LocalMcpStatus {
+    pub running: bool,
+    pub url: Option<String>,
+    pub port: Option<u16>,
+    pub read_only: bool,
+    pub tool_count: usize,
+    pub tool_names: Vec<String>,
+}
+
+struct RunningServer {
+    port: u16,
+    url: String,
+    token: String,
+    tool_names: Vec<String>,
+    shutdown: CancellationToken,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+#[derive(Default)]
+pub struct LocalMcpManager {
+    inner: Mutex<Option<RunningServer>>,
+}
+
+impl LocalMcpManager {
+    pub fn status(&self) -> LocalMcpStatus {
+        let guard = self.inner.lock().unwrap();
+        match guard.as_ref() {
+            Some(srv) => LocalMcpStatus {
+                running: true,
+                url: Some(srv.url.clone()),
+                port: Some(srv.port),
+                read_only: true,
+                tool_count: srv.tool_names.len(),
+                tool_names: srv.tool_names.clone(),
+            },
+            None => LocalMcpStatus {
+                running: false,
+                url: None,
+                port: None,
+                read_only: true,
+                tool_count: 0,
+                tool_names: Vec::new(),
+            },
+        }
+    }
+
+    pub async fn start(
+        &self,
+        sources: Arc<Sources>,
+        store: Store,
+        port: Option<u16>,
+    ) -> Result<LocalMcpStatus> {
+        if let Some(p) = port {
+            if p != 0 && p < 1024 {
+                return Err("error.localMcpPortInvalid".into());
+            }
+        }
+        // Stop any previous server first so the requested port is freed cleanly.
+        {
+            let mut guard = self.inner.lock().unwrap();
+            *guard = None;
+        }
+
+        let bind_port = port.unwrap_or(0);
+        let listener = TcpListener::bind(("127.0.0.1", bind_port))
+            .await
+            .map_err(|_| "error.localMcpBindFailed")?;
+        let actual_port = listener
+            .local_addr()
+            .map_err(|_| "error.localMcpBindFailed")?
+            .port();
+        let token = format!("{}-{}", Uuid::new_v4(), Uuid::new_v4());
+        let expected_auth = Arc::new(format!("Bearer {token}"));
+        let shutdown = CancellationToken::new();
+
+        let tools = build_read_only_tools(&sources);
+        let tool_names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+
+        let handler = LocalReadOnlyMcpHandler {
+            sources: sources.clone(),
+            store: store.clone(),
+        };
+        let config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_max_request_body_bytes(MAX_BODY_BYTES)
+            .with_cancellation_token(shutdown.clone());
+        let mcp_service = Arc::new(StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(NeverSessionManager::default()),
+            config,
+        ));
+
+        let loop_ct = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = loop_ct.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        let expected_auth = expected_auth.clone();
+                        let mcp_service = mcp_service.clone();
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req| {
+                                let expected_auth = expected_auth.clone();
+                                let mcp_service = mcp_service.clone();
+                                async move {
+                                    Ok::<_, Infallible>(
+                                        handle_loopback_request(
+                                            req,
+                                            actual_port,
+                                            &expected_auth,
+                                            &mcp_service,
+                                        )
+                                        .await,
+                                    )
+                                }
+                            });
+                            let _ = http1::Builder::new()
+                                .keep_alive(false)
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{actual_port}/mcp");
+        let mut guard = self.inner.lock().unwrap();
+        *guard = Some(RunningServer {
+            port: actual_port,
+            url,
+            token,
+            tool_names,
+            shutdown,
+        });
+        drop(guard);
+        Ok(self.status())
+    }
+
+    pub fn stop(&self) -> LocalMcpStatus {
+        let mut guard = self.inner.lock().unwrap();
+        *guard = None;
+        drop(guard);
+        self.status()
+    }
+
+    pub fn client_config(&self, client: &str) -> Result<String> {
+        let guard = self.inner.lock().unwrap();
+        let Some(srv) = guard.as_ref() else {
+            return Err("error.localMcpNotRunning".into());
+        };
+        format_client_config(client, &srv.url, &srv.token)
+    }
+}
+
+pub(crate) fn format_client_config(client: &str, url: &str, token: &str) -> Result<String> {
+    match client.trim().to_ascii_lowercase().as_str() {
+        "claude" => Ok(format!(
+            "claude mcp add --transport http {SERVER_NAME} {url} --header \"Authorization: Bearer {token}\""
+        )),
+        "codex" => Ok(format!(
+            "[mcp_servers.traday_local]\nurl = \"{url}\"\nhttp_headers = {{ Authorization = \"Bearer {token}\" }}"
+        )),
+        "cursor" => {
+            let doc = json!({
+                "mcpServers": {
+                    SERVER_NAME: {
+                        "url": url,
+                        "headers": {
+                            "Authorization": format!("Bearer {token}")
+                        }
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&doc).map_err(|_| "error.localMcpConfigFailed".into())
+        }
+        "http" => Ok(format!(
+            "Endpoint: {url}\nAuthorization: Bearer {token}"
+        )),
+        _ => Err("error.localMcpUnsupportedClient".into()),
+    }
+}
+
+fn build_read_only_tools(sources: &Sources) -> Vec<Tool> {
+    let mut out = Vec::new();
+    let epoch = sources.epoch();
+    if let Ok(specs) = sources.descriptors(Caller::Agent, epoch) {
+        if let Some(arr) = specs.as_array() {
+            for desc in arr {
+                let Some(name) = desc["name"].as_str() else {
+                    continue;
+                };
+                if !READ_ONLY_SOURCE_TOOLS.contains(&name) {
+                    continue;
+                }
+                let mcp_val = json!({
+                    "name": name,
+                    "description": desc["description"].as_str().unwrap_or(""),
+                    "inputSchema": desc["parameters"],
+                });
+                if let Ok(tool) = serde_json::from_value::<Tool>(mcp_val) {
+                    out.push(tool);
+                }
+            }
+        }
+    }
+    for spec in [
+        crate::tools::context::read_research_methods_spec(),
+        crate::tools::ToolSpec::agent::<ListPlansArgs>(
+            "list_portfolio_plans",
+            "只读列出已保存的版本化目标组合方案（含目标权重、现金下限、策略检查状态与 EWMA 波动率）。",
+        ),
+    ] {
+        if let Ok(tool) = serde_json::from_value::<Tool>(spec.to_mcp_value()) {
+            out.push(tool);
+        }
+    }
+    out
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListPlansArgs {
+    #[serde(default)]
+    account_scope: Option<String>,
+}
+
+#[derive(Clone)]
+struct LocalReadOnlyMcpHandler {
+    sources: Arc<Sources>,
+    store: Store,
+}
+
+impl ServerHandler for LocalReadOnlyMcpHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(SERVER_NAME, "0.1.0"))
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = std::result::Result<ListToolsResult, McpError>> + Send + '_ {
+        let tools = build_read_only_tools(&self.sources);
+        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
+    }
+
+    fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = std::result::Result<CallToolResponse, McpError>> + Send + '_ {
+        let sources = self.sources.clone();
+        let store = self.store.clone();
+        async move {
+            let name = request.name.into_owned();
+            let args = request
+                .arguments
+                .map(Value::Object)
+                .unwrap_or_else(|| json!({}));
+
+            let err_resp = |msg: String| {
+                CallToolResponse::from(CallToolResult::error(vec![ContentBlock::text(
+                    json!({"error": msg}).to_string(),
+                )]))
+            };
+            let ok_resp = |data: Value| {
+                let mut res = CallToolResult::success(vec![ContentBlock::text(data.to_string())]);
+                if data.is_object() {
+                    res.structured_content = Some(data);
+                }
+                CallToolResponse::from(res)
+            };
+
+            if !READ_ONLY_SOURCE_TOOLS.contains(&name.as_str())
+                && !WORKSPACE_READ_TOOLS.contains(&name.as_str())
+            {
+                return Ok(err_resp(format!(
+                    "Tool '{name}' is not allowed in read-only local MCP mode"
+                )));
+            }
+
+            if name == "read_research_methods" {
+                return match store.methods(None) {
+                    Ok(items) => {
+                        let enabled: Vec<_> = items.into_iter().filter(|m| m.enabled).collect();
+                        Ok(ok_resp(json!({"methods": enabled})))
+                    }
+                    Err(e) => Ok(err_resp(e)),
+                };
+            }
+
+            if name == "list_portfolio_plans" {
+                let parsed: std::result::Result<ListPlansArgs, _> =
+                    crate::tools::parse_validated(args);
+                return match parsed {
+                    Ok(a) => match crate::portfolio::list_portfolio_plans(
+                        &sources.warehouse,
+                        a.account_scope.as_deref(),
+                    ) {
+                        Ok(plans) => Ok(ok_resp(json!({"plans": plans}))),
+                        Err(e) => Ok(err_resp(e)),
+                    },
+                    Err(e) => Ok(err_resp(e)),
+                };
+            }
+
+            let epoch = sources.epoch();
+            match sources.run(Caller::Agent, &name, args, "", epoch).await {
+                Ok(data) => Ok(ok_resp(data)),
+                Err(e) => Ok(err_resp(e)),
+            }
+        }
+    }
+}
+
+pub(crate) fn is_allowed_loopback_host(host: &str, expected_port: u16) -> bool {
+    let trimmed = host.trim().to_ascii_lowercase();
+    let with_port = |base: &str| format!("{base}:{expected_port}");
+    trimmed == "127.0.0.1"
+        || trimmed == with_port("127.0.0.1")
+        || trimmed == "localhost"
+        || trimmed == with_port("localhost")
+        || trimmed == "[::1]"
+        || trimmed == with_port("[::1]")
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn handle_loopback_request(
+    mut req: Request<Incoming>,
+    expected_port: u16,
+    expected_auth: &str,
+    mcp_service: &StreamableHttpService<LocalReadOnlyMcpHandler, NeverSessionManager>,
+) -> Response<BoxBody<Bytes, Infallible>> {
+    // Reject any browser Origin header to defeat cross-origin / DNS-rebinding requests.
+    if req.headers().contains_key(header::ORIGIN) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Full::new(Bytes::from_static(b"Origin header is not allowed")).boxed())
+            .unwrap();
+    }
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|h| is_allowed_loopback_host(h, expected_port));
+    if !host_ok {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Full::new(Bytes::from_static(b"Invalid Host header")).boxed())
+            .unwrap();
+    }
+    let auth_ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| constant_time_eq(v.as_bytes(), expected_auth.as_bytes()));
+    if !auth_ok {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap();
+    }
+    if *req.method() == Method::POST {
+        let accepts_both = req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("application/json") && v.contains("text/event-stream"));
+        if !accepts_both {
+            req.headers_mut().insert(
+                header::ACCEPT,
+                HeaderValue::from_static("application/json, text/event-stream"),
+            );
+        }
+    }
+    mcp_service.handle(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn host_validation_constant_time_eq_and_read_only_allowlist() {
+        assert!(is_allowed_loopback_host("127.0.0.1:43123", 43123));
+        assert!(is_allowed_loopback_host("localhost:43123", 43123));
+        assert!(is_allowed_loopback_host("[::1]:43123", 43123));
+        assert!(!is_allowed_loopback_host("evil.example.com:43123", 43123));
+        assert!(!is_allowed_loopback_host("127.0.0.1:9999", 43123));
+
+        assert!(constant_time_eq(b"Bearer abc", b"Bearer abc"));
+        assert!(!constant_time_eq(b"Bearer abc", b"Bearer abd"));
+        assert!(!constant_time_eq(b"Bearer abc", b"Bearer ab"));
+
+        for forbidden in [
+            "sync_portfolio",
+            "propose_portfolio_plan",
+            "save_company_financials",
+            "propose_journal_entry",
+            "propose_journal_day",
+            "propose_method",
+            "traday_present",
+            "openui_create_script",
+        ] {
+            assert!(!READ_ONLY_SOURCE_TOOLS.contains(&forbidden));
+            assert!(!WORKSPACE_READ_TOOLS.contains(&forbidden));
+        }
+
+        let claude = format_client_config("claude", "http://127.0.0.1:4321/mcp", "tok").unwrap();
+        assert!(claude.contains("claude mcp add --transport http"));
+        let codex = format_client_config("codex", "http://127.0.0.1:4321/mcp", "tok").unwrap();
+        assert!(codex.contains("[mcp_servers.traday_local]"));
+        let cursor = format_client_config("cursor", "http://127.0.0.1:4321/mcp", "tok").unwrap();
+        assert!(cursor.contains("traday-local"));
+        assert!(format_client_config("unknown", "http://127.0.0.1:4321/mcp", "tok").is_err());
+    }
+
+    #[tokio::test]
+    async fn loopback_local_mcp_enforces_origin_auth_and_read_only_tools() {
+        let store = crate::store::open(Path::new(":memory:")).unwrap();
+        let sources = Arc::new(Sources::new(true).with_store(store.clone()));
+        let mgr = LocalMcpManager::default();
+        let status = mgr.start(sources, store, Some(0)).await.unwrap();
+        assert!(status.running);
+        assert!(status.read_only);
+        assert!(status.tool_count > 10);
+        let url = status.url.unwrap();
+        let cfg = mgr.client_config("http").unwrap();
+        let token = cfg
+            .lines()
+            .find_map(|l| l.strip_prefix("Authorization: Bearer "))
+            .unwrap()
+            .to_owned();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Cross-origin browser request rejected with 403 even with valid token.
+        let origin_resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Origin", "https://evil.example.com")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(origin_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Missing bearer token rejected with 401.
+        let unauth = client
+            .post(&url)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. Valid bearer token lists read-only tools and excludes mutating tools.
+        let listed: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"read_research_methods"));
+        assert!(names.contains(&"journal_entries"));
+        assert!(!names.contains(&"propose_journal_entry"));
+        assert!(!names.contains(&"sync_portfolio"));
+
+        // 4. Attempting to call a forbidden write tool returns an MCP error.
+        let denied: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sync_portfolio","arguments":{}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+
+        // 5. Calling allowed read-only workspace tool succeeds.
+        let ok: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_research_methods","arguments":{}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+        assert!(ok["result"]["structuredContent"]["methods"].is_array());
+
+        let stopped = mgr.stop();
+        assert!(!stopped.running);
+        assert!(mgr.client_config("claude").is_err());
+    }
+}

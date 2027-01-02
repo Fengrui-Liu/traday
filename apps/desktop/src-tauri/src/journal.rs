@@ -257,6 +257,46 @@ pub struct JournalRealization {
     pub condition_evaluations: Vec<ConditionEvaluation>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalHoldingStatus {
+    Held,
+    Cleared,
+    NotHeld,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct HistoricalHolding {
+    pub status: HistoricalHoldingStatus,
+    pub as_of: String,
+    pub broker: String,
+    pub quantity: Option<f64>,
+    pub weight_pct: Option<f64>,
+    pub unrealized_pnl_pct: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StalenessReason {
+    MethodUpdated,
+    NewFiling,
+    PriceMove,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct EntryStaleness {
+    pub entry_id: String,
+    pub symbol: String,
+    pub reasons: Vec<StalenessReason>,
+    pub price_move_pct: Option<f64>,
+    pub latest_filing_date: Option<String>,
+    pub latest_method_updated_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalBundle {
@@ -268,7 +308,13 @@ pub struct JournalBundle {
     #[serde(default)]
     pub holdings: Vec<JournalHolding>,
     #[serde(default)]
+    pub historical_holdings: BTreeMap<String, HistoricalHolding>,
+    #[serde(default)]
+    pub ever_held_symbols: Vec<String>,
+    #[serde(default)]
     pub realizations: BTreeMap<String, JournalRealization>,
+    #[serde(default)]
+    pub stale_entries: BTreeMap<String, EntryStaleness>,
     #[serde(default)]
     pub review_due_ids: Vec<String>,
     #[serde(default)]
@@ -743,7 +789,10 @@ impl Store {
             days,
             tickers,
             holdings: Vec::new(),
+            historical_holdings: BTreeMap::new(),
+            ever_held_symbols: Vec::new(),
             realizations: BTreeMap::new(),
+            stale_entries: BTreeMap::new(),
             review_due_ids,
             links,
         })
@@ -1123,7 +1172,159 @@ pub fn compute_realizations(
     out
 }
 
-pub fn enrich_bundle(mut bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
+/// Detects deterministic input staleness on each symbol's latest active entry:
+/// - `MethodUpdated`: an enabled Profile or Rule was updated after `entry.updated_at`
+/// - `NewFiling`: a newer SEC/financials filing landed after `entry.session_date`
+/// - `PriceMove`: latest `stock_daily` close after `entry.session_date` moved >= 10% vs `anchor_price`
+pub fn compute_staleness(
+    entries: &[JournalEntry],
+    methods: &[crate::methods::Method],
+    warehouse: &Warehouse,
+) -> BTreeMap<String, EntryStaleness> {
+    const PRICE_MOVE_THRESHOLD_PCT: f64 = 10.0;
+
+    let mut latest_by_sym: BTreeMap<String, &JournalEntry> = BTreeMap::new();
+    for entry in entries {
+        let canonical = crate::sources::Sources::canonical_symbol(&entry.symbol);
+        if canonical.is_empty() {
+            continue;
+        }
+        let replace = match latest_by_sym.get(&canonical) {
+            None => true,
+            Some(prev) => {
+                entry.session_date > prev.session_date
+                    || (entry.session_date == prev.session_date && entry.revision > prev.revision)
+            }
+        };
+        if replace {
+            latest_by_sym.insert(canonical, entry);
+        }
+    }
+
+    let latest_method_updated: Option<String> = methods
+        .iter()
+        .filter(|m| {
+            m.enabled
+                && matches!(
+                    m.kind,
+                    crate::methods::Kind::Profile | crate::methods::Kind::Rule
+                )
+                && !m.updated_at.trim().is_empty()
+        })
+        .map(|m| m.updated_at.clone())
+        .max();
+
+    let mut out = BTreeMap::new();
+    let _ = warehouse.with(|db| -> rusqlite::Result<()> {
+        let mut price_stmt = db.prepare(
+            "SELECT trade_date, close FROM stock_daily
+             WHERE symbol=?1 AND trade_date>?2
+             ORDER BY trade_date DESC LIMIT 1",
+        )?;
+        let mut cf_stmt = db.prepare(
+            "SELECT MAX(filed_date) FROM _company_financials WHERE symbol=?1 AND filed_date>?2",
+        )?;
+        let mut filing_stmt =
+            db.prepare("SELECT MAX(filed) FROM _filings WHERE symbol=?1 AND filed>?2")?;
+        let mut sub_stmt = db.prepare(
+            "SELECT MAX(filed_date) FROM _sec_submissions
+             WHERE symbol=?1 AND filed_date>?2 AND form IN ('10-K','10-Q','20-F','6-K','8-K')",
+        )?;
+
+        for (canonical, entry) in &latest_by_sym {
+            if entry.stance == Stance::Abandoned {
+                continue;
+            }
+            let mut reasons = Vec::new();
+            let mut latest_method_out = None;
+            if let Some(ref m_ts) = latest_method_updated {
+                if !entry.updated_at.trim().is_empty() && m_ts.as_str() > entry.updated_at.as_str()
+                {
+                    reasons.push(StalenessReason::MethodUpdated);
+                    latest_method_out = Some(m_ts.clone());
+                }
+            }
+
+            let mut newest_filing: Option<String> = None;
+            for candidate in [
+                cf_stmt
+                    .query_row(params![canonical, &entry.session_date], |r| {
+                        r.get::<_, Option<String>>(0)
+                    })
+                    .ok()
+                    .flatten(),
+                filing_stmt
+                    .query_row(params![canonical, &entry.session_date], |r| {
+                        r.get::<_, Option<String>>(0)
+                    })
+                    .ok()
+                    .flatten(),
+                sub_stmt
+                    .query_row(params![canonical, &entry.session_date], |r| {
+                        r.get::<_, Option<String>>(0)
+                    })
+                    .ok()
+                    .flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if newest_filing
+                    .as_deref()
+                    .is_none_or(|cur| candidate.as_str() > cur)
+                {
+                    newest_filing = Some(candidate);
+                }
+            }
+            if newest_filing.is_some() {
+                reasons.push(StalenessReason::NewFiling);
+            }
+
+            let mut price_move_pct = None;
+            if let Some(anchor) = entry.anchor_price.filter(|p| p.is_finite() && *p > 0.0) {
+                if let Some((_, latest_close)) = price_stmt
+                    .query_row(params![canonical, &entry.session_date], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                    })
+                    .optional()?
+                {
+                    let pct = ((latest_close - anchor) / anchor) * 100.0;
+                    if pct.abs() >= PRICE_MOVE_THRESHOLD_PCT {
+                        reasons.push(StalenessReason::PriceMove);
+                        price_move_pct = Some((pct * 10.0).round() / 10.0);
+                    }
+                }
+            }
+
+            if !reasons.is_empty() {
+                out.insert(
+                    entry.id.clone(),
+                    EntryStaleness {
+                        entry_id: entry.id.clone(),
+                        symbol: entry.symbol.clone(),
+                        reasons,
+                        price_move_pct,
+                        latest_filing_date: newest_filing,
+                        latest_method_updated_at: latest_method_out,
+                    },
+                );
+            }
+        }
+        Ok(())
+    });
+
+    out
+}
+
+pub fn enrich_bundle(bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
+    enrich_bundle_with_methods(bundle, warehouse, &[])
+}
+
+pub fn enrich_bundle_with_methods(
+    mut bundle: JournalBundle,
+    warehouse: &Warehouse,
+    methods: &[crate::methods::Method],
+) -> JournalBundle {
     let today = if bundle.as_of_date.is_empty() {
         us_eastern_today()
     } else {
@@ -1131,7 +1332,14 @@ pub fn enrich_bundle(mut bundle: JournalBundle, warehouse: &Warehouse) -> Journa
     };
     bundle.as_of_date = today.clone();
     bundle.holdings = crate::portfolio::journal_holdings_summary(warehouse).unwrap_or_default();
+    if let Ok((hist, ever_held)) =
+        crate::portfolio::journal_historical_holdings(warehouse, &bundle.entries)
+    {
+        bundle.historical_holdings = hist;
+        bundle.ever_held_symbols = ever_held;
+    }
     bundle.realizations = compute_realizations(&bundle.entries, warehouse, &today);
+    bundle.stale_entries = compute_staleness(&bundle.entries, methods, warehouse);
     bundle
 }
 
@@ -2725,5 +2933,70 @@ mod tests {
         );
         db.delete_entity_link(&link.id).unwrap();
         assert!(db.save_journal_entry(saved_nvda, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn computes_input_staleness_for_method_updates_new_filings_and_price_moves() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+        let wh = Warehouse::open(Path::new(":memory:")).unwrap();
+
+        let mut nvda = sample_entry("NVDA", "2026-01-10", Stance::Holding);
+        nvda.anchor_price = Some(100.0);
+        let nvda = db.save_journal_entry(nvda, false).unwrap().unwrap();
+
+        let mut aband = sample_entry("MU", "2026-01-10", Stance::Abandoned);
+        aband.anchor_price = Some(100.0);
+        let aband = db.save_journal_entry(aband, false).unwrap().unwrap();
+
+        // Populate warehouse with >=10% price move and a newer filing for NVDA, plus big move for MU (ignored because abandoned).
+        wh.with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at) VALUES('NVDA','2026-02-01',116.5,'2026-02-01T00:00:00Z')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at) VALUES('MU','2026-02-01',135.0,'2026-02-01T00:00:00Z')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO _sec_submissions(symbol,accession,form,filed_date,report_date,primary_document,items,description,doc_url,observed_at)
+                 VALUES('NVDA','0001-26-0001','10-Q','2026-02-05','2025-12-31','doc.htm','','Q4','https://www.sec.gov/doc.htm','2026-02-05T00:00:00Z')",
+                [],
+            )
+        })
+        .unwrap();
+
+        // Enabled rule updated AFTER entry.updated_at triggers MethodUpdated.
+        let rule = crate::methods::Method {
+            id: "r1".into(),
+            revision: 1,
+            kind: crate::methods::Kind::Rule,
+            title: "Margin rule".into(),
+            body: "Check margin".into(),
+            group: String::new(),
+            tags: vec![],
+            scope: String::new(),
+            quote: String::new(),
+            enabled: true,
+            constraints: None,
+            clauses: vec![],
+            updated_at: "2099-01-01T00:00:00Z".into(),
+        };
+
+        let bundle = enrich_bundle_with_methods(
+            db.journal_bundle_as_of("2026-02-10").unwrap(),
+            &wh,
+            &[rule],
+        );
+        let nvda_stale = bundle
+            .stale_entries
+            .get(&nvda.id)
+            .expect("NVDA should be stale");
+        assert!(nvda_stale.reasons.contains(&StalenessReason::MethodUpdated));
+        assert!(nvda_stale.reasons.contains(&StalenessReason::NewFiling));
+        assert!(nvda_stale.reasons.contains(&StalenessReason::PriceMove));
+        assert_eq!(nvda_stale.price_move_pct, Some(16.5));
+        assert_eq!(nvda_stale.latest_filing_date.as_deref(), Some("2026-02-05"));
+        assert!(!bundle.stale_entries.contains_key(&aband.id));
     }
 }

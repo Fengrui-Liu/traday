@@ -99,6 +99,14 @@ pub(super) const PIT_VIEWS: &[PitView] = &[
         latest_by: None,
     },
     PitView {
+        public: "portfolio_holdings_history",
+        internal: "_portfolio_holdings_history",
+        date_col: None,
+        columns: Some(crate::portfolio::PUBLIC_HOLDING_HISTORY_COLUMNS),
+        hidden: &["batch_id"],
+        latest_by: None,
+    },
+    PitView {
         public: "portfolio_cash",
         internal: "_portfolio_cash",
         date_col: None,
@@ -255,6 +263,7 @@ pub(crate) async fn execute(ctx: Context<'_>, mut req: SqlQueryArgs) -> Result<V
             | "company_financials"
             | "company_financial_metrics"
             | "portfolio_holdings"
+            | "portfolio_holdings_history"
             | "portfolio_cash"
             | "portfolio_snapshots"
             | "portfolio_plans"

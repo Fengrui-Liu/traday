@@ -41,9 +41,11 @@ pub(crate) fn list_journal(
     state: State<store::Store>,
     sources: State<Arc<sources::Sources>>,
 ) -> Result<journal::JournalBundle> {
-    Ok(journal::enrich_bundle(
+    let methods = state.methods(None).unwrap_or_default();
+    Ok(journal::enrich_bundle_with_methods(
         state.journal_bundle()?,
         &sources.warehouse,
+        &methods,
     ))
 }
 #[tauri::command]

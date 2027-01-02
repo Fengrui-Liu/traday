@@ -118,3 +118,36 @@ pub(crate) async fn test_data_source_key(
         _ => Err("error.dataSourceNoKeyTest".into()),
     }
 }
+
+#[tauri::command]
+pub(crate) fn local_mcp_status(
+    mgr: State<crate::local_mcp::LocalMcpManager>,
+) -> crate::local_mcp::LocalMcpStatus {
+    mgr.status()
+}
+
+#[tauri::command]
+pub(crate) async fn start_local_mcp(
+    mgr: State<'_, crate::local_mcp::LocalMcpManager>,
+    sources: State<'_, Arc<sources::Sources>>,
+    store: State<'_, store::Store>,
+    port: Option<u16>,
+) -> Result<crate::local_mcp::LocalMcpStatus> {
+    mgr.start(sources.inner().clone(), store.inner().clone(), port)
+        .await
+}
+
+#[tauri::command]
+pub(crate) fn stop_local_mcp(
+    mgr: State<crate::local_mcp::LocalMcpManager>,
+) -> crate::local_mcp::LocalMcpStatus {
+    mgr.stop()
+}
+
+#[tauri::command]
+pub(crate) fn local_mcp_client_config(
+    mgr: State<crate::local_mcp::LocalMcpManager>,
+    client: String,
+) -> Result<String> {
+    mgr.client_config(&client)
+}

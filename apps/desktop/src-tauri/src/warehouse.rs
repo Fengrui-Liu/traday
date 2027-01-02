@@ -219,7 +219,7 @@ PRAGMA trusted_schema=OFF;
 ";
 
 #[cfg(test)]
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 fn table_columns(
     c: &Connection,
@@ -502,6 +502,46 @@ const WAREHOUSE_MIGRATIONS: &[crate::db_migrations::Migration] = &[
                     [],
                 )?;
             }
+            Ok(())
+        },
+    },
+    crate::db_migrations::Migration {
+        version: 8,
+        name: "add_portfolio_holdings_history",
+        run: |tx| {
+            tx.execute_batch(include_str!("../sql/datasets.sql"))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO _portfolio_holdings_history(
+                    account_key, as_of, position_key, broker, account_id, symbol,
+                    asset_class, market, currency, quantity, market_value,
+                    weight_pct, unrealized_pnl, unrealized_pnl_pct, batch_id, observed_at
+                 )
+                 SELECT
+                    account_key, as_of, position_key, broker, account_id, symbol,
+                    asset_class, market, currency, quantity, market_value,
+                    weight_pct, unrealized_pnl, unrealized_pnl_pct, batch_id, observed_at
+                 FROM _portfolio_holdings",
+                [],
+            )?;
+            // Mark only backfilled (account_key, as_of) dates as having captured holdings history;
+            // older legacy _portfolio_snapshots remain unmarked so historical queries treat them as unknown.
+            tx.execute(
+                "INSERT OR IGNORE INTO _portfolio_holdings_history_days(account_key, as_of, batch_id, observed_at)
+                 SELECT account_key, as_of, MAX(batch_id), MAX(observed_at)
+                 FROM _portfolio_holdings
+                 GROUP BY account_key, as_of",
+                [],
+            )?;
+            // Also mark a latest snapshot with 0 positions when no current holdings rows exist for that account.
+            tx.execute(
+                "INSERT OR IGNORE INTO _portfolio_holdings_history_days(account_key, as_of, batch_id, observed_at)
+                 SELECT s.account_key, s.as_of, s.batch_id, s.observed_at
+                 FROM _portfolio_snapshots s
+                 WHERE s.positions_count = 0
+                   AND s.as_of = (SELECT MAX(as_of) FROM _portfolio_snapshots WHERE account_key = s.account_key)
+                   AND NOT EXISTS (SELECT 1 FROM _portfolio_holdings h WHERE h.account_key = s.account_key)",
+                [],
+            )?;
             Ok(())
         },
     },

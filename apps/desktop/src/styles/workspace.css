@@ -2507,6 +2507,133 @@
   z-index: 5;
   overflow-wrap: anywhere;
 }
+
+/* Inline MetricTerm accessible tooltips */
+.metric-term {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  cursor: help;
+  outline: none;
+}
+.metric-term-text {
+  border-bottom: 1px dotted color-mix(in srgb, var(--muted) 65%, transparent);
+}
+.metric-term:focus-visible .metric-term-text {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.metric-term-tip {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 240px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 450;
+  line-height: 1.45;
+  white-space: normal;
+  text-align: left;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.14);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 40;
+  transition: opacity 120ms ease;
+}
+.metric-term:hover .metric-term-tip,
+.metric-term:focus-visible .metric-term-tip {
+  opacity: 1;
+  visibility: visible;
+}
+
+/* Local Read-Only MCP Server Settings Card */
+.local-mcp-card {
+  margin: 0;
+  padding: 12px 18px;
+  border-top: 1px solid var(--hair);
+  background: transparent;
+}
+.local-mcp-card > .settings-sub-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+}
+.local-mcp-card > .settings-sub-summary::-webkit-details-marker {
+  display: none;
+}
+.local-mcp-head-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+}
+.local-mcp-head-title .jm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.local-mcp-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.local-mcp-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.local-mcp-controls > input {
+  max-width: 170px;
+}
+.local-mcp-live {
+  padding: 10px 12px;
+  border: 1px solid var(--hair);
+  border-radius: 9px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.local-mcp-endpoint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+}
+.local-mcp-endpoint code {
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--page);
+  border: 1px solid var(--hair);
+}
+.local-mcp-copy-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.local-mcp-security {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
 @container (max-width:640px) {
   .dashboard-title.work-title {
     padding: 14px;

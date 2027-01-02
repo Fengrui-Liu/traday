@@ -6,6 +6,8 @@ export type TableInput = { name: string, url: string, path: string, };
 
 export type McpInput = { name: string, url: string, authHeader: string, };
 
+export type LocalMcpStatus = { running: boolean, url?: string | null, port?: number | null, readOnly: boolean, toolCount: number, toolNames: Array<string>, };
+
 export type HttpConnectionInput = { baseUrl: string, model: string, localOnly?: boolean, };
 
 export type BrokerageStatus = "connected" | "needs_auth" | "configured" | "error";
@@ -114,6 +116,10 @@ export type JournalTicker = { symbol: string, companyName: string, pe?: number |
 
 export type JournalHolding = { symbol: string, broker: string, accountCount: number, quantity: number, currency: string, marketValue?: number | null, weightPct?: number | null, unrealizedPnl?: number | null, unrealizedPnlPct?: number | null, asOf: string, };
 
+export type HistoricalHoldingStatus = "held" | "cleared" | "not_held";
+
+export type HistoricalHolding = { status: HistoricalHoldingStatus, asOf: string, broker: string, quantity?: number | null, weightPct?: number | null, unrealizedPnlPct?: number | null, };
+
 export type RealizationStatus = "pending" | "matured" | "missing_price";
 
 export type RealizationTier = "bear" | "base" | "bull";
@@ -126,7 +132,11 @@ export type ConditionEvaluation = { claimId: string, role: ConditionRole, statem
 
 export type JournalRealization = { status: RealizationStatus, targetDate: string, horizonDays?: number | null, horizonUnit: HorizonUnit, comparabilityKey: string, daysRemaining?: number | null, anchorPrice?: number | null, realizedDate?: string | null, realizedPrice?: number | null, realizedReturnPct?: number | null, nearestTier?: RealizationTier | null, claimRealizations: Array<ClaimRealization>, conditionEvaluations: Array<ConditionEvaluation>, };
 
-export type JournalBundle = { asOfDate: string, entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, holdings: Array<JournalHolding>, realizations: { [key in string]: JournalRealization }, reviewDueIds: Array<string>, links: Array<EntityLink>, };
+export type StalenessReason = "method_updated" | "new_filing" | "price_move";
+
+export type EntryStaleness = { entryId: string, symbol: string, reasons: Array<StalenessReason>, priceMovePct?: number | null, latestFilingDate?: string | null, latestMethodUpdatedAt?: string | null, };
+
+export type JournalBundle = { asOfDate: string, entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, holdings: Array<JournalHolding>, historicalHoldings: { [key in string]: HistoricalHolding }, everHeldSymbols: Array<string>, realizations: { [key in string]: JournalRealization }, staleEntries: { [key in string]: EntryStaleness }, reviewDueIds: Array<string>, links: Array<EntityLink>, };
 
 export type JournalProposal = { symbol: string, companyName?: string, sessionDate: string, stance: Stance, direction?: ResearchDirection | null, conviction?: Conviction | null, anchorPrice?: number | null, anchorObservedAt?: string, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetHorizonUnit: HorizonUnit, targetDate?: string, targetCalendarVersion?: string, summary: string, analysis?: string, invalidation?: string, reviewDate?: string, reviewNote?: string, claims: Array<ResearchClaim>, methodLinks: Array<MethodLinkInput>, quote?: string, };
 
