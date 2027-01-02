@@ -43,6 +43,12 @@ export function tabForMethodKind(kind: MethodTab | Kind): MethodTab {
   return "rule"
 }
 
+export function selectActiveProfile(items: Method[], selectedId = "") {
+  const profiles = items.filter((m) => m.kind === "profile")
+  const active = profiles.find((m) => m.id === selectedId) ?? profiles[0]
+  return { profiles, active }
+}
+
 export function fresh(kind: Kind): Method {
   return {
     id: crypto.randomUUID(),

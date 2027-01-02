@@ -79,6 +79,45 @@ function isoDateMs(iso: string): number | null {
   return Number.isFinite(ms) ? ms : null
 }
 
+/**
+ * Maps a disclosure/event date onto the exact piecewise-linear X coordinate scale
+ * defined by the plotted session points so catalyst markers stay aligned with
+ * unevenly spaced journal sessions.
+ */
+export function interpolateSessionX(
+  dateIso: string,
+  sessionDates: readonly string[],
+  xStart: number,
+  xEnd: number,
+): number | null {
+  if (sessionDates.length < 2) return null
+  const targetMs = isoDateMs(dateIso)
+  if (targetMs === null) return null
+
+  const anchors: Array<{ ms: number; x: number }> = []
+  sessionDates.forEach((rawDate, idx) => {
+    const ms = isoDateMs(rawDate)
+    if (ms === null) return
+    const x = xStart + (idx / (sessionDates.length - 1)) * (xEnd - xStart)
+    anchors.push({ ms, x })
+  })
+  if (anchors.length < 2) return null
+  if (targetMs < anchors[0].ms || targetMs > anchors[anchors.length - 1].ms) return null
+
+  for (let i = 0; i < anchors.length - 1; i++) {
+    const left = anchors[i]
+    const right = anchors[i + 1]
+    if (targetMs === left.ms) return left.x
+    if (targetMs === right.ms) return right.x
+    if (targetMs > left.ms && targetMs < right.ms) {
+      const span = right.ms - left.ms
+      if (span <= 0) return left.x
+      return left.x + ((targetMs - left.ms) / span) * (right.x - left.x)
+    }
+  }
+  return null
+}
+
 export function PriceTargetChart({
   entry,
   history,
@@ -270,9 +309,8 @@ function TrajectorySvg({
     basePath = segs.join(" ")
   }
 
-  // Map catalyst disclosure markers (publishedDate || date) onto the plotted session date range.
-  const firstMs = points.length >= 2 ? isoDateMs(points[0].sessionDate) : null
-  const lastMs = points.length >= 2 ? isoDateMs(points[points.length - 1].sessionDate) : null
+  // Map catalyst disclosure markers (publishedDate || date) onto the plotted session coordinates.
+  const sessionDates = points.map((item) => item.sessionDate)
   const catalystMarkers: Array<{
     key: string
     x: number
@@ -280,19 +318,18 @@ function TrajectorySvg({
     publishedDate: string
     eventDate: string
   }> = []
-  if (firstMs !== null && lastMs !== null && lastMs > firstMs) {
+  if (points.length >= 2) {
     const seen = new Set<string>()
     for (const c of entry.catalysts) {
       const plotDate = c.publishedDate || c.date
-      const ms = isoDateMs(plotDate)
-      if (ms === null || ms < firstMs || ms > lastMs) continue
+      const x = interpolateSessionX(plotDate, sessionDates, xStart, xEnd)
+      if (x === null) continue
       const dedup = `${plotDate}|${c.title}`
       if (seen.has(dedup)) continue
       seen.add(dedup)
-      const ratio = (ms - firstMs) / (lastMs - firstMs)
       catalystMarkers.push({
         key: dedup,
-        x: xStart + ratio * (xEnd - xStart),
+        x,
         title: c.title,
         publishedDate: c.publishedDate,
         eventDate: c.date,

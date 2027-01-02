@@ -22,7 +22,7 @@ import {
   type MatrixFilters,
 } from "../src/features/journal"
 import { applyAssistantPrefill, findVisibleAssistantInput } from "../src/features/assistant/composerInput"
-import { selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
+import { interpolateSessionX, selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
 import { clearDerivedClaimTargetDates, updateDistributionHorizon } from "../src/features/journal/ClaimsEditor"
 import { NEWS_CUSTOM_TAG, NEWS_MACRO_TAG } from "../src/features/news/types"
 
@@ -693,5 +693,18 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       "2026-12-31",
     )
     expect(afterSessionChange[2]).toEqual(conditionClaim)
+  })
+
+  it("positions catalyst disclosure markers on the same coordinate scale as unevenly spaced sessions", () => {
+    const sessions = ["2026-01-01", "2026-01-02", "2026-01-31"]
+    // Session coordinates are x = 54, 384, 714.
+    expect(interpolateSessionX("2026-01-01", sessions, 54, 714)).toBeCloseTo(54, 4)
+    expect(interpolateSessionX("2026-01-02", sessions, 54, 714)).toBeCloseTo(384, 4)
+    expect(interpolateSessionX("2026-01-31", sessions, 54, 714)).toBeCloseTo(714, 4)
+    // Mid-segment between Jan 2 (x=384) and Jan 31 (x=714): 14/29 of segment length 330.
+    expect(interpolateSessionX("2026-01-16", sessions, 54, 714)).toBeCloseTo(384 + (14 / 29) * 330, 4)
+    // Out-of-range dates are omitted.
+    expect(interpolateSessionX("2025-12-31", sessions, 54, 714)).toBeNull()
+    expect(interpolateSessionX("2026-02-01", sessions, 54, 714)).toBeNull()
   })
 })

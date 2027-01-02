@@ -37,6 +37,7 @@ import type { EntityLink, JournalEntry } from "../../lib/ipc/generated"
 import {
   fresh,
   matchesMethod,
+  selectActiveProfile,
   type ConstraintMode,
   type Method,
   type MethodEditorState,
@@ -1182,8 +1183,18 @@ export function MethodsPage({
     }
   }, [tab, editingStrategy, profileDraft])
 
+  useEffect(() => {
+    if (profileDraft && library.selected && library.selected !== profileDraft.id) {
+      setProfileDraft(null)
+      setProfileError("")
+    }
+  }, [library.selected, profileDraft])
+
   const ruleItems = useMemo(() => items.filter((m) => m.kind === "rule" || m.kind === "experience"), [items])
-  const profileItem = useMemo(() => items.find((m) => m.kind === "profile"), [items])
+  const { profiles: profileItems, active: activeProfile } = useMemo(
+    () => selectActiveProfile(items, library.selected),
+    [items, library.selected],
+  )
 
   const visibleRules = useMemo(
     () =>
@@ -1197,7 +1208,7 @@ export function MethodsPage({
   const index = useRef<HTMLDivElement>(null)
   useEffect(() => {
     index.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" })
-  }, [activeRule?.id])
+  }, [activeRule?.id, activeProfile?.id])
 
   function startEditStrategy() {
     if (!strategy) return
@@ -1294,11 +1305,11 @@ export function MethodsPage({
       >
         {t("methods.create.rule")}
       </Button>
-    ) : profileDraft ? undefined : profileItem ? (
+    ) : profileDraft ? undefined : activeProfile ? (
       <Button
         size="small"
         disabled={loading || !!error}
-        onClick={() => startEditProfile(profileItem)}
+        onClick={() => startEditProfile(activeProfile)}
         iconLeft={<Pencil size={13} />}
       >
         {t("methods.editProfile")}
@@ -1351,6 +1362,7 @@ export function MethodsPage({
             onClick={() => library.select("profile")}
           >
             {t("methods.kind.profile")}
+            {profileItems.length > 1 && <span>{profileItems.length}</span>}
           </button>
         </div>
 
@@ -1419,7 +1431,62 @@ export function MethodsPage({
             </Button>
           </div>
         ) : tab === "profile" ? (
-          profileDraft ? (
+          profileItems.length > 1 ? (
+            <div className="method-layout">
+              <div className="method-index" ref={index}>
+                {profileItems.map((m) => (
+                  <Button
+                    key={m.id}
+                    size="small"
+                    variant="tertiary"
+                    aria-pressed={activeProfile?.id === m.id}
+                    className="method-row"
+                    onClick={() => {
+                      setProfileDraft(null)
+                      setProfileError("")
+                      library.setSelected(m.id)
+                      refer(undefined)
+                    }}
+                  >
+                    <span className="method-row-title">
+                      {m.enabled && <i />}
+                      {m.title}
+                    </span>
+                    <small>{[m.group, ...m.tags].filter(Boolean).join(" · ") || m.scope || m.body}</small>
+                  </Button>
+                ))}
+              </div>
+              {profileDraft ? (
+                <ProfileInlineEditor
+                  draft={profileDraft}
+                  setDraft={setProfileDraft}
+                  presets={presets}
+                  saving={library.busy}
+                  error={profileError}
+                  onCancel={() => {
+                    setProfileDraft(null)
+                    setProfileError("")
+                  }}
+                  onSave={() => void saveInlineProfile()}
+                />
+              ) : (
+                activeProfile && (
+                  <Detail
+                    key={activeProfile.id + "-" + activeProfile.revision}
+                    item={activeProfile}
+                    library={library}
+                    ask={ask}
+                    notify={notify}
+                    journalEntries={journalEntries}
+                    onOpenEntry={onOpenEntry}
+                    onOpenDay={onOpenDay}
+                    onOpenPlans={onOpenPlans}
+                    onEditOverride={() => startEditProfile(activeProfile)}
+                  />
+                )
+              )}
+            </div>
+          ) : profileDraft ? (
             <div className="method-layout single">
               <ProfileInlineEditor
                 draft={profileDraft}
@@ -1434,11 +1501,11 @@ export function MethodsPage({
                 onSave={() => void saveInlineProfile()}
               />
             </div>
-          ) : profileItem ? (
+          ) : activeProfile ? (
             <div className="method-layout single">
               <Detail
-                key={profileItem.id + "-" + profileItem.revision}
-                item={profileItem}
+                key={activeProfile.id + "-" + activeProfile.revision}
+                item={activeProfile}
                 library={library}
                 ask={ask}
                 notify={notify}
@@ -1446,7 +1513,7 @@ export function MethodsPage({
                 onOpenEntry={onOpenEntry}
                 onOpenDay={onOpenDay}
                 onOpenPlans={onOpenPlans}
-                onEditOverride={() => startEditProfile(profileItem)}
+                onEditOverride={() => startEditProfile(activeProfile)}
               />
             </div>
           ) : (
