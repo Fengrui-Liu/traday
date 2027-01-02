@@ -742,16 +742,30 @@ async fn closes_for_risk_checks_freshness_even_with_130_cached_bars_and_falls_ba
         "stale _sync cursor must be revalidated even when >=130 cached bars exist"
     );
 
-    // When sync fails (providers disabled), closes_for_risk retains cached local bars as fallback.
+    // When an enabled provider hits a transient sync failure (e.g. host cooldown), closes_for_risk
+    // retains cached local bars from authorized providers as fallback.
     let db = crate::store::open(std::path::Path::new(":memory:")).unwrap();
     online
-        .set_source(&db, 0, "yahoo".into(), Some(false))
+        .set_source(&db, 0, "stooq".into(), Some(false))
         .unwrap();
+    let far_future_ms = (Utc::now() + chrono::TimeDelta::hours(1)).timestamp_millis();
     online
-        .set_source(&db, 1, "stooq".into(), Some(false))
+        .warehouse
+        .with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO _limits(host,next_ms,retry_ms,failures,day,requests)
+                 VALUES('query1.finance.yahoo.com',?1,?1,3,?2,100)",
+                rusqlite::params![far_future_ms, today.to_string()],
+            )?;
+            c.execute(
+                "UPDATE _sync SET next_check=0 WHERE resource='yahoo/NVDA'",
+                [],
+            )?;
+            Ok(())
+        })
         .unwrap();
     online.session.lock().unwrap().prices.clear();
-    let fallback = online.closes_for_risk(&["NVDA".into()], 2).await;
+    let fallback = online.closes_for_risk(&["NVDA".into()], 1).await;
     assert_eq!(fallback["NVDA"].len(), 135);
 
     // Every accepted symbol (> 40) must be loaded rather than silently truncated at 40.
@@ -770,6 +784,18 @@ async fn closes_for_risk_checks_freshness_even_with_130_cached_bars_and_falls_ba
             Ok(())
         })
         .unwrap();
-    let all_closes = online.closes_for_risk(&many_syms, 2).await;
+    let all_closes = online.closes_for_risk(&many_syms, 1).await;
     assert_eq!(all_closes.len(), 45);
+
+    // When all quote providers (both yahoo and stooq) are explicitly disabled, closes_for_risk
+    // must NOT read cached stock_daily rows from those disabled providers.
+    online
+        .set_source(&db, 1, "yahoo".into(), Some(false))
+        .unwrap();
+    online.session.lock().unwrap().prices.clear();
+    let denied = online.closes_for_risk(&["NVDA".into()], 2).await;
+    assert!(
+        denied.is_empty(),
+        "disabled yahoo/stooq must not leak cached stock_daily closes"
+    );
 }

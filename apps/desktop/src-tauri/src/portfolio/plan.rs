@@ -464,7 +464,14 @@ pub(crate) async fn evaluate_target_portfolio(
         eval.rows.iter().map(|r| r.symbol.as_str()),
     )
     .unwrap_or_default();
-    let latest_journal = latest_journal_by_symbol(active_store);
+    let journal_enabled = sources
+        .source_configured_enabled("journal", epoch)
+        .unwrap_or(false);
+    let latest_journal = if journal_enabled {
+        latest_journal_by_symbol(active_store)
+    } else {
+        BTreeMap::new()
+    };
     evaluate_policy_clauses(
         &policy_bundle.clauses,
         &mut eval,
@@ -739,6 +746,7 @@ pub fn compare_portfolio_plan(
         &current.weights,
         prev_plan.as_ref(),
         &plan.allocations,
+        None,
     );
     Ok(PortfolioPlanComparison {
         as_of: current
@@ -779,6 +787,7 @@ fn compute_diff_and_bridge(
     current_weights: &[PositionWeight],
     previous_plan: Option<&PortfolioPlan>,
     targets: &[PlanAllocation],
+    allowed_price_sources: Option<&[&str]>,
 ) -> (Vec<PlanDiffRow>, ScenarioBridge) {
     let curr_map: BTreeMap<String, f64> = current_weights
         .iter()
@@ -814,20 +823,39 @@ fn compute_diff_and_bridge(
         .cloned()
         .collect();
 
-    let latest_closes: BTreeMap<String, f64> = warehouse
-        .with(|db| {
-            let mut out = BTreeMap::new();
-            let mut stmt = db.prepare(
-                "SELECT close FROM stock_daily WHERE symbol=?1 ORDER BY trade_date DESC LIMIT 1",
-            )?;
-            for sym in &all_syms {
-                if let Some(c) = stmt.query_row([sym], |r| r.get::<_, f64>(0)).optional()? {
-                    out.insert(sym.clone(), c);
+    let (allow_yahoo, allow_stooq) = match allowed_price_sources {
+        None => (1_i64, 1_i64),
+        Some(list) => (
+            i64::from(list.contains(&"yahoo")),
+            i64::from(list.contains(&"stooq")),
+        ),
+    };
+    let latest_closes: BTreeMap<String, f64> = if allow_yahoo == 0 && allow_stooq == 0 {
+        BTreeMap::new()
+    } else {
+        warehouse
+            .with(|db| {
+                let mut out = BTreeMap::new();
+                let mut stmt = db.prepare(
+                    "SELECT close FROM stock_daily
+                     WHERE symbol=?1
+                       AND ((?2 = 1 AND source = 'yahoo') OR (?3 = 1 AND source = 'stooq'))
+                     ORDER BY trade_date DESC LIMIT 1",
+                )?;
+                for sym in &all_syms {
+                    if let Some(c) = stmt
+                        .query_row(params![sym, allow_yahoo, allow_stooq], |r| {
+                            r.get::<_, f64>(0)
+                        })
+                        .optional()?
+                    {
+                        out.insert(sym.clone(), c);
+                    }
                 }
-            }
-            Ok(out)
-        })
-        .unwrap_or_default();
+                Ok(out)
+            })
+            .unwrap_or_default()
+    };
 
     let mut comp_keys = BTreeSet::new();
     let mut missing_symbols = Vec::new();
@@ -1047,12 +1075,14 @@ pub async fn build_portfolio_plan_proposal(
     let prev_plan = latest_active_plans(&sources.warehouse, &scope, 1)?
         .into_iter()
         .next();
+    let price_sources = sources.configured_price_sources(epoch).unwrap_or_default();
     let (diff_rows, scenario_bridge) = compute_diff_and_bridge(
         &sources.warehouse,
         &outcome.latest_journal,
         &current.weights,
         prev_plan.as_ref(),
         &normalized_allocs,
+        Some(price_sources.as_slice()),
     );
 
     Ok(PortfolioPlanProposal {
@@ -1336,6 +1366,7 @@ pub(crate) fn query_plan_diff(
     store: Option<&crate::store::Store>,
     broker: Option<Broker>,
     account_id: Option<&str>,
+    allowed_price_sources: Option<&[&str]>,
 ) -> Result<Value> {
     let mut eff_broker = broker;
     let mut eff_account = trim_opt(account_id).map(str::to_owned);
@@ -1373,6 +1404,7 @@ pub(crate) fn query_plan_diff(
         &current.weights,
         prev,
         &latest.allocations,
+        allowed_price_sources,
     );
     let rows: Vec<Value> = diff_rows
         .iter()

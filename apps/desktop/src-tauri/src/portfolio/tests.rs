@@ -826,6 +826,13 @@ async fn portfolio_risk_and_rebalance_check_enforce_profile_constraints() {
             stmt.execute(params!["AAPL", d, pa])?;
             stmt.execute(params!["NVDA", d, pn])?;
         }
+        // Keep Yahoo authorized while placing its host in cooldown so the test uses cached bars without HTTP.
+        let far_future_ms = (Utc::now() + chrono::TimeDelta::hours(24)).timestamp_millis();
+        conn.execute(
+            "INSERT OR REPLACE INTO _limits(host,next_ms,retry_ms,failures,day,requests)
+             VALUES('query1.finance.yahoo.com',?1,?1,3,'2026-10-01',100)",
+            params![far_future_ms],
+        )?;
         Ok(())
     })
     .unwrap();
@@ -836,7 +843,7 @@ async fn portfolio_risk_and_rebalance_check_enforce_profile_constraints() {
     assert_eq!(summary[0].weight_pct, Some(60.0));
 
     let cfg: crate::sources::Config =
-        serde_json::from_value(json!({"disabled": ["yahoo", "stooq"], "feeds": []})).unwrap();
+        serde_json::from_value(json!({"disabled": ["stooq"], "feeds": []})).unwrap();
     let sources = crate::sources::Sources::with_warehouse(true, cfg, wh, &dir)
         .unwrap()
         .with_store(db);

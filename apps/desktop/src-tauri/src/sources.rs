@@ -555,6 +555,31 @@ impl Sources {
         self.access(epoch)?;
         Ok(plan)
     }
+    /// Checks whether a data source is enabled in user configuration at `epoch`, without
+    /// requiring online network access (used for local cached/workspace reads).
+    pub(crate) fn source_configured_enabled(&self, id: &str, epoch: u64) -> Result<bool> {
+        let s = self.session.lock().unwrap();
+        if s.epoch != epoch {
+            return Err("error.sourceAuthChanged".into());
+        }
+        Ok(!s.config.disabled.contains(id))
+    }
+
+    pub(crate) fn configured_price_sources(&self, epoch: u64) -> Result<Vec<&'static str>> {
+        let s = self.session.lock().unwrap();
+        if s.epoch != epoch {
+            return Err("error.sourceAuthChanged".into());
+        }
+        let mut out = Vec::with_capacity(2);
+        if !s.config.disabled.contains("yahoo") {
+            out.push("yahoo");
+        }
+        if !s.config.disabled.contains("stooq") {
+            out.push("stooq");
+        }
+        Ok(out)
+    }
+
     pub(crate) fn source_enabled(&self, id: &str, epoch: u64) -> Result<bool> {
         let s = self.session.lock().unwrap();
         if s.epoch != epoch || !s.online {
@@ -720,14 +745,21 @@ impl Sources {
         value
     }
 
-    /// Loads daily closes for portfolio risk calculations. When online, refreshes via
-    /// `history` (which honors `_sync` freshness stamps and skips HTTP when cached bars are
-    /// already fresh) and falls back to cached local bars if synchronization fails.
+    /// Loads daily closes for portfolio risk calculations strictly from enabled quote providers
+    /// (`yahoo` / `stooq`). When online, refreshes via `history` (which honors `_sync` freshness
+    /// stamps and skips HTTP when cached bars are already fresh) and falls back to cached local
+    /// bars from enabled providers only; returns empty when no quote provider is enabled.
     pub(crate) async fn closes_for_risk(
         &self,
         symbols: &[String],
         epoch: u64,
     ) -> BTreeMap<String, BTreeMap<String, f64>> {
+        let Ok(price_sources) = self.configured_price_sources(epoch) else {
+            return BTreeMap::new();
+        };
+        if price_sources.is_empty() {
+            return BTreeMap::new();
+        }
         let online = self.access(epoch).unwrap_or(false);
         let since = Utc::now().date_naive() - chrono::Months::new(16);
         let mut out = BTreeMap::new();
@@ -744,18 +776,19 @@ impl Sources {
                 .iter()
                 .map(|sym| {
                     let sym = sym.clone();
+                    let allowed = price_sources.clone();
                     Box::pin(async move {
                         let hist = if online {
                             match self.history(&sym, epoch).await {
                                 Ok(h) => self
-                                    .local_bars(&sym, since)
+                                    .local_bars_for_sources(&sym, since, &allowed)
                                     .ok()
                                     .filter(|bars| !bars.is_empty())
                                     .or(Some(h)),
-                                Err(_) => self.local_bars(&sym, since).ok(),
+                                Err(_) => self.local_bars_for_sources(&sym, since, &allowed).ok(),
                             }
                         } else {
-                            self.local_bars(&sym, since).ok()
+                            self.local_bars_for_sources(&sym, since, &allowed).ok()
                         };
                         (sym, hist)
                     })

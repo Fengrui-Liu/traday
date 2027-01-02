@@ -409,11 +409,19 @@ pub(crate) fn source() -> ConnectionSource {
                 }),
                 |ctx, args: PlanDiffQueryArgs| {
                     Box::pin(async move {
+                        let journal_enabled = ctx.sources.source_enabled("journal", ctx.epoch)?;
+                        let price_sources = ctx.sources.enabled_price_sources(ctx.epoch)?;
+                        let journal_store = if journal_enabled {
+                            ctx.sources.store.as_ref()
+                        } else {
+                            None
+                        };
                         query_plan_diff(
                             &ctx.sources.warehouse,
-                            ctx.sources.store.as_ref(),
+                            journal_store,
                             args.broker,
                             args.account_id.as_deref(),
+                            Some(price_sources.as_slice()),
                         )
                     })
                 },

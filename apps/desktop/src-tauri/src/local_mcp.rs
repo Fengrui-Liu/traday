@@ -1031,6 +1031,89 @@ mod tests {
         );
         assert!(!tables_disabled.to_string().contains("portfolio_holdings"));
 
+        // 8. Re-enable `portfolio` while keeping `yahoo` and `stooq` disabled, seed a holding and
+        //    40 days of cached Yahoo closes, restart MCP, and confirm `portfolio_risk` returns
+        //    `insufficient_data` instead of leaking analytics from disabled quote providers.
+        let ep_re = sources.epoch();
+        sources
+            .set_source(&store, ep_re, "portfolio".into(), Some(true))
+            .unwrap();
+        let today_d = chrono::Utc::now().date_naive();
+        sources
+            .warehouse
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO _portfolio_holdings(
+                        account_key,position_key,broker,account_id,symbol,underlying,name,asset_class,
+                        market,currency,quantity,avg_cost,market_price,cost_basis,market_value,
+                        unrealized_pnl,unrealized_pnl_pct,as_of,batch_id,observed_at
+                     ) VALUES(
+                        'ibkr:U1','AAPL:equity','ibkr','U1','AAPL','AAPL','Apple','equity',
+                        'US','USD',10.0,100.0,130.0,1000.0,1300.0,
+                        300.0,30.0,?1,'pb1','2026-02-01T00:00:00Z'
+                     )",
+                    [today_d.format("%Y-%m-%d").to_string()],
+                )?;
+                c.execute(
+                    "INSERT INTO _portfolio_snapshots(
+                        account_key,as_of,broker,account_id,account_name,account_type,base_currency,
+                        net_liquidation,total_cash,market_value,unrealized_pnl,positions_count,
+                        source_provider,notes,batch_id,observed_at
+                     ) VALUES(
+                        'ibkr:U1',?1,'ibkr','U1','Main','margin','USD',
+                        1500.0,200.0,1300.0,300.0,1,
+                        'test','','pb1','2026-02-01T00:00:00Z'
+                     )",
+                    [today_d.format("%Y-%m-%d").to_string()],
+                )?;
+                for i in 1..=45_i64 {
+                    let d = (today_d - chrono::Duration::days(i))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    let close = 100.0 + (i as f64) * 0.5 + if i % 2 == 0 { 1.0 } else { -1.0 };
+                    c.execute(
+                        "INSERT OR REPLACE INTO stock_daily(symbol,trade_date,close,observed_at,source)
+                         VALUES('AAPL',?1,?2,'2026-02-01T00:00:00Z','yahoo')",
+                        rusqlite::params![d, close],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let restarted3 = mgr
+            .start(sources.clone(), store.clone(), Some(0))
+            .await
+            .unwrap();
+        let url3 = restarted3.url.unwrap();
+        let cfg3 = mgr.client_config("http").unwrap();
+        let token3 = cfg3
+            .lines()
+            .find_map(|l| l.strip_prefix("Authorization: Bearer "))
+            .unwrap()
+            .to_owned();
+
+        let risk_no_quotes: Value = client
+            .post(&url3)
+            .bearer_auth(&token3)
+            .json(&json!({"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"portfolio_risk","arguments":{"connection":"portfolio"}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            risk_no_quotes["result"]["isError"], false,
+            "risk_no_quotes={risk_no_quotes}"
+        );
+        assert_eq!(
+            risk_no_quotes["result"]["structuredContent"]["status"],
+            "insufficient_data",
+            "portfolio_risk must not compute volatility from disabled yahoo/stooq cached rows: {risk_no_quotes}"
+        );
+        assert!(risk_no_quotes["result"]["structuredContent"]["annualizedVolatilityPct"].is_null());
+
         let stopped = mgr.stop();
         assert!(!stopped.running);
         assert!(mgr.client_config("claude").is_err());

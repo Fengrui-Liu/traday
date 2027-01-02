@@ -373,22 +373,32 @@ pub(crate) fn indicator_tool() -> SourceTool {
                     }
                     None => None,
                 };
-                let latest_earnings = ctx
-                    .sources
-                    .warehouse
-                    .with(|db| {
-                        db.query_row(
-                            "SELECT report_date, eps_estimate, eps_actual
-                             FROM earnings_calendar
-                             WHERE symbol=?1 AND eps_actual IS NOT NULL
-                             ORDER BY report_date DESC LIMIT 1",
-                            [&symbol],
-                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<f64>>(2)?)),
-                        )
-                        .optional()
-                    })
-                    .ok()
-                    .flatten();
+                let finnhub_enabled = ctx.sources.source_enabled("finnhub", ctx.epoch)?;
+                let latest_earnings = if finnhub_enabled {
+                    ctx.sources
+                        .warehouse
+                        .with(|db| {
+                            db.query_row(
+                                "SELECT report_date, eps_estimate, eps_actual
+                                 FROM earnings_calendar
+                                 WHERE symbol=?1 AND eps_actual IS NOT NULL
+                                 ORDER BY report_date DESC LIMIT 1",
+                                [&symbol],
+                                |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, Option<f64>>(1)?,
+                                        r.get::<_, Option<f64>>(2)?,
+                                    ))
+                                },
+                            )
+                            .optional()
+                        })
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
                 let bench_ref = bench_data.as_ref().map(|(s, h)| (s.as_str(), h));
                 let mut out = compute_indicators_from_history(
                     &symbol,
