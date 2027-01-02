@@ -29,7 +29,7 @@ import {
   type Stance,
 } from "./index"
 import type { JournalDayEditorState, JournalEntryEditorState, JournalStore } from "./useJournal"
-import { ClaimsEditor } from "./ClaimsEditor"
+import { ClaimsEditor, clearDerivedClaimTargetDates } from "./ClaimsEditor"
 
 function numOrNull(raw: string): number | null {
   const trimmed = raw.trim()
@@ -96,6 +96,7 @@ export function JournalEntryModal({
           : old.targetHorizonUnit === "us_trading_days" && old.targetHorizonDays
             ? ""
             : old.targetDate,
+      claims: clearDerivedClaimTargetDates(old.claims),
     }))
   }
 

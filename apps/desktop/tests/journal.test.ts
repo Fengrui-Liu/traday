@@ -23,6 +23,7 @@ import {
 } from "../src/features/journal"
 import { applyAssistantPrefill, findVisibleAssistantInput } from "../src/features/assistant/composerInput"
 import { selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
+import { clearDerivedClaimTargetDates, updateDistributionHorizon } from "../src/features/journal/ClaimsEditor"
 import { NEWS_CUSTOM_TAG, NEWS_MACRO_TAG } from "../src/features/news/types"
 
 const defaultFilters: MatrixFilters = DEFAULT_MATRIX_FILTERS
@@ -637,5 +638,60 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(noPrices.base).toBe(115)
     expect(noPrices.bull).toBe(350)
     expect(noPrices.clipped).toEqual([])
+  })
+
+  it("clears derived distribution claim target dates when horizon or session date changes", () => {
+    const savedDist = {
+      kind: "distribution" as const,
+      id: "dist-1",
+      metric: "price",
+      role: "valuation",
+      horizonDays: 90,
+      horizonUnit: "calendar_days" as const,
+      targetDate: "2026-06-30",
+      calendarVersion: "cal-v1",
+      outcomes: [
+        { label: "Bear", value: 80, probabilityPct: 25, assumptions: [] },
+        { label: "Base", value: 100, probabilityPct: 50, assumptions: [] },
+        { label: "Bull", value: 125, probabilityPct: 25, assumptions: [] },
+      ],
+      comparabilityKey: "price:calendar_days:90",
+    }
+
+    const updatedDays = updateDistributionHorizon(savedDist, { horizonDays: 180 })
+    expect(updatedDays.horizonDays).toBe(180)
+    expect(updatedDays.targetDate).toBe("")
+    expect(updatedDays.calendarVersion).toBe("")
+
+    const updatedUnit = updateDistributionHorizon(savedDist, { horizonUnit: "us_trading_days" })
+    expect(updatedUnit.horizonUnit).toBe("us_trading_days")
+    expect(updatedUnit.targetDate).toBe("")
+    expect(updatedUnit.calendarVersion).toBe("")
+
+    const fixedDateDist = {
+      ...savedDist,
+      id: "dist-fixed",
+      horizonDays: null,
+      targetDate: "2026-12-31",
+      calendarVersion: "",
+    }
+    const conditionClaim = {
+      kind: "condition" as const,
+      id: "cond-1",
+      role: "invalidation" as const,
+      statement: "Breaks below $80",
+      metric: "price",
+      op: "lte" as const,
+      threshold: 80,
+      validUntil: "2026-06-30",
+      fillProbabilityPct: null,
+      status: "pending" as const,
+    }
+    const afterSessionChange = clearDerivedClaimTargetDates([savedDist, fixedDateDist, conditionClaim])
+    expect(afterSessionChange[0].kind === "distribution" && afterSessionChange[0].targetDate).toBe("")
+    expect(afterSessionChange[1].kind === "distribution" && afterSessionChange[1].targetDate).toBe(
+      "2026-12-31",
+    )
+    expect(afterSessionChange[2]).toEqual(conditionClaim)
   })
 })

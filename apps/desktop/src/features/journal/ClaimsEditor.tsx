@@ -21,6 +21,24 @@ function parseNum(raw: string): number | null {
   return Number.isFinite(n) ? n : null
 }
 
+export function updateDistributionHorizon(
+  claim: Extract<ResearchClaim, { kind: "distribution" }>,
+  patch: { horizonDays?: number | null; horizonUnit?: HorizonUnit },
+): Extract<ResearchClaim, { kind: "distribution" }> {
+  return {
+    ...claim,
+    ...patch,
+    targetDate: "",
+    calendarVersion: "",
+  }
+}
+
+export function clearDerivedClaimTargetDates(claims: ResearchClaim[]): ResearchClaim[] {
+  return claims.map((c) =>
+    c.kind === "distribution" && c.horizonDays != null ? { ...c, targetDate: "", calendarVersion: "" } : c,
+  )
+}
+
 function nextId(prefix: string, existing: ResearchClaim[]): string {
   let n = existing.length + 1
   const used = new Set(existing.map((c) => c.id))
@@ -178,7 +196,10 @@ export function ClaimsEditor({
                         max={1095}
                         value={claim.horizonDays ?? ""}
                         onChange={(e) =>
-                          updateClaim(idx, { ...claim, horizonDays: parseNum(e.target.value) })
+                          updateClaim(
+                            idx,
+                            updateDistributionHorizon(claim, { horizonDays: parseNum(e.target.value) }),
+                          )
                         }
                       />
                     </label>
@@ -189,11 +210,12 @@ export function ClaimsEditor({
                         fullWidth
                         value={claim.horizonUnit}
                         onChange={(e) =>
-                          updateClaim(idx, {
-                            ...claim,
-                            horizonUnit: e.target.value as HorizonUnit,
-                            targetDate: "",
-                          })
+                          updateClaim(
+                            idx,
+                            updateDistributionHorizon(claim, {
+                              horizonUnit: e.target.value as HorizonUnit,
+                            }),
+                          )
                         }
                       >
                         <option value="calendar_days">{t("journal.horizonUnit.calendar_days")}</option>
