@@ -49,21 +49,16 @@ import { normalizeClausesForSave, PolicyClausesEditor, PolicyClausesStrip } from
 import { getStylePresets, type StylePreset } from "./presets"
 import { Modal } from "../../components/Modal"
 
-const CORE_CONSTRAINT_FIELDS = [
+const CONSTRAINT_FIELDS = [
   ["minCashWeightPct", "methods.constraints.minCash", false, "%"],
+  ["minPositionWeightPct", "methods.constraints.minWeight", false, "%"],
   ["maxPositionWeightPct", "methods.constraints.maxWeight", false, "%"],
   ["maxHoldings", "methods.constraints.maxHoldings", true, ""],
-] as const
-
-const ADVANCED_CONSTRAINT_FIELDS = [
-  ["minPositionWeightPct", "methods.constraints.minWeight", false, "%"],
-  ["maxOneWayTurnoverPct", "methods.constraints.maxTurnover", false, "%"],
-  ["maxWeightChangePctPoints", "methods.constraints.maxDelta", false, "pp"],
   ["maxNewPositions", "methods.constraints.maxNew", true, ""],
   ["maxAdjustedPositions", "methods.constraints.maxAdjusted", true, ""],
+  ["maxOneWayTurnoverPct", "methods.constraints.maxTurnover", false, "%"],
+  ["maxWeightChangePctPoints", "methods.constraints.maxDelta", false, "pp"],
 ] as const
-
-const CONSTRAINT_FIELDS = [...CORE_CONSTRAINT_FIELDS, ...ADVANCED_CONSTRAINT_FIELDS] as const
 
 const EMPTY_CONSTRAINTS: PortfolioConstraints = {
   mode: "none",
@@ -992,8 +987,8 @@ function ProfileInlineEditor({
               </Select>
             </div>
             {constraints.mode !== "none" && (
-              <div className="method-constraints-core-grid">
-                {CORE_CONSTRAINT_FIELDS.map(([field, labelKey, isInt]) => (
+              <div className="method-constraints-grid">
+                {CONSTRAINT_FIELDS.map(([field, labelKey, isInt]) => (
                   <label key={field}>
                     {t(labelKey)}
                     <Input

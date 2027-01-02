@@ -321,11 +321,6 @@
   margin: 0;
   line-height: 1.5;
 }
-.method-constraints-core-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
 .method-advanced-box {
   margin: 10px 0 4px;
   border: 1px solid var(--hair);
@@ -2524,7 +2519,7 @@
     gap: 10px;
   }
   .method-presets-cards,
-  .method-constraints-core-grid {
+  .method-constraints-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .method-index {
