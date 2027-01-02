@@ -5,9 +5,9 @@ use crate::{
     calendar::{us_eastern_today, HorizonUnit},
     journal::{
         enrich_bundle_for_journal_tool, primary_comparability_key, ConditionEvalStatus, Conviction,
-        JournalDayProposal, JournalEntry, JournalHolding, JournalProposal, JournalTicker,
-        RealizationStatus, RealizationTier, ResearchDirection, ReviewVerdict, StalenessReason,
-        Stance,
+        JournalDayProposal, JournalEnrichScope, JournalEntry, JournalHolding, JournalProposal,
+        JournalTicker, RealizationStatus, RealizationTier, ResearchDirection, ReviewVerdict,
+        StalenessReason, Stance,
     },
     links::{EntityKind, EntityLinkQuery, LinkRelation},
 };
@@ -192,12 +192,22 @@ pub(crate) fn source() -> ConnectionSource {
                         let portfolio_enabled = ctx
                             .sources
                             .source_enabled("portfolio", ctx.epoch)?;
+                        let sec_enabled = ctx.sources.source_enabled("sec", ctx.epoch)?;
+                        let financials_enabled =
+                            ctx.sources.source_enabled("financials", ctx.epoch)?;
+                        let price_sources = ctx.sources.enabled_price_sources(ctx.epoch)?;
+                        let enrich_scope = JournalEnrichScope {
+                            allow_portfolio: portfolio_enabled,
+                            allow_sec: sec_enabled,
+                            allow_financials: financials_enabled,
+                            allowed_price_sources: Some(price_sources.clone()),
+                        };
                         let bundle = enrich_bundle_for_journal_tool(
                             store.journal_bundle()?,
                             &ctx.sources.warehouse,
                             &methods,
                             protocol_updated_at.as_deref(),
-                            portfolio_enabled,
+                            &enrich_scope,
                         );
                         let today = bundle.as_of_date.clone();
                         let due_ids: BTreeSet<&str> =
@@ -252,33 +262,56 @@ pub(crate) fn source() -> ConnectionSource {
                         let truncated = selected.len() > limit;
                         selected.truncate(limit);
 
-                        // Fetch latest cached local close + trade_date strictly from stock_daily (never fall back silently to stale anchor_price).
-                        let latest_prices: BTreeMap<String, (String, f64)> = ctx
-                            .sources
-                            .warehouse
-                            .with(|db| {
-                                let mut out = BTreeMap::new();
-                                let mut stmt = db.prepare(
-                                    "SELECT trade_date, close FROM stock_daily WHERE symbol=?1 ORDER BY trade_date DESC LIMIT 1",
-                                )?;
-                                for entry in &selected {
-                                    let canonical =
-                                        crate::sources::Sources::canonical_symbol(&entry.symbol);
-                                    if out.contains_key(&canonical) {
-                                        continue;
-                                    }
-                                    if let Some(pair) = stmt
-                                        .query_row([&canonical], |r| {
-                                            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-                                        })
-                                        .optional()?
-                                    {
-                                        out.insert(canonical, pair);
-                                    }
-                                }
-                                Ok(out)
-                            })
-                            .unwrap_or_default();
+                        // Fetch latest cached local close + trade_date strictly from authorized
+                        // stock_daily sources (never fall back silently to stale anchor_price or
+                        // read from disabled quote providers).
+                        let allow_yahoo = i64::from(price_sources.contains(&"yahoo"));
+                        let allow_stooq = i64::from(price_sources.contains(&"stooq"));
+                        let latest_prices: BTreeMap<String, (String, f64)> =
+                            if allow_yahoo == 0 && allow_stooq == 0 {
+                                BTreeMap::new()
+                            } else {
+                                ctx.sources
+                                    .warehouse
+                                    .with(|db| {
+                                        let mut out = BTreeMap::new();
+                                        let mut stmt = db.prepare(
+                                            "SELECT trade_date, close FROM stock_daily
+                                             WHERE symbol=?1
+                                               AND ((?2 = 1 AND source = 'yahoo') OR (?3 = 1 AND source = 'stooq'))
+                                             ORDER BY trade_date DESC LIMIT 1",
+                                        )?;
+                                        for entry in &selected {
+                                            let canonical =
+                                                crate::sources::Sources::canonical_symbol(
+                                                    &entry.symbol,
+                                                );
+                                            if out.contains_key(&canonical) {
+                                                continue;
+                                            }
+                                            if let Some(pair) = stmt
+                                                .query_row(
+                                                    rusqlite::params![
+                                                        &canonical,
+                                                        allow_yahoo,
+                                                        allow_stooq
+                                                    ],
+                                                    |r| {
+                                                        Ok((
+                                                            r.get::<_, String>(0)?,
+                                                            r.get::<_, f64>(1)?,
+                                                        ))
+                                                    },
+                                                )
+                                                .optional()?
+                                            {
+                                                out.insert(canonical, pair);
+                                            }
+                                        }
+                                        Ok(out)
+                                    })
+                                    .unwrap_or_default()
+                            };
 
                         let rows: Vec<JournalEntryRow<'_>> = selected
                             .into_iter()

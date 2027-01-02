@@ -700,6 +700,44 @@ mod tests {
             .unwrap();
 
         let sources = Arc::new(Sources::new(true).with_store(store.clone()));
+        // Seed an AAPL journal entry plus cached SEC, financials, and Yahoo daily price rows
+        // after its session date so we can verify disabled sources never leak via journal_entries.
+        let entry: crate::journal::JournalEntry = serde_json::from_value(json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "revision": 0,
+            "symbol": "AAPL",
+            "sessionDate": "2026-01-10",
+            "stance": "holding",
+            "anchorPrice": 100.0,
+            "anchorObservedAt": "2026-01-10T21:00:00Z",
+            "summary": "Core holding",
+            "invalidation": "",
+            "tags": [],
+            "claims": [],
+            "updatedAt": ""
+        }))
+        .unwrap();
+        store.save_journal_entry(entry, false).unwrap();
+        sources
+            .warehouse
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,source)
+                     VALUES('AAPL','2026-02-01',130.0,'2026-02-01T21:00:00Z','yahoo')",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO _sec_submissions(symbol,accession,form,filed_date,report_date,primary_document,items,description,doc_url,observed_at)
+                     VALUES('AAPL','0001-26-0009','10-Q','2026-02-05','2025-12-31','doc.htm','','Q1','https://www.sec.gov/doc.htm','2026-02-05T00:00:00Z')",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO _company_financials(symbol,fiscal_year,fiscal_period,basis,period_end,filed_date,currency,form,accession,source_url,source_type,reported_by,verification,notes,batch_id,observed_at)
+                     VALUES('AAPL',2026,'Q1','GAAP','2025-12-31','2026-02-06','USD','10-Q','0001-26-0009','https://www.sec.gov/doc.htm','sec_filing','test','sec_matched','','b1','2026-02-06T00:00:00Z')",
+                    [],
+                )
+            })
+            .unwrap();
         // Disable `fred` BEFORE startup to verify enabling it later never silently expands access.
         let ep0 = sources.epoch();
         sources
@@ -820,6 +858,36 @@ mod tests {
             .to_string()
             .contains("SECRET PORTFOLIO TARGET AAPL 35%"));
 
+        // 5c. With sec/financials/yahoo enabled at startup, journal_entries includes live_price,
+        //     new_filing, and price_move.
+        let journal_enabled: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"journal_entries","arguments":{"connection":"journal","symbol":"AAPL"}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            journal_enabled["result"]["isError"], false,
+            "journal_enabled={journal_enabled}"
+        );
+        let j_en_rows = journal_enabled["result"]["structuredContent"]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(j_en_rows.len(), 1);
+        assert_eq!(j_en_rows[0]["live_price"], 130.0);
+        let en_reasons: Vec<&str> = j_en_rows[0]["stale_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(en_reasons.contains(&"new_filing"));
+        assert!(en_reasons.contains(&"price_move"));
+
         // 6. Enabling `fred` after startup bumps the permission epoch and MUST fail closed across
         //    shared query tools (`sqlite_tables`, `sqlite_query`, `journal_entries`, `macro_snapshot`),
         //    preventing silent scope expansion.
@@ -857,13 +925,18 @@ mod tests {
         assert!(!mgr.status().running);
         assert!(mgr.client_config("claude").is_err());
 
-        // 7. Disable `portfolio` and restart MCP: `list_portfolio_plans` and `portfolio_holdings`
-        //    are excluded, `sqlite_tables` hides portfolio tables, and `entity_links` filters out
-        //    `portfolio_plan` / `backs_allocation` links and their target-weight notes.
-        let ep2 = sources.epoch();
-        sources
-            .set_source(&store, ep2, "portfolio".into(), Some(false))
-            .unwrap();
+        // 7. Disable `portfolio`, `sec`, `financials`, `yahoo`, and `stooq` and restart MCP:
+        //    - `list_portfolio_plans` and `portfolio_holdings` are excluded
+        //    - `sqlite_tables` hides portfolio tables
+        //    - `entity_links` filters out `portfolio_plan` / `backs_allocation` links
+        //    - `journal_entries` does NOT leak `new_filing` / `price_move` / `live_price` from
+        //      cached SEC, financials, or Yahoo tables while those providers are disabled.
+        for src_id in ["portfolio", "sec", "financials", "yahoo", "stooq"] {
+            let ep = sources.epoch();
+            sources
+                .set_source(&store, ep, src_id.into(), Some(false))
+                .unwrap();
+        }
         let restarted = mgr
             .start(sources.clone(), store.clone(), Some(0))
             .await
@@ -905,6 +978,42 @@ mod tests {
         assert!(!links_disabled
             .to_string()
             .contains("SECRET PORTFOLIO TARGET AAPL 35%"));
+
+        let journal_disabled: Value = client
+            .post(&url2)
+            .bearer_auth(&token2)
+            .json(&json!({"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"journal_entries","arguments":{"connection":"journal","symbol":"AAPL"}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            journal_disabled["result"]["isError"], false,
+            "journal_disabled={journal_disabled}"
+        );
+        let j_rows = journal_disabled["result"]["structuredContent"]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(j_rows.len(), 1);
+        assert!(j_rows[0]["live_price"].is_null());
+        assert_eq!(j_rows[0]["price_source"], "missing");
+        assert!(j_rows[0]["holding_weight_pct"].is_null());
+        let reasons: Vec<&str> = j_rows[0]["stale_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            !reasons.contains(&"new_filing"),
+            "disabled sec/financials must not emit new_filing: {reasons:?}"
+        );
+        assert!(
+            !reasons.contains(&"price_move"),
+            "disabled yahoo/stooq must not emit price_move: {reasons:?}"
+        );
 
         let tables_disabled: Value = client
             .post(&url2)

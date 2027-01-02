@@ -1080,23 +1080,68 @@ fn nearest_target_tier(entry: &JournalEntry, realized_price: f64) -> Option<Real
 
 /// Evaluates target-date realization for all entries with a primary `target_date` or price
 /// `DistributionClaim` against `stock_daily` using US Eastern trading dates and a 7-day lag bound.
+#[derive(Clone, Debug)]
+pub struct JournalEnrichScope {
+    pub allow_portfolio: bool,
+    pub allow_sec: bool,
+    pub allow_financials: bool,
+    /// Enabled `stock_daily.source` values (`yahoo` / `stooq`). `None` allows all cached sources (local UI).
+    pub allowed_price_sources: Option<Vec<&'static str>>,
+}
+
+impl JournalEnrichScope {
+    pub fn unrestricted() -> Self {
+        Self {
+            allow_portfolio: true,
+            allow_sec: true,
+            allow_financials: true,
+            allowed_price_sources: None,
+        }
+    }
+
+    fn price_source_flags(&self) -> (i64, i64) {
+        match self.allowed_price_sources.as_deref() {
+            None => (1, 1),
+            Some(list) => (
+                i64::from(list.contains(&"yahoo")),
+                i64::from(list.contains(&"stooq")),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn compute_realizations(
     entries: &[JournalEntry],
     warehouse: &Warehouse,
     today: &str,
+) -> BTreeMap<String, JournalRealization> {
+    compute_realizations_with_scope(entries, warehouse, today, 1, 1)
+}
+
+fn compute_realizations_with_scope(
+    entries: &[JournalEntry],
+    warehouse: &Warehouse,
+    today: &str,
+    allow_yahoo: i64,
+    allow_stooq: i64,
 ) -> BTreeMap<String, JournalRealization> {
     let today_date = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok();
     let mut out = BTreeMap::new();
     const MAX_REALIZATION_LAG_DAYS: u64 = 7;
 
     let lookup = |sym: &str, target_date: &str, max_date: &str| -> Option<(String, f64)> {
+        if allow_yahoo == 0 && allow_stooq == 0 {
+            return None;
+        }
         warehouse
             .with(|db| {
                 db.query_row(
                     "SELECT trade_date, close FROM stock_daily
                      WHERE symbol=?1 AND trade_date>=?2 AND trade_date<=?3
+                       AND ((?4 = 1 AND source = 'yahoo') OR (?5 = 1 AND source = 'stooq'))
                      ORDER BY trade_date ASC LIMIT 1",
-                    params![sym, target_date, max_date],
+                    params![sym, target_date, max_date, allow_yahoo, allow_stooq],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
                 )
                 .optional()
@@ -1106,22 +1151,29 @@ pub fn compute_realizations(
     };
 
     let load_bars = |sym: &str, start_date: &str, end_date: &str| -> Vec<PriceBarSample> {
+        if allow_yahoo == 0 && allow_stooq == 0 {
+            return Vec::new();
+        }
         warehouse
             .with(|db| {
                 let mut stmt = db.prepare(
                     "SELECT trade_date, high, low, close FROM stock_daily
                      WHERE symbol=?1 AND trade_date>=?2 AND trade_date<=?3
+                       AND ((?4 = 1 AND source = 'yahoo') OR (?5 = 1 AND source = 'stooq'))
                      ORDER BY trade_date ASC",
                 )?;
                 let rows = stmt
-                    .query_map(params![sym, start_date, end_date], |r| {
-                        Ok(PriceBarSample {
-                            trade_date: r.get(0)?,
-                            high: r.get(1)?,
-                            low: r.get(2)?,
-                            close: r.get(3)?,
-                        })
-                    })?
+                    .query_map(
+                        params![sym, start_date, end_date, allow_yahoo, allow_stooq],
+                        |r| {
+                            Ok(PriceBarSample {
+                                trade_date: r.get(0)?,
+                                high: r.get(1)?,
+                                low: r.get(2)?,
+                                close: r.get(3)?,
+                            })
+                        },
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
@@ -1238,12 +1290,13 @@ fn scope_matches_symbol_or_tag(scope: &str, symbol: &str, tags: &[String]) -> bo
 /// Also returns `unchecked_symbols`: active symbols with an `anchor_price` that triggered no
 /// staleness reason and had no cached `stock_daily` bar after their observation floor (or hit a DB
 /// error), so the UI can distinguish "no fresh data" from "verified unchanged".
-pub fn compute_staleness(
+fn compute_staleness_with_scope(
     entries: &[JournalEntry],
     methods: &[crate::methods::Method],
     links: &[EntityLink],
     protocol_updated_at: Option<&str>,
     warehouse: &Warehouse,
+    scope: &JournalEnrichScope,
 ) -> (BTreeMap<String, EntryStaleness>, Vec<String>) {
     const PRICE_MOVE_THRESHOLD_PCT: f64 = 10.0;
 
@@ -1374,12 +1427,15 @@ pub fn compute_staleness(
         }
     };
 
+    let (allow_yahoo, allow_stooq) = scope.price_source_flags();
+    let allow_prices = allow_yahoo == 1 || allow_stooq == 1;
     let mut out = BTreeMap::new();
     let mut unchecked: BTreeSet<String> = BTreeSet::new();
     let db_res = warehouse.with(|db| -> rusqlite::Result<()> {
         let mut price_stmt = db.prepare(
             "SELECT trade_date, close FROM stock_daily
              WHERE symbol=?1 AND trade_date>?2
+               AND ((?3 = 1 AND source = 'yahoo') OR (?4 = 1 AND source = 'stooq'))
              ORDER BY trade_date DESC LIMIT 1",
         )?;
         let mut cf_stmt = db.prepare(
@@ -1403,28 +1459,39 @@ pub fn compute_staleness(
             }
 
             let mut newest_filing: Option<String> = None;
-            for candidate in [
+            let cf_candidate = if scope.allow_financials {
                 cf_stmt
                     .query_row(params![canonical, &entry.session_date], |r| {
                         r.get::<_, Option<String>>(0)
                     })
                     .ok()
-                    .flatten(),
+                    .flatten()
+            } else {
+                None
+            };
+            let filing_candidate = if scope.allow_sec {
                 filing_stmt
                     .query_row(params![canonical, &entry.session_date], |r| {
                         r.get::<_, Option<String>>(0)
                     })
                     .ok()
-                    .flatten(),
+                    .flatten()
+            } else {
+                None
+            };
+            let sub_candidate = if scope.allow_sec {
                 sub_stmt
                     .query_row(params![canonical, &entry.session_date], |r| {
                         r.get::<_, Option<String>>(0)
                     })
                     .ok()
-                    .flatten(),
-            ]
-            .into_iter()
-            .flatten()
+                    .flatten()
+            } else {
+                None
+            };
+            for candidate in [cf_candidate, filing_candidate, sub_candidate]
+                .into_iter()
+                .flatten()
             {
                 if newest_filing
                     .as_deref()
@@ -1440,18 +1507,21 @@ pub fn compute_staleness(
             let mut price_move_pct = None;
             let mut saw_fresh_price = false;
             let price_floor = price_floor_for_entry(entry);
-            if let Some(anchor) = entry.anchor_price.filter(|p| p.is_finite() && *p > 0.0) {
-                if let Some((_, latest_close)) = price_stmt
-                    .query_row(params![canonical, &price_floor], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-                    })
-                    .optional()?
-                {
-                    saw_fresh_price = true;
-                    let pct = ((latest_close - anchor) / anchor) * 100.0;
-                    if pct.abs() >= PRICE_MOVE_THRESHOLD_PCT {
-                        reasons.push(StalenessReason::PriceMove);
-                        price_move_pct = Some((pct * 10.0).round() / 10.0);
+            if allow_prices {
+                if let Some(anchor) = entry.anchor_price.filter(|p| p.is_finite() && *p > 0.0) {
+                    if let Some((_, latest_close)) = price_stmt
+                        .query_row(
+                            params![canonical, &price_floor, allow_yahoo, allow_stooq],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                        )
+                        .optional()?
+                    {
+                        saw_fresh_price = true;
+                        let pct = ((latest_close - anchor) / anchor) * 100.0;
+                        if pct.abs() >= PRICE_MOVE_THRESHOLD_PCT {
+                            reasons.push(StalenessReason::PriceMove);
+                            price_move_pct = Some((pct * 10.0).round() / 10.0);
+                        }
                     }
                 }
             }
@@ -1501,7 +1571,7 @@ fn enrich_bundle_with_options(
     warehouse: &Warehouse,
     methods: &[crate::methods::Method],
     protocol_updated_at: Option<&str>,
-    include_holdings: bool,
+    scope: &JournalEnrichScope,
     include_history: bool,
     include_staleness: bool,
 ) -> JournalBundle {
@@ -1511,7 +1581,7 @@ fn enrich_bundle_with_options(
         bundle.as_of_date.clone()
     };
     bundle.as_of_date = today.clone();
-    if include_holdings {
+    if scope.allow_portfolio {
         bundle.holdings = crate::portfolio::journal_holdings_summary(warehouse).unwrap_or_default();
         if include_history {
             if let Ok((hist, ever_held)) =
@@ -1522,15 +1592,23 @@ fn enrich_bundle_with_options(
             }
         }
     }
-    bundle.realizations = compute_realizations(&bundle.entries, warehouse, &today);
+    let (allow_yahoo, allow_stooq) = scope.price_source_flags();
+    bundle.realizations = compute_realizations_with_scope(
+        &bundle.entries,
+        warehouse,
+        &today,
+        allow_yahoo,
+        allow_stooq,
+    );
     bundle.comparability_keys = compute_comparability_keys(&bundle.entries);
     if include_staleness {
-        let (stale, unchecked) = compute_staleness(
+        let (stale, unchecked) = compute_staleness_with_scope(
             &bundle.entries,
             methods,
             &bundle.links,
             protocol_updated_at,
             warehouse,
+            scope,
         );
         bundle.stale_entries = stale;
         bundle.stale_unchecked_symbols = unchecked;
@@ -1540,11 +1618,27 @@ fn enrich_bundle_with_options(
 
 #[cfg(test)]
 pub fn enrich_bundle(bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
-    enrich_bundle_with_options(bundle, warehouse, &[], None, true, true, true)
+    enrich_bundle_with_options(
+        bundle,
+        warehouse,
+        &[],
+        None,
+        &JournalEnrichScope::unrestricted(),
+        true,
+        true,
+    )
 }
 
 pub fn enrich_bundle_for_assistant(bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
-    enrich_bundle_with_options(bundle, warehouse, &[], None, true, false, false)
+    enrich_bundle_with_options(
+        bundle,
+        warehouse,
+        &[],
+        None,
+        &JournalEnrichScope::unrestricted(),
+        false,
+        false,
+    )
 }
 
 pub fn enrich_bundle_for_ui(
@@ -1558,7 +1652,7 @@ pub fn enrich_bundle_for_ui(
         warehouse,
         methods,
         protocol_updated_at,
-        true,
+        &JournalEnrichScope::unrestricted(),
         true,
         true,
     )
@@ -1569,14 +1663,14 @@ pub fn enrich_bundle_for_journal_tool(
     warehouse: &Warehouse,
     methods: &[crate::methods::Method],
     protocol_updated_at: Option<&str>,
-    include_holdings: bool,
+    scope: &JournalEnrichScope,
 ) -> JournalBundle {
     enrich_bundle_with_options(
         bundle,
         warehouse,
         methods,
         protocol_updated_at,
-        include_holdings,
+        scope,
         false,
         true,
     )
@@ -3428,5 +3522,45 @@ mod tests {
             .stale_entries
             .get(&edited.id)
             .is_some_and(|s| s.reasons.contains(&StalenessReason::MethodUpdated)));
+
+        // Cross-source permission scoping: disabling sec, financials, and price sources suppresses
+        // NewFiling and PriceMove evidence from cached tables.
+        let restricted = enrich_bundle_for_journal_tool(
+            db.journal_bundle_as_of("2026-02-10").unwrap(),
+            &wh,
+            &[],
+            None,
+            &JournalEnrichScope {
+                allow_portfolio: false,
+                allow_sec: false,
+                allow_financials: false,
+                allowed_price_sources: Some(Vec::new()),
+            },
+        );
+        assert!(
+            !restricted.stale_entries.contains_key(&nvda.id),
+            "disabled sec/financials/prices must not emit NewFiling or PriceMove for NVDA"
+        );
+        let stooq_only = enrich_bundle_for_journal_tool(
+            db.journal_bundle_as_of("2026-02-10").unwrap(),
+            &wh,
+            &[],
+            None,
+            &JournalEnrichScope {
+                allow_portfolio: false,
+                allow_sec: true,
+                allow_financials: false,
+                allowed_price_sources: Some(vec!["stooq"]),
+            },
+        );
+        let nvda_sec_only = stooq_only
+            .stale_entries
+            .get(&nvda.id)
+            .expect("SEC enabled should still detect NewFiling");
+        assert!(nvda_sec_only.reasons.contains(&StalenessReason::NewFiling));
+        assert!(
+            !nvda_sec_only.reasons.contains(&StalenessReason::PriceMove),
+            "yahoo-sourced close must not trigger PriceMove when only stooq is enabled"
+        );
     }
 }
