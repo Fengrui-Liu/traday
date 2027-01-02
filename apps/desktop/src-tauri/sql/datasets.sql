@@ -33,12 +33,13 @@ CREATE TABLE IF NOT EXISTS stock_daily (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS stock_daily_date ON stock_daily(trade_date);
 
--- FRED macro time series (keyless official CSV).
+-- FRED & Macro Pulse macro time series (keyless official CSV/JSON).
 CREATE TABLE IF NOT EXISTS macro_series (
   series_id TEXT NOT NULL,
   obs_date TEXT NOT NULL,
   value REAL NOT NULL,
   observed_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'fred' CHECK(source IN ('fred', 'macro_pulse')),
   PRIMARY KEY(series_id, obs_date)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS macro_series_date ON macro_series(obs_date);

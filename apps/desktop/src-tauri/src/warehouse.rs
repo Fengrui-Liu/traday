@@ -510,6 +510,17 @@ const WAREHOUSE_MIGRATIONS: &[crate::db_migrations::Migration] = &[
         name: "add_portfolio_holdings_history",
         run: |tx| {
             tx.execute_batch(include_str!("../sql/datasets.sql"))?;
+            if !table_columns(tx, "macro_series")?.contains("source") {
+                tx.execute(
+                    "ALTER TABLE macro_series ADD COLUMN source TEXT NOT NULL DEFAULT 'fred' CHECK(source IN ('fred', 'macro_pulse'))",
+                    [],
+                )?;
+            }
+            tx.execute(
+                "UPDATE macro_series SET source='macro_pulse'
+                 WHERE series_id LIKE 'FRBSF_%' OR series_id LIKE 'BLS_%' OR series_id LIKE 'CNN_%'",
+                [],
+            )?;
             tx.execute(
                 "INSERT OR IGNORE INTO _portfolio_holdings_history(
                     account_key, as_of, position_key, broker, account_id, symbol,

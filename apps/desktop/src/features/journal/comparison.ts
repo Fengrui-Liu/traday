@@ -1,5 +1,5 @@
 import { workspacePrefs } from "../settings/preferences"
-import type { JournalEntry, JournalRealization } from "./types"
+import type { JournalEntry, JournalRealization, ResearchClaim } from "./types"
 
 export type ComparisonMode = "none" | "expected_return" | "downside_adjusted"
 
@@ -123,6 +123,19 @@ export type LocalComparisonScore = {
   usedDistribution: boolean
 }
 
+function horizonKey(
+  days: number | null | undefined,
+  unit: string | undefined,
+  targetDate: string | null | undefined,
+): string {
+  if (typeof days === "number" && Number.isFinite(days) && days > 0) {
+    return `${unit || "calendar_days"}:${days}`
+  }
+  const d = targetDate?.trim()
+  if (d) return `date:${d}`
+  return ""
+}
+
 /** Local read-only ranking heuristic (never persisted to SQLite or fed back as an AI conclusion). */
 export function computeLocalComparisonScore(
   entry: JournalEntry | undefined,
@@ -134,33 +147,51 @@ export function computeLocalComparisonScore(
   }
 
   let expectedReturnPct: number | null = null
-  let bearPrice: number | null = entry.targetBear ?? null
+  let bearPrice: number | null = null
   let usedDistribution = false
 
-  // Prefer a primary price distribution claim when scenario probabilities sum to ~100%.
-  const distClaim = (entry.claims ?? []).find(
-    (c) =>
-      c.kind === "distribution" &&
-      c.metric === "price" &&
-      c.outcomes.length >= 2 &&
-      c.outcomes.every((o) => Number.isFinite(o.value) && typeof o.probabilityPct === "number"),
-  )
-  if (distClaim && distClaim.kind === "distribution") {
-    const probSum = distClaim.outcomes.reduce((s, o) => s + (o.probabilityPct ?? 0), 0)
-    if (Math.abs(probSum - 100) <= 0.5) {
-      const evPrice = distClaim.outcomes.reduce((s, o) => s + o.value * ((o.probabilityPct ?? 0) / 100), 0)
-      expectedReturnPct = ((evPrice - refPrice) / refPrice) * 100
-      const minOutcome = Math.min(...distClaim.outcomes.map((o) => o.value))
-      if (bearPrice === null) bearPrice = minOutcome
-      usedDistribution = true
+  const primaryHorizon = horizonKey(entry.targetHorizonDays, entry.targetHorizonUnit, entry.targetDate)
+  const hasPrimaryTarget = typeof entry.targetBase === "number" && Number.isFinite(entry.targetBase)
+
+  // Only select a valuation price distribution that matches the primary forecast horizon,
+  // and derive both expected return and downside strictly from that same distribution.
+  const distClaim = (entry.claims ?? []).find((c) => {
+    if (c.kind !== "distribution") return false
+    if (c.metric.trim().toLowerCase() !== "price") return false
+    if (c.role.trim().toLowerCase() !== "valuation") return false
+    if (c.outcomes.length < 2) return false
+    if (
+      !c.outcomes.every(
+        (o) =>
+          Number.isFinite(o.value) &&
+          typeof o.probabilityPct === "number" &&
+          Number.isFinite(o.probabilityPct),
+      )
+    ) {
+      return false
     }
+    const probSum = c.outcomes.reduce((s, o) => s + (o.probabilityPct ?? 0), 0)
+    if (Math.abs(probSum - 100) > 0.5) return false
+
+    const distHorizon = horizonKey(c.horizonDays, c.horizonUnit, c.targetDate)
+    if (primaryHorizon) return distHorizon === primaryHorizon
+    if (hasPrimaryTarget) return distHorizon === ""
+    return true
+  })
+
+  if (distClaim && distClaim.kind === "distribution") {
+    const evPrice = distClaim.outcomes.reduce((s, o) => s + o.value * ((o.probabilityPct ?? 0) / 100), 0)
+    expectedReturnPct = ((evPrice - refPrice) / refPrice) * 100
+    bearPrice = Math.min(...distClaim.outcomes.map((o) => o.value))
+    usedDistribution = true
   }
 
   if (expectedReturnPct === null) {
-    if (entry.targetBase === null || entry.targetBase === undefined || !Number.isFinite(entry.targetBase)) {
+    if (!hasPrimaryTarget) {
       return null
     }
-    expectedReturnPct = ((entry.targetBase - refPrice) / refPrice) * 100
+    expectedReturnPct = ((entry.targetBase! - refPrice) / refPrice) * 100
+    bearPrice = entry.targetBear ?? null
   }
 
   const bearReturnPct =
@@ -182,9 +213,58 @@ export function computeLocalComparisonScore(
   }
 }
 
-/** True when an entry materially changed stance, direction, targets, or invalidation vs the prior session. */
+function claimSignature(claim: ResearchClaim): string {
+  if (claim.kind === "distribution") {
+    return JSON.stringify({
+      kind: "distribution",
+      metric: claim.metric.trim().toLowerCase(),
+      role: claim.role.trim().toLowerCase(),
+      horizonDays: claim.horizonDays ?? null,
+      horizonUnit: claim.horizonUnit,
+      // Only compare fixed targetDate when no rolling horizonDays is specified.
+      targetDate: claim.horizonDays == null ? claim.targetDate.trim() : "",
+      outcomes: claim.outcomes.map((o) => ({
+        label: o.label.trim(),
+        value: o.value,
+        probabilityPct: o.probabilityPct ?? null,
+        assumptions: o.assumptions.map((a) => a.trim()),
+      })),
+    })
+  }
+  if (claim.kind === "condition") {
+    return JSON.stringify({
+      kind: "condition",
+      role: claim.role,
+      statement: claim.statement.trim(),
+      metric: claim.metric?.trim() ?? null,
+      op: claim.op ?? null,
+      threshold: claim.threshold ?? null,
+      validUntil: claim.validUntil.trim(),
+      fillProbabilityPct: claim.fillProbabilityPct ?? null,
+      status: claim.status,
+    })
+  }
+  return JSON.stringify({
+    kind: "argument",
+    side: claim.side,
+    author: claim.author,
+    pricedIn: claim.pricedIn ?? null,
+    statement: claim.statement.trim(),
+    sourceUrl: claim.sourceUrl.trim(),
+  })
+}
+
+function claimsSignature(claims: readonly ResearchClaim[] | undefined): string {
+  return JSON.stringify((claims ?? []).map(claimSignature).sort())
+}
+
+/** True when an entry materially changed stance, direction, targets, forecast horizon, claims, or invalidation vs the prior session. */
 export function isEntryChangedFromPrev(entry: JournalEntry, prev: JournalEntry | null | undefined): boolean {
   if (!prev) return true
+  const fixedTargetDateChanged =
+    entry.targetHorizonDays == null &&
+    prev.targetHorizonDays == null &&
+    entry.targetDate.trim() !== prev.targetDate.trim()
   return (
     entry.stance !== prev.stance ||
     (entry.direction ?? null) !== (prev.direction ?? null) ||
@@ -192,6 +272,10 @@ export function isEntryChangedFromPrev(entry: JournalEntry, prev: JournalEntry |
     (entry.targetBear ?? null) !== (prev.targetBear ?? null) ||
     (entry.targetBase ?? null) !== (prev.targetBase ?? null) ||
     (entry.targetBull ?? null) !== (prev.targetBull ?? null) ||
-    entry.invalidation.trim() !== prev.invalidation.trim()
+    (entry.targetHorizonDays ?? null) !== (prev.targetHorizonDays ?? null) ||
+    entry.targetHorizonUnit !== prev.targetHorizonUnit ||
+    fixedTargetDateChanged ||
+    entry.invalidation.trim() !== prev.invalidation.trim() ||
+    claimsSignature(entry.claims) !== claimsSignature(prev.claims)
   )
 }

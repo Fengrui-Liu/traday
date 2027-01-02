@@ -269,7 +269,7 @@ fn read_local_series(
 ) -> Result<BTreeMap<String, f64>> {
     w.with(|c| {
         let mut stmt = c.prepare(
-            "SELECT obs_date, value FROM macro_series WHERE series_id=?1 ORDER BY obs_date",
+            "SELECT obs_date, value FROM macro_series WHERE series_id=?1 AND source='macro_pulse' ORDER BY obs_date",
         )?;
         let rows = stmt.query_map([series_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect()
@@ -282,11 +282,11 @@ fn upsert_series_rows(
     observed: &str,
 ) -> rusqlite::Result<()> {
     let mut stmt = tx.prepare(
-        "INSERT INTO macro_series(series_id,obs_date,value,observed_at)
-         VALUES(?1,?2,?3,?4)
+        "INSERT INTO macro_series(series_id,obs_date,value,observed_at,source)
+         VALUES(?1,?2,?3,?4,'macro_pulse')
          ON CONFLICT(series_id,obs_date) DO UPDATE SET
-           value=excluded.value, observed_at=excluded.observed_at
-         WHERE value!=excluded.value",
+           value=excluded.value, observed_at=excluded.observed_at, source=excluded.source
+         WHERE value!=excluded.value OR source!=excluded.source",
     )?;
     for (series_id, obs_date, val) in rows {
         stmt.execute(params![series_id, obs_date, val, observed])?;
@@ -570,8 +570,8 @@ mod tests {
             .warehouse
             .with(|c| {
                 c.execute(
-                    "INSERT INTO macro_series(series_id,obs_date,value,observed_at)
-                     VALUES(?1,'2026-03-01',62.5,'2026-03-01T00:00:00Z')",
+                    "INSERT INTO macro_series(series_id,obs_date,value,observed_at,source)
+                     VALUES(?1,'2026-03-01',62.5,'2026-03-01T00:00:00Z','macro_pulse')",
                     [CNN_FEAR_GREED_ID],
                 )?;
                 c.execute(

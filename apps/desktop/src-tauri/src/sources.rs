@@ -578,6 +578,21 @@ impl Sources {
         Ok(out)
     }
 
+    pub(crate) fn enabled_macro_sources(&self, epoch: u64) -> Result<Vec<&'static str>> {
+        let s = self.session.lock().unwrap();
+        if s.epoch != epoch || !s.online {
+            return Err("error.sourceAuthChanged".into());
+        }
+        let mut out = Vec::with_capacity(2);
+        if !s.config.disabled.contains("fred") {
+            out.push("fred");
+        }
+        if !s.config.disabled.contains("macro_pulse") {
+            out.push("macro_pulse");
+        }
+        Ok(out)
+    }
+
     pub(crate) fn authorized(&self, epoch: u64) -> Result<BTreeMap<String, String>> {
         let s = self.session.lock().unwrap();
         if s.epoch != epoch || !s.online {
@@ -614,10 +629,19 @@ impl Sources {
             tables.insert("portfolio_snapshots".into(), "持仓组合".into());
             tables.insert("portfolio_plans".into(), "持仓组合".into());
         }
-        if !s.config.disabled.contains("fred") {
-            tables.insert("macro_series".into(), "FRED".into());
-        } else if !s.config.disabled.contains("macro_pulse") {
-            tables.insert("macro_series".into(), "Macro Pulse".into());
+        let fred_on = !s.config.disabled.contains("fred");
+        let pulse_on = !s.config.disabled.contains("macro_pulse");
+        match (fred_on, pulse_on) {
+            (true, true) => {
+                tables.insert("macro_series".into(), "FRED / Macro Pulse".into());
+            }
+            (true, false) => {
+                tables.insert("macro_series".into(), "FRED".into());
+            }
+            (false, true) => {
+                tables.insert("macro_series".into(), "Macro Pulse".into());
+            }
+            (false, false) => {}
         }
         if !s.config.disabled.contains("treasury") {
             tables.insert("treasury_data".into(), "US Treasury".into());

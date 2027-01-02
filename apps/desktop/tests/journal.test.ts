@@ -785,7 +785,43 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(dDiff.baseDeltaPct).toBeNull()
 
     expect(isEntryChangedFromPrev(currSame, prev)).toBe(true)
-    expect(isEntryChangedFromPrev({ ...prev, id: "clone", sessionDate: "2026-01-15" }, prev)).toBe(false)
+    expect(
+      isEntryChangedFromPrev(
+        { ...prev, id: "clone", sessionDate: "2026-01-15", targetDate: "2026-05-20" },
+        { ...prev, targetDate: "2026-05-15" },
+      ),
+    ).toBe(false)
+    // Changing forecast horizon, calendar unit, fixed targetDate, or composable claims counts as a view shift.
+    expect(isEntryChangedFromPrev({ ...prev, targetHorizonDays: 180 }, prev)).toBe(true)
+    expect(isEntryChangedFromPrev({ ...prev, targetHorizonUnit: "calendar_days" }, prev)).toBe(true)
+    expect(
+      isEntryChangedFromPrev(
+        { ...prev, targetHorizonDays: null, targetDate: "2026-09-30" },
+        { ...prev, targetHorizonDays: null, targetDate: "2026-06-30" },
+      ),
+    ).toBe(true)
+    expect(
+      isEntryChangedFromPrev(
+        {
+          ...prev,
+          claims: [
+            {
+              kind: "condition",
+              id: "c1",
+              role: "invalidation",
+              statement: "Gross margin drops below 65%",
+              metric: null,
+              op: null,
+              threshold: null,
+              validUntil: "2026-06-30",
+              fillProbabilityPct: null,
+              status: "pending",
+            },
+          ],
+        },
+        prev,
+      ),
+    ).toBe(true)
 
     // Local read-only comparison formula is disabled by default.
     expect(computeLocalComparisonScore(currSame, 120, DEFAULT_COMPARISON_PREFS)).toBeNull()
@@ -803,6 +839,75 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     })
     // Bear 110 vs 120 => -8.33% downside => 10 - 1.5 * 8.333 = -2.5
     expect(downScore?.score).toBeCloseTo(-2.5, 1)
+
+    // A 5-day tactical distribution MUST NOT override a 90-day primary target or mix horizons.
+    const withTacticalAndValuation = {
+      ...freshEntry("NVDA", "2026-02-10"),
+      targetBear: 80,
+      targetBase: 130,
+      targetBull: 160,
+      targetHorizonDays: 90,
+      targetHorizonUnit: "calendar_days" as const,
+      claims: [
+        {
+          kind: "distribution" as const,
+          id: "tact-1",
+          metric: "price",
+          role: "tactical",
+          horizonDays: 5,
+          horizonUnit: "us_trading_days" as const,
+          targetDate: "",
+          calendarVersion: "",
+          comparabilityKey: "",
+          outcomes: [
+            { label: "Low", value: 90, probabilityPct: 50, assumptions: [] },
+            { label: "High", value: 100, probabilityPct: 50, assumptions: [] },
+          ],
+        },
+      ],
+    }
+    const ignoreTactical = computeLocalComparisonScore(withTacticalAndValuation, 100, {
+      mode: "expected_return",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    expect(ignoreTactical?.usedDistribution).toBe(false)
+    expect(ignoreTactical?.score).toBeCloseTo(30, 1)
+
+    // A matching-horizon valuation distribution IS used and derives BOTH EV and downside from itself.
+    const withMatchingValuation = {
+      ...withTacticalAndValuation,
+      claims: [
+        ...withTacticalAndValuation.claims,
+        {
+          kind: "distribution" as const,
+          id: "val-90",
+          metric: "price",
+          role: "valuation",
+          horizonDays: 90,
+          horizonUnit: "calendar_days" as const,
+          targetDate: "",
+          calendarVersion: "",
+          comparabilityKey: "",
+          outcomes: [
+            { label: "Bear", value: 90, probabilityPct: 25, assumptions: [] },
+            { label: "Base", value: 120, probabilityPct: 50, assumptions: [] },
+            { label: "Bull", value: 150, probabilityPct: 25, assumptions: [] },
+          ],
+        },
+      ],
+    }
+    const matchingDistScore = computeLocalComparisonScore(withMatchingValuation, 100, {
+      mode: "downside_adjusted",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    // EV = 0.25*90 + 0.5*120 + 0.25*150 = 120 (+20%); downside from same dist Bear=90 (-10%, NOT targetBear=80!)
+    // Score = 20 - 1.5 * 10 = 5.0
+    expect(matchingDistScore?.usedDistribution).toBe(true)
+    expect(matchingDistScore?.expectedReturnPct).toBeCloseTo(20, 1)
+    expect(matchingDistScore?.downsidePct).toBeCloseTo(10, 1)
+    expect(matchingDistScore?.score).toBeCloseTo(5, 1)
 
     const prompt = buildScopedResearchPrompt({
       includeMacro: true,

@@ -1268,3 +1268,113 @@ async fn yahoo_disabled_stooq_enabled_routes_us_symbols_without_contacting_yahoo
     assert!(both_off.contains("均未启用"), "{both_off}");
     assert_eq!(count(&s), 0);
 }
+
+#[tokio::test]
+async fn macro_series_filters_rows_by_enabled_source_and_blocks_main_bypass() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::open(&dir.path().join("traday.sqlite")).unwrap();
+    let s = reopen(&dir.path().join("datasets.sqlite"), Config::default());
+    s.warehouse
+        .with(|c| {
+            c.execute(
+                "INSERT INTO macro_series(series_id,obs_date,value,observed_at,source)
+                 VALUES('DGS10','2026-03-01',4.25,'2026-03-01T00:00:00Z','fred'),
+                       ('CNN_FEAR_GREED','2026-03-01',62.5,'2026-03-01T00:00:00Z','macro_pulse')",
+                [],
+            )
+        })
+        .unwrap();
+
+    let sql = |q: &str| json!({"connection": "warehouse", "sql": q});
+
+    // Both FRED and Macro Pulse enabled -> both rows visible.
+    let both = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT series_id, source FROM macro_series ORDER BY series_id"),
+            "",
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        both["rows"],
+        json!([
+            {"series_id": "CNN_FEAR_GREED", "source": "macro_pulse"},
+            {"series_id": "DGS10", "source": "fred"}
+        ])
+    );
+
+    // Disable FRED while Macro Pulse remains enabled -> FRED rows hidden, main.macro_series blocked.
+    s.set_source(&db, 0, "fred".to_string(), Some(false))
+        .unwrap();
+    let pulse_only = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT series_id, source FROM macro_series ORDER BY series_id"),
+            "",
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pulse_only["rows"],
+        json!([{"series_id": "CNN_FEAR_GREED", "source": "macro_pulse"}])
+    );
+    assert!(s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT * FROM main.macro_series"),
+            "",
+            1,
+        )
+        .await
+        .is_err());
+
+    // Re-enable FRED and disable Macro Pulse -> Macro Pulse rows hidden, main.macro_series blocked.
+    s.set_source(&db, 1, "fred".to_string(), Some(true))
+        .unwrap();
+    s.set_source(&db, 2, "macro_pulse".to_string(), Some(false))
+        .unwrap();
+    let fred_only = s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT series_id, source FROM macro_series ORDER BY series_id"),
+            "",
+            3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fred_only["rows"],
+        json!([{"series_id": "DGS10", "source": "fred"}])
+    );
+    assert!(s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT * FROM main.macro_series"),
+            "",
+            3,
+        )
+        .await
+        .is_err());
+
+    // Disable both -> macro_series completely denied.
+    s.set_source(&db, 3, "fred".to_string(), Some(false))
+        .unwrap();
+    assert!(s
+        .run(
+            Caller::Agent,
+            "sqlite_query",
+            sql("SELECT * FROM macro_series"),
+            "",
+            4,
+        )
+        .await
+        .is_err());
+}
