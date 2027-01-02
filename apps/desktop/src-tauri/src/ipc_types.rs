@@ -75,6 +75,7 @@ fn render_ipc_types() -> String {
         crate::journal::JournalTicker::decl(&cfg),
         crate::journal::JournalHolding::decl(&cfg),
         crate::journal::HistoricalHoldingStatus::decl(&cfg),
+        crate::journal::HistoricalHoldingCoverage::decl(&cfg),
         crate::journal::HistoricalHolding::decl(&cfg),
         crate::journal::RealizationStatus::decl(&cfg),
         crate::journal::RealizationTier::decl(&cfg),

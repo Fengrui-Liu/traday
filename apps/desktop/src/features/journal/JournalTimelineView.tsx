@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useMemo } from "react"
 import { useTranslation } from "react-i18next"
 import { Button } from "@openuidev/react-ui"
 import { ArrowLeft, ArrowUpRight, Filter, MessageSquareText, Plus } from "lucide-react"
@@ -7,6 +7,7 @@ import { MetricTerm } from "../../components/MetricTerm"
 import { formatPortfolioQty } from "../assistant/portfolioSync"
 import { brokerDisplayName } from "../settings/brokerages"
 import {
+  canonicalJournalSymbol,
   formatPrice,
   formatRatio,
   formatSignedPct,
@@ -29,8 +30,10 @@ export function JournalTimelineView({
   askAssistant: () => void
 }) {
   const { t } = useTranslation()
-  const [onlyChanged, setOnlyChanged] = useState(false)
+  const onlyChanged = journal.timelineOnlyChanged
+  const setOnlyChanged = journal.setTimelineOnlyChanged
   const sym = symbol.trim().toUpperCase()
+  const canonicalSym = canonicalJournalSymbol(sym)
 
   const chronological = useMemo(
     () =>
@@ -41,7 +44,9 @@ export function JournalTimelineView({
   )
 
   const ticker = journal.bundle.tickers.find((tk) => tk.symbol === sym)
-  const holding = (journal.bundle.holdings ?? []).find((h) => h.symbol === sym)
+  const holding = (journal.bundle.holdings ?? []).find(
+    (h) => canonicalJournalSymbol(h.symbol) === canonicalSym,
+  )
   const quote = journal.quotes[sym] ?? null
   const latest = chronological[chronological.length - 1]
 
@@ -49,12 +54,17 @@ export function JournalTimelineView({
     const items = chronological.map((entry, idx) => {
       const prev = idx > 0 ? chronological[idx - 1] : null
       const changed = isEntryChangedFromPrev(entry, prev)
-      const deltas = targetDeltasForEntry(entry, prev, journal.bundle.realizations)
+      const deltas = targetDeltasForEntry(
+        entry,
+        prev,
+        journal.bundle.realizations,
+        journal.bundle.comparabilityKeys,
+      )
       return { entry, prev, changed, deltas }
     })
     items.reverse() // newest first
     return onlyChanged ? items.filter((r) => r.changed) : items
-  }, [chronological, journal.bundle.realizations, onlyChanged])
+  }, [chronological, journal.bundle.realizations, journal.bundle.comparabilityKeys, onlyChanged])
 
   const changedCount = useMemo(
     () =>
@@ -97,13 +107,10 @@ export function JournalTimelineView({
               <>
                 <span>·</span>
                 <span className="jm-pill is-pine">
-                  {journal.hideWeight
+                  {journal.hideWeight || holding.weightPct === null || holding.weightPct === undefined
                     ? t("journal.matrix.syncedHoldingNoWeight")
                     : t("journal.matrix.syncedHoldingBadge", {
-                        pct:
-                          holding.weightPct !== null && holding.weightPct !== undefined
-                            ? holding.weightPct
-                            : 0,
+                        pct: holding.weightPct,
                       })}
                 </span>
               </>
@@ -178,7 +185,7 @@ export function JournalTimelineView({
                 history={chronological}
                 livePrice={quote?.close ?? null}
                 liveDate={quote?.asOf}
-                onSelectEntry={journal.openDetail}
+                onSelectEntry={(target) => journal.openDetail(target, { mode: "timeline", symbol: sym })}
               />
             </section>
 
@@ -191,13 +198,13 @@ export function JournalTimelineView({
                   <li
                     key={entry.id}
                     className={"jt-item" + (changed ? " is-changed" : "")}
-                    onClick={() => journal.openDetail(entry)}
+                    onClick={() => journal.openDetail(entry, { mode: "timeline", symbol: sym })}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault()
-                        journal.openDetail(entry)
+                        journal.openDetail(entry, { mode: "timeline", symbol: sym })
                       }
                     }}
                   >
@@ -289,31 +296,44 @@ export function JournalTimelineView({
                         )}
                         {histHolding && (
                           <span className="secondary">
-                            {histHolding.status === "held"
-                              ? journal.hideWeight
-                                ? t("journal.detail.positionHistHeldHidden", {
-                                    broker: brokerDisplayName(histHolding.broker),
-                                    date: histHolding.asOf,
-                                  })
-                                : t("journal.detail.positionHistHeld", {
-                                    qty: formatPortfolioQty(histHolding.quantity ?? 0),
-                                    weight:
-                                      histHolding.weightPct != null
-                                        ? `${histHolding.weightPct.toFixed(1)}%`
-                                        : "—",
-                                    pnl: formatSignedPct(histHolding.unrealizedPnlPct, 1),
-                                    broker: brokerDisplayName(histHolding.broker),
-                                    date: histHolding.asOf,
-                                  })
-                              : histHolding.status === "cleared"
-                                ? t("journal.detail.positionHistCleared", {
-                                    broker: brokerDisplayName(histHolding.broker),
-                                    date: histHolding.asOf,
-                                  })
-                                : t("journal.detail.positionHistNotHeld", {
-                                    broker: brokerDisplayName(histHolding.broker),
-                                    date: histHolding.asOf,
-                                  })}
+                            {(() => {
+                              const dateLabel =
+                                histHolding.earliestAsOf && histHolding.earliestAsOf !== histHolding.asOf
+                                  ? `${histHolding.earliestAsOf}~${histHolding.asOf}`
+                                  : histHolding.asOf
+                              const main =
+                                histHolding.status === "held"
+                                  ? journal.hideWeight
+                                    ? t("journal.detail.positionHistHeldHidden", {
+                                        broker: brokerDisplayName(histHolding.broker),
+                                        date: dateLabel,
+                                      })
+                                    : t("journal.detail.positionHistHeld", {
+                                        qty: formatPortfolioQty(histHolding.quantity ?? 0),
+                                        weight:
+                                          histHolding.weightPct != null
+                                            ? `${histHolding.weightPct.toFixed(1)}%`
+                                            : "—",
+                                        pnl: formatSignedPct(histHolding.unrealizedPnlPct, 1),
+                                        broker: brokerDisplayName(histHolding.broker),
+                                        date: dateLabel,
+                                      })
+                                  : histHolding.status === "cleared"
+                                    ? t("journal.detail.positionHistCleared", {
+                                        broker: brokerDisplayName(histHolding.broker),
+                                        date: dateLabel,
+                                      })
+                                    : t("journal.detail.positionHistNotHeld", {
+                                        broker: brokerDisplayName(histHolding.broker),
+                                        date: dateLabel,
+                                      })
+                              return histHolding.coverage === "partial"
+                                ? `${main} · ${t("journal.detail.positionHistPartial", {
+                                    covered: histHolding.coveredAccounts,
+                                    total: histHolding.totalAccounts,
+                                  })}`
+                                : main
+                            })()}
                           </span>
                         )}
                       </div>

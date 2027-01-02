@@ -30,6 +30,7 @@ use rmcp::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     convert::Infallible,
     future::Future,
     sync::{Arc, Mutex},
@@ -73,6 +74,7 @@ pub(crate) const READ_ONLY_SOURCE_TOOLS: &[&str] = &[
 ];
 
 /// Direct read-only workspace tools served directly from `Store` / `Warehouse`.
+#[cfg(test)]
 const WORKSPACE_READ_TOOLS: &[&str] = &["read_research_methods", "list_portfolio_plans"];
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, ts_rs::TS)]
@@ -91,7 +93,8 @@ struct RunningServer {
     port: u16,
     url: String,
     token: String,
-    tool_names: Vec<String>,
+    sources: Arc<Sources>,
+    startup_allowed: Arc<BTreeSet<String>>,
     shutdown: CancellationToken,
 }
 
@@ -110,14 +113,21 @@ impl LocalMcpManager {
     pub fn status(&self) -> LocalMcpStatus {
         let guard = self.inner.lock().unwrap();
         match guard.as_ref() {
-            Some(srv) => LocalMcpStatus {
-                running: true,
-                url: Some(srv.url.clone()),
-                port: Some(srv.port),
-                read_only: true,
-                tool_count: srv.tool_names.len(),
-                tool_names: srv.tool_names.clone(),
-            },
+            Some(srv) => {
+                let tool_names: Vec<String> =
+                    build_read_only_tools(&srv.sources, &srv.startup_allowed)
+                        .into_iter()
+                        .map(|t| t.name.to_string())
+                        .collect();
+                LocalMcpStatus {
+                    running: true,
+                    url: Some(srv.url.clone()),
+                    port: Some(srv.port),
+                    read_only: true,
+                    tool_count: tool_names.len(),
+                    tool_names,
+                }
+            }
             None => LocalMcpStatus {
                 running: false,
                 url: None,
@@ -158,12 +168,15 @@ impl LocalMcpManager {
         let expected_auth = Arc::new(format!("Bearer {token}"));
         let shutdown = CancellationToken::new();
 
-        let tools = build_read_only_tools(&sources);
-        let tool_names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+        // Snapshot the authorized tool set at startup; subsequent runs enforce
+        // (startup_allowed ∩ currently_enabled) so disabling a source takes effect
+        // immediately while enabling new sources never silently expands external access.
+        let startup_allowed = Arc::new(snapshot_initial_allowed_tools(&sources));
 
         let handler = LocalReadOnlyMcpHandler {
             sources: sources.clone(),
             store: store.clone(),
+            startup_allowed: startup_allowed.clone(),
         };
         let config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
@@ -219,7 +232,8 @@ impl LocalMcpManager {
             port: actual_port,
             url,
             token,
-            tool_names,
+            sources,
+            startup_allowed,
             shutdown,
         });
         drop(guard);
@@ -233,6 +247,7 @@ impl LocalMcpManager {
         self.status()
     }
 
+    #[cfg(test)]
     pub fn client_config(&self, client: &str) -> Result<String> {
         let guard = self.inner.lock().unwrap();
         let Some(srv) = guard.as_ref() else {
@@ -240,6 +255,47 @@ impl LocalMcpManager {
         };
         format_client_config(client, &srv.url, &srv.token)
     }
+
+    /// Formats the client snippet and writes it directly to the host clipboard so
+    /// the ephemeral Bearer token never crosses IPC into the WebView.
+    pub fn copy_client_config(&self, client: &str) -> Result<()> {
+        let snippet = {
+            let guard = self.inner.lock().unwrap();
+            let Some(srv) = guard.as_ref() else {
+                return Err("error.localMcpNotRunning".into());
+            };
+            format_client_config(client, &srv.url, &srv.token)?
+        };
+        write_system_clipboard(&snippet)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_system_clipboard(text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "error.localMcpConfigFailed")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|_| "error.localMcpConfigFailed")?;
+    }
+    let status = child.wait().map_err(|_| "error.localMcpConfigFailed")?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("error.localMcpConfigFailed".into())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_system_clipboard(_text: &str) -> Result<()> {
+    Err("error.localMcpConfigFailed".into())
 }
 
 pub(crate) fn format_client_config(client: &str, url: &str, token: &str) -> Result<String> {
@@ -270,7 +326,28 @@ pub(crate) fn format_client_config(client: &str, url: &str, token: &str) -> Resu
     }
 }
 
-fn build_read_only_tools(sources: &Sources) -> Vec<Tool> {
+fn snapshot_initial_allowed_tools(sources: &Sources) -> BTreeSet<String> {
+    let mut allowed = BTreeSet::new();
+    let epoch = sources.epoch();
+    if let Ok(specs) = sources.descriptors(Caller::Agent, epoch) {
+        if let Some(arr) = specs.as_array() {
+            for desc in arr {
+                if let Some(name) = desc["name"].as_str() {
+                    if READ_ONLY_SOURCE_TOOLS.contains(&name) {
+                        allowed.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    allowed.insert("read_research_methods".to_owned());
+    if sources.source_enabled("portfolio", epoch).unwrap_or(false) {
+        allowed.insert("list_portfolio_plans".to_owned());
+    }
+    allowed
+}
+
+fn build_read_only_tools(sources: &Sources, startup_allowed: &BTreeSet<String>) -> Vec<Tool> {
     let mut out = Vec::new();
     let epoch = sources.epoch();
     if let Ok(specs) = sources.descriptors(Caller::Agent, epoch) {
@@ -279,7 +356,7 @@ fn build_read_only_tools(sources: &Sources) -> Vec<Tool> {
                 let Some(name) = desc["name"].as_str() else {
                     continue;
                 };
-                if !READ_ONLY_SOURCE_TOOLS.contains(&name) {
+                if !READ_ONLY_SOURCE_TOOLS.contains(&name) || !startup_allowed.contains(name) {
                     continue;
                 }
                 let mcp_val = json!({
@@ -293,13 +370,19 @@ fn build_read_only_tools(sources: &Sources) -> Vec<Tool> {
             }
         }
     }
-    for spec in [
-        crate::tools::context::read_research_methods_spec(),
-        crate::tools::ToolSpec::agent::<ListPlansArgs>(
+    if startup_allowed.contains("read_research_methods") {
+        let spec = crate::tools::context::read_research_methods_spec();
+        if let Ok(tool) = serde_json::from_value::<Tool>(spec.to_mcp_value()) {
+            out.push(tool);
+        }
+    }
+    if startup_allowed.contains("list_portfolio_plans")
+        && sources.source_enabled("portfolio", epoch).unwrap_or(false)
+    {
+        let spec = crate::tools::ToolSpec::agent::<ListPlansArgs>(
             "list_portfolio_plans",
             "只读列出已保存的版本化目标组合方案（含目标权重、现金下限、策略检查状态与 EWMA 波动率）。",
-        ),
-    ] {
+        );
         if let Ok(tool) = serde_json::from_value::<Tool>(spec.to_mcp_value()) {
             out.push(tool);
         }
@@ -318,6 +401,7 @@ struct ListPlansArgs {
 struct LocalReadOnlyMcpHandler {
     sources: Arc<Sources>,
     store: Store,
+    startup_allowed: Arc<BTreeSet<String>>,
 }
 
 impl ServerHandler for LocalReadOnlyMcpHandler {
@@ -331,7 +415,7 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = std::result::Result<ListToolsResult, McpError>> + Send + '_ {
-        let tools = build_read_only_tools(&self.sources);
+        let tools = build_read_only_tools(&self.sources, &self.startup_allowed);
         std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
     }
 
@@ -342,6 +426,7 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
     ) -> impl Future<Output = std::result::Result<CallToolResponse, McpError>> + Send + '_ {
         let sources = self.sources.clone();
         let store = self.store.clone();
+        let startup_allowed = self.startup_allowed.clone();
         async move {
             let name = request.name.into_owned();
             let args = request
@@ -362,25 +447,30 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
                 CallToolResponse::from(res)
             };
 
-            if !READ_ONLY_SOURCE_TOOLS.contains(&name.as_str())
-                && !WORKSPACE_READ_TOOLS.contains(&name.as_str())
-            {
+            let live_names: BTreeSet<String> = build_read_only_tools(&sources, &startup_allowed)
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect();
+            if !live_names.contains(&name) {
                 return Ok(err_resp(format!(
-                    "Tool '{name}' is not allowed in read-only local MCP mode"
+                    "Tool '{name}' is not allowed or currently disabled in read-only local MCP mode"
                 )));
             }
 
             if name == "read_research_methods" {
-                return match store.methods(None) {
-                    Ok(items) => {
-                        let enabled: Vec<_> = items.into_iter().filter(|m| m.enabled).collect();
-                        Ok(ok_resp(json!({"methods": enabled})))
-                    }
+                return match crate::methods::read_enabled_methods_page(&store, args) {
+                    Ok(page) => Ok(ok_resp(page)),
                     Err(e) => Ok(err_resp(e)),
                 };
             }
 
+            let epoch = sources.epoch();
             if name == "list_portfolio_plans" {
+                if !sources.source_enabled("portfolio", epoch).unwrap_or(false) {
+                    return Ok(err_resp(
+                        "Portfolio data source is currently disabled".into(),
+                    ));
+                }
                 let parsed: std::result::Result<ListPlansArgs, _> =
                     crate::tools::parse_validated(args);
                 return match parsed {
@@ -395,7 +485,6 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
                 };
             }
 
-            let epoch = sources.epoch();
             match sources.run(Caller::Agent, &name, args, "", epoch).await {
                 Ok(data) => Ok(ok_resp(data)),
                 Err(e) => Ok(err_resp(e)),
@@ -520,9 +609,35 @@ mod tests {
     #[tokio::test]
     async fn loopback_local_mcp_enforces_origin_auth_and_read_only_tools() {
         let store = crate::store::open(Path::new(":memory:")).unwrap();
+        // Save an enabled research rule containing a private source quote that MUST be redacted.
+        let rule: crate::methods::Method = serde_json::from_value(json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "revision": 0,
+            "kind": "rule",
+            "title": "Margin discipline",
+            "body": "Avoid shrinking gross margin.",
+            "group": "",
+            "tags": [],
+            "scope": "",
+            "quote": "PRIVATE USER QUOTE MUST NOT LEAK",
+            "enabled": true,
+            "updatedAt": ""
+        }))
+        .unwrap();
+        store.change_method(rule, false).unwrap();
+
         let sources = Arc::new(Sources::new(true).with_store(store.clone()));
+        // Disable `fred` BEFORE startup to verify enabling it later never silently expands access.
+        let ep0 = sources.epoch();
+        sources
+            .set_source(&store, ep0, "fred".into(), Some(false))
+            .unwrap();
+
         let mgr = LocalMcpManager::default();
-        let status = mgr.start(sources, store, Some(0)).await.unwrap();
+        let status = mgr
+            .start(sources.clone(), store.clone(), Some(0))
+            .await
+            .unwrap();
         assert!(status.running);
         assert!(status.read_only);
         assert!(status.tool_count > 10);
@@ -556,7 +671,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        // 3. Valid bearer token lists read-only tools and excludes mutating tools.
+        // 3. Valid bearer token lists read-only tools matching live status count and excludes mutating tools.
         let listed: Value = client
             .post(&url)
             .bearer_auth(&token)
@@ -573,8 +688,11 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        assert_eq!(names.len(), status.tool_count);
         assert!(names.contains(&"read_research_methods"));
         assert!(names.contains(&"journal_entries"));
+        assert!(names.contains(&"list_portfolio_plans"));
+        assert!(!names.contains(&"macro_snapshot"));
         assert!(!names.contains(&"propose_journal_entry"));
         assert!(!names.contains(&"sync_portfolio"));
 
@@ -591,11 +709,11 @@ mod tests {
             .unwrap();
         assert_eq!(denied["result"]["isError"], true);
 
-        // 5. Calling allowed read-only workspace tool succeeds.
+        // 5. read_research_methods redacts private `quote` and respects pagination args.
         let ok: Value = client
             .post(&url)
             .bearer_auth(&token)
-            .json(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_research_methods","arguments":{}}}))
+            .json(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_research_methods","arguments":{"offset":0}}}))
             .send()
             .await
             .unwrap()
@@ -603,7 +721,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok["result"]["isError"], false);
-        assert!(ok["result"]["structuredContent"]["methods"].is_array());
+        let methods_arr = ok["result"]["structuredContent"]["methods"]
+            .as_array()
+            .unwrap();
+        assert_eq!(methods_arr.len(), 1);
+        assert!(methods_arr[0].get("quote").is_none());
+        assert!(!ok.to_string().contains("PRIVATE USER QUOTE"));
+
+        // 6. Disabling `portfolio` while running immediately revokes `list_portfolio_plans` & `portfolio_holdings`
+        //    and shrinks live status.tool_count to match `tools/list`.
+        let ep1 = sources.epoch();
+        sources
+            .set_source(&store, ep1, "portfolio".into(), Some(false))
+            .unwrap();
+        let after_disable_list: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":6,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let after_names: Vec<&str> = after_disable_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!after_names.contains(&"list_portfolio_plans"));
+        assert!(!after_names.contains(&"portfolio_holdings"));
+        assert_eq!(after_names.len(), mgr.status().tool_count);
+
+        let plans_denied: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_portfolio_plans","arguments":{}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(plans_denied["result"]["isError"], true);
+
+        // 7. Enabling `fred` after startup does NOT silently expand the running MCP's startup scope.
+        let ep2 = sources.epoch();
+        sources
+            .set_source(&store, ep2, "fred".into(), Some(true))
+            .unwrap();
+        let fred_denied: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"macro_snapshot","arguments":{}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fred_denied["result"]["isError"], true);
 
         let stopped = mgr.stop();
         assert!(!stopped.running);

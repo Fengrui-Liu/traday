@@ -4,7 +4,7 @@ use super::{ConnectionSource, SourceTool, ToolSpec, SHARED};
 use crate::{
     calendar::{us_eastern_today, HorizonUnit},
     journal::{
-        enrich_bundle_with_methods, primary_comparability_key, ConditionEvalStatus, Conviction,
+        enrich_bundle_for_journal_tool, primary_comparability_key, ConditionEvalStatus, Conviction,
         JournalDayProposal, JournalEntry, JournalHolding, JournalProposal, JournalTicker,
         RealizationStatus, RealizationTier, ResearchDirection, ReviewVerdict, StalenessReason,
         Stance,
@@ -184,10 +184,21 @@ pub(crate) fn source() -> ConnectionSource {
                             }));
                         };
                         let methods = store.methods(None).unwrap_or_default();
-                        let bundle = enrich_bundle_with_methods(
+                        let protocol_updated_at = store
+                            .research_protocol_stored()
+                            .ok()
+                            .filter(|p| p.enabled && !p.updated_at.trim().is_empty())
+                            .map(|p| p.updated_at);
+                        let portfolio_enabled = ctx
+                            .sources
+                            .source_enabled("portfolio", ctx.epoch)
+                            .unwrap_or(false);
+                        let bundle = enrich_bundle_for_journal_tool(
                             store.journal_bundle()?,
                             &ctx.sources.warehouse,
                             &methods,
+                            protocol_updated_at.as_deref(),
+                            portfolio_enabled,
                         );
                         let today = bundle.as_of_date.clone();
                         let due_ids: BTreeSet<&str> =
@@ -317,10 +328,18 @@ pub(crate) fn source() -> ConnectionSource {
                                     target_date: &e.target_date,
                                     comparability_key: primary_comparability_key(e),
                                     base_upside_pct,
-                                    holding_weight_pct: holding
-                                        .and_then(|h| h.weight_pct)
-                                        .or_else(|| ticker.and_then(|t| t.weight_pct)),
-                                    holding_pnl_pct: holding.and_then(|h| h.unrealized_pnl_pct),
+                                    holding_weight_pct: if portfolio_enabled {
+                                        holding
+                                            .and_then(|h| h.weight_pct)
+                                            .or_else(|| ticker.and_then(|t| t.weight_pct))
+                                    } else {
+                                        None
+                                    },
+                                    holding_pnl_pct: if portfolio_enabled {
+                                        holding.and_then(|h| h.unrealized_pnl_pct)
+                                    } else {
+                                        None
+                                    },
                                     realization_status: real.map(|r| r.status),
                                     realized_price: real.and_then(|r| r.realized_price),
                                     realized_return_pct: real.and_then(|r| r.realized_return_pct),

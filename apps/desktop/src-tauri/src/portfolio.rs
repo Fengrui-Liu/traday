@@ -454,6 +454,8 @@ struct PortfolioBatchSnapshot {
     prior_holdings: Vec<StoredHolding>,
     prior_cash: Vec<StoredCash>,
     #[serde(default)]
+    has_history_snapshot: bool,
+    #[serde(default)]
     prior_day_history: Vec<StoredHoldingHistory>,
     #[serde(default)]
     prior_day_captured: Option<(String, String)>,
@@ -501,26 +503,29 @@ pub(crate) fn journal_historical_holdings(
     Vec<String>,
 )> {
     warehouse.with(|db| {
-        struct CapturedSnap {
+        struct AccountSnap {
             as_of: String,
             base_currency: String,
             net_liquidation: Option<f64>,
+            captured: bool,
         }
         let mut snap_stmt = db.prepare(
-            "SELECT s.account_key, s.as_of, s.base_currency, s.net_liquidation
+            "SELECT s.account_key, s.as_of, s.base_currency, s.net_liquidation,
+                    CASE WHEN d.as_of IS NOT NULL THEN 1 ELSE 0 END AS captured
              FROM _portfolio_snapshots s
-             INNER JOIN _portfolio_holdings_history_days d
+             LEFT JOIN _portfolio_holdings_history_days d
                ON d.account_key = s.account_key AND d.as_of = s.as_of
              ORDER BY s.as_of ASC",
         )?;
-        let mut snaps_by_acct: BTreeMap<String, Vec<CapturedSnap>> = BTreeMap::new();
+        let mut snaps_by_acct: BTreeMap<String, Vec<AccountSnap>> = BTreeMap::new();
         for row in snap_stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                CapturedSnap {
+                AccountSnap {
                     as_of: r.get(1)?,
                     base_currency: r.get(2)?,
                     net_liquidation: r.get(3)?,
+                    captured: r.get::<_, i64>(4)? != 0,
                 },
             ))
         })? {
@@ -593,47 +598,68 @@ pub(crate) fn journal_historical_holdings(
         let mut out = BTreeMap::new();
         for entry in entries {
             let sym = crate::sources::Sources::canonical_symbol(&entry.symbol);
-            let mut active_snaps: Vec<(&str, &CapturedSnap)> = Vec::new();
+            let mut total_accounts = 0usize;
+            let mut covered_snaps: Vec<(&str, &AccountSnap)> = Vec::new();
             for (acct, snaps) in &snaps_by_acct {
-                if let Some(snap) = snaps
+                if let Some(latest_any) = snaps
                     .iter()
                     .rfind(|s| s.as_of.as_str() <= entry.session_date.as_str())
                 {
-                    active_snaps.push((acct.as_str(), snap));
+                    total_accounts += 1;
+                    if latest_any.captured {
+                        covered_snaps.push((acct.as_str(), latest_any));
+                    }
                 }
             }
-            if active_snaps.is_empty() {
+            let covered_accounts = covered_snaps.len();
+            if covered_accounts == 0 {
                 continue;
             }
+            let is_partial = covered_accounts < total_accounts;
+            let coverage = if is_partial {
+                crate::journal::HistoricalHoldingCoverage::Partial
+            } else {
+                crate::journal::HistoricalHoldingCoverage::Full
+            };
 
-            let as_of = active_snaps
+            let as_of = covered_snaps
                 .iter()
                 .map(|(_, s)| s.as_of.as_str())
                 .max()
                 .unwrap_or("")
                 .to_owned();
+            let earliest_as_of = covered_snaps
+                .iter()
+                .map(|(_, s)| s.as_of.as_str())
+                .min()
+                .unwrap_or("")
+                .to_owned();
 
-            let single_currency_total_nav: Option<(&str, f64)> = active_snaps
-                .first()
-                .filter(|(_, first)| {
-                    !first.base_currency.is_empty()
-                        && active_snaps.iter().all(|(_, s)| {
-                            s.base_currency == first.base_currency
-                                && s.net_liquidation.is_some_and(|v| v > 0.0)
+            let single_currency_total_nav: Option<(&str, f64)> = (!is_partial)
+                .then(|| {
+                    covered_snaps
+                        .first()
+                        .filter(|(_, first)| {
+                            !first.base_currency.is_empty()
+                                && covered_snaps.iter().all(|(_, s)| {
+                                    s.base_currency == first.base_currency
+                                        && s.net_liquidation.is_some_and(|v| v > 0.0)
+                                })
+                        })
+                        .map(|(_, first)| {
+                            (
+                                first.base_currency.as_str(),
+                                covered_snaps
+                                    .iter()
+                                    .filter_map(|(_, s)| s.net_liquidation)
+                                    .sum(),
+                            )
                         })
                 })
-                .map(|(_, first)| {
-                    (
-                        first.base_currency.as_str(),
-                        active_snaps
-                            .iter()
-                            .filter_map(|(_, s)| s.net_liquidation)
-                            .sum(),
-                    )
-                });
+                .flatten();
 
             let mut matched_rows: Vec<&HistHoldingItem> = Vec::new();
-            for (acct, snap) in &active_snaps {
+            for (acct, snap) in &covered_snaps {
                 if let Some(items) =
                     by_acct_date_sym.get(&((*acct).to_owned(), snap.as_of.clone(), sym.clone()))
                 {
@@ -666,7 +692,10 @@ pub(crate) fn journal_historical_holdings(
                     None
                 };
 
-                let weight_pct = if active_snaps.len() == 1 {
+                // Never report a full-portfolio weight when some active accounts lack holdings history.
+                let weight_pct = if is_partial {
+                    None
+                } else if covered_snaps.len() == 1 {
                     if matched_rows.len() == 1 {
                         matched_rows[0]
                             .weight_pct
@@ -710,33 +739,35 @@ pub(crate) fn journal_historical_holdings(
                     crate::journal::HistoricalHolding {
                         status: crate::journal::HistoricalHoldingStatus::Held,
                         as_of,
+                        earliest_as_of,
+                        coverage,
+                        covered_accounts,
+                        total_accounts,
                         broker: brokers.into_iter().collect::<Vec<_>>().join("+"),
                         quantity: Some(round4(total_qty)),
                         weight_pct,
                         unrealized_pnl_pct,
                     },
                 );
-            } else if first_held_date
-                .get(&sym)
-                .is_some_and(|first| first.as_str() < as_of.as_str())
-            {
+            } else if !is_partial {
+                // Only assert Cleared / NotHeld when ALL active accounts at session_date have captured holdings history.
+                let status = if first_held_date
+                    .get(&sym)
+                    .is_some_and(|first| first.as_str() < as_of.as_str())
+                {
+                    crate::journal::HistoricalHoldingStatus::Cleared
+                } else {
+                    crate::journal::HistoricalHoldingStatus::NotHeld
+                };
                 out.insert(
                     entry.id.clone(),
                     crate::journal::HistoricalHolding {
-                        status: crate::journal::HistoricalHoldingStatus::Cleared,
+                        status,
                         as_of,
-                        broker: String::new(),
-                        quantity: None,
-                        weight_pct: None,
-                        unrealized_pnl_pct: None,
-                    },
-                );
-            } else {
-                out.insert(
-                    entry.id.clone(),
-                    crate::journal::HistoricalHolding {
-                        status: crate::journal::HistoricalHoldingStatus::NotHeld,
-                        as_of,
+                        earliest_as_of,
+                        coverage,
+                        covered_accounts,
+                        total_accounts,
                         broker: String::new(),
                         quantity: None,
                         weight_pct: None,
@@ -812,7 +843,13 @@ fn holdings_summary_with_conn(
 
     let mut by_sym: BTreeMap<String, Vec<StoredHolding>> = BTreeMap::new();
     for h in holdings {
-        by_sym.entry(h.symbol.clone()).or_default().push(h);
+        let canonical = crate::sources::Sources::canonical_symbol(&h.symbol);
+        let key = if canonical.is_empty() {
+            h.symbol.clone()
+        } else {
+            canonical
+        };
+        by_sym.entry(key).or_default().push(h);
     }
 
     let nav_weight = |cur: &str, mv: Option<f64>| -> Option<f64> {
@@ -1386,6 +1423,7 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
                 prior_snapshot: prior_same_day,
                 prior_holdings: prior_holdings.clone(),
                 prior_cash,
+                has_history_snapshot: true,
                 prior_day_history,
                 prior_day_captured,
             })
@@ -1595,13 +1633,42 @@ pub fn undo_batch(warehouse: &Warehouse, batch_id: &str) -> Result<Value> {
             &rollback.prior_holdings,
             &rollback.prior_cash,
         )?;
-        restore_day_holdings_history(
-            &tx,
-            &account_key,
-            &rollback.written_as_of,
-            &rollback.prior_day_history,
-            rollback.prior_day_captured.as_ref(),
-        )?;
+        if rollback.has_history_snapshot {
+            restore_day_holdings_history(
+                &tx,
+                &account_key,
+                &rollback.written_as_of,
+                &rollback.prior_day_history,
+                rollback.prior_day_captured.as_ref(),
+            )?;
+        } else if let Some(prior) = rollback
+            .prior_snapshot
+            .as_ref()
+            .filter(|p| p.as_of == rollback.written_as_of)
+        {
+            // Legacy pre-v8 batch undone after upgrade: reconstruct same-day holdings history
+            // from the preserved `prior_snapshot` + `prior_holdings` instead of dropping it.
+            let same_day_holdings: Vec<StoredHolding> = rollback
+                .prior_holdings
+                .iter()
+                .filter(|h| h.as_of == prior.as_of)
+                .cloned()
+                .collect();
+            if same_day_holdings.len() as i64 == prior.positions_count {
+                replace_day_holdings_history(
+                    &tx,
+                    &account_key,
+                    &prior.as_of,
+                    &same_day_holdings,
+                    &prior.batch_id,
+                    &prior.observed_at,
+                )?;
+            } else {
+                restore_day_holdings_history(&tx, &account_key, &rollback.written_as_of, &[], None)?;
+            }
+        } else {
+            restore_day_holdings_history(&tx, &account_key, &rollback.written_as_of, &[], None)?;
+        }
 
         tx.execute(
             "DELETE FROM _portfolio_snapshots WHERE account_key=?1 AND as_of=?2",

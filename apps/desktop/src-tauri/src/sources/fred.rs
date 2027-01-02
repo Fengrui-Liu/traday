@@ -233,9 +233,9 @@ pub(crate) async fn sync_series(
             let mut stmt = tx.prepare(
                 "INSERT INTO macro_series(series_id,obs_date,value,observed_at,source)
                  VALUES(?1,?2,?3,?4,'fred')
-                 ON CONFLICT(series_id,obs_date) DO UPDATE SET
-                   value=excluded.value, observed_at=excluded.observed_at, source=excluded.source
-                 WHERE value!=excluded.value OR source!=excluded.source",
+                 ON CONFLICT(source,series_id,obs_date) DO UPDATE SET
+                   value=excluded.value, observed_at=excluded.observed_at
+                 WHERE value!=excluded.value",
             )?;
             for (obs_date, val) in &rows {
                 stmt.execute(params![&id_owned, obs_date, val, observed])?;

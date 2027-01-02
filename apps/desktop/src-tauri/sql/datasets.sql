@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS macro_series (
   value REAL NOT NULL,
   observed_at TEXT NOT NULL,
   source TEXT NOT NULL DEFAULT 'fred' CHECK(source IN ('fred', 'macro_pulse')),
-  PRIMARY KEY(series_id, obs_date)
+  PRIMARY KEY(source, series_id, obs_date)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS macro_series_date ON macro_series(obs_date);
 

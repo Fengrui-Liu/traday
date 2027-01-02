@@ -577,6 +577,56 @@ pub struct Research {
     selected: Option<Value>,
 }
 
+pub(crate) fn method_tool_view(m: &Method) -> Value {
+    // Never send source quotes, unrelated versions or disabled items through a tool.
+    let mut view = json!({
+        "id": m.id,
+        "kind": m.kind,
+        "title": m.title,
+        "body": m.body,
+        "scope": m.scope,
+        "group": m.group,
+        "tags": m.tags,
+        "revision": m.revision
+    });
+    if let Some(ref c) = m.constraints {
+        view["constraints"] = json!(c);
+    }
+    if !m.clauses.is_empty() {
+        view["clauses"] = json!(m.clauses);
+    }
+    view
+}
+
+pub(crate) fn read_enabled_methods_page(store: &Store, args: Value) -> Result<Value> {
+    let ReadMethodsArgs { offset } = parse_validated(args)?;
+    let available: Vec<Value> = store
+        .methods(None)?
+        .into_iter()
+        .filter(|m| m.enabled)
+        .map(|m| method_tool_view(&m))
+        .collect();
+    if available.is_empty() && offset == 0 {
+        return Ok(json!({ "methods": [], "nextOffset": Value::Null }));
+    }
+    if offset >= available.len() {
+        return Err("error.methodNoMore".into());
+    }
+    let mut end = offset;
+    let mut size = 0;
+    for item in &available[offset..] {
+        size += item.to_string().len();
+        if end > offset && size > 48000 {
+            break;
+        }
+        end += 1;
+    }
+    Ok(json!({
+        "methods": &available[offset..end],
+        "nextOffset": (end < available.len()).then_some(end),
+    }))
+}
+
 impl Research {
     pub fn enabled(&self) -> bool {
         self.enabled
@@ -590,14 +640,7 @@ impl Research {
             return Ok(());
         }
         for m in store.methods(None)? {
-            // Never send source quotes, unrelated versions or disabled items through a tool.
-            let mut view = json!({"id":m.id,"kind":m.kind,"title":m.title,"body":m.body,"scope":m.scope,"group":m.group,"tags":m.tags,"revision":m.revision});
-            if let Some(ref c) = m.constraints {
-                view["constraints"] = json!(c);
-            }
-            if !m.clauses.is_empty() {
-                view["clauses"] = json!(m.clauses);
-            }
+            let view = method_tool_view(&m);
             if self
                 .reference
                 .as_ref()

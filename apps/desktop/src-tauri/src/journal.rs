@@ -1,8 +1,8 @@
 mod claims;
 
 use claims::{
-    evaluate_claim_realizations, evaluate_condition_claims, resolve_target_horizon,
-    validate_claims, PriceBarSample,
+    evaluate_claim_realizations, evaluate_condition_claims, observed_civil_date,
+    resolve_target_horizon, validate_claims, PriceBarSample,
 };
 pub use claims::{
     primary_comparability_key, ArgumentSide, ClaimRealization, ConditionEvalStatus,
@@ -265,12 +265,24 @@ pub enum HistoricalHoldingStatus {
     NotHeld,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalHoldingCoverage {
+    Full,
+    Partial,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields = nullable)]
 pub struct HistoricalHolding {
     pub status: HistoricalHoldingStatus,
     pub as_of: String,
+    #[serde(default)]
+    pub earliest_as_of: String,
+    pub coverage: HistoricalHoldingCoverage,
+    pub covered_accounts: usize,
+    pub total_accounts: usize,
     pub broker: String,
     pub quantity: Option<f64>,
     pub weight_pct: Option<f64>,
@@ -314,7 +326,11 @@ pub struct JournalBundle {
     #[serde(default)]
     pub realizations: BTreeMap<String, JournalRealization>,
     #[serde(default)]
+    pub comparability_keys: BTreeMap<String, String>,
+    #[serde(default)]
     pub stale_entries: BTreeMap<String, EntryStaleness>,
+    #[serde(default)]
+    pub stale_unchecked_symbols: Vec<String>,
     #[serde(default)]
     pub review_due_ids: Vec<String>,
     #[serde(default)]
@@ -792,7 +808,9 @@ impl Store {
             historical_holdings: BTreeMap::new(),
             ever_held_symbols: Vec::new(),
             realizations: BTreeMap::new(),
+            comparability_keys: BTreeMap::new(),
             stale_entries: BTreeMap::new(),
+            stale_unchecked_symbols: Vec::new(),
             review_due_ids,
             links,
         })
@@ -1173,14 +1191,22 @@ pub fn compute_realizations(
 }
 
 /// Detects deterministic input staleness on each symbol's latest active entry:
-/// - `MethodUpdated`: an enabled Profile or Rule was updated after `entry.updated_at`
+/// - `MethodUpdated`: a pinned linked method, global Profile, enabled Research Protocol, or
+///   applicable Rule (global or matching symbol/tags) was updated after `entry.updated_at`
 /// - `NewFiling`: a newer SEC/financials filing landed after `entry.session_date`
-/// - `PriceMove`: latest `stock_daily` close after `entry.session_date` moved >= 10% vs `anchor_price`
+/// - `PriceMove`: latest `stock_daily` close strictly after `max(session_date, anchor_observed_at)`
+///   moved >= 10% vs `anchor_price`
+///
+/// Also returns `unchecked_symbols`: active symbols with an `anchor_price` that triggered no
+/// staleness reason and had no cached `stock_daily` bar after their observation floor (or hit a DB
+/// error), so the UI can distinguish "no fresh data" from "verified unchanged".
 pub fn compute_staleness(
     entries: &[JournalEntry],
     methods: &[crate::methods::Method],
+    links: &[EntityLink],
+    protocol_updated_at: Option<&str>,
     warehouse: &Warehouse,
-) -> BTreeMap<String, EntryStaleness> {
+) -> (BTreeMap<String, EntryStaleness>, Vec<String>) {
     const PRICE_MOVE_THRESHOLD_PCT: f64 = 10.0;
 
     let mut latest_by_sym: BTreeMap<String, &JournalEntry> = BTreeMap::new();
@@ -1201,21 +1227,110 @@ pub fn compute_staleness(
         }
     }
 
-    let latest_method_updated: Option<String> = methods
+    let methods_by_id: BTreeMap<&str, &crate::methods::Method> =
+        methods.iter().map(|m| (m.id.as_str(), m)).collect();
+    let enabled_methods: Vec<&crate::methods::Method> =
+        methods.iter().filter(|m| m.enabled).collect();
+    let global_profile_updated: Option<&str> = enabled_methods
         .iter()
-        .filter(|m| {
-            m.enabled
-                && matches!(
-                    m.kind,
-                    crate::methods::Kind::Profile | crate::methods::Kind::Rule
-                )
-                && !m.updated_at.trim().is_empty()
-        })
-        .map(|m| m.updated_at.clone())
+        .filter(|m| m.kind == crate::methods::Kind::Profile && !m.updated_at.trim().is_empty())
+        .map(|m| m.updated_at.as_str())
         .max();
+    let global_protocol_updated: Option<&str> =
+        protocol_updated_at.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut pinned_links_by_entry: BTreeMap<&str, Vec<(&str, i64)>> = BTreeMap::new();
+    for l in links {
+        if l.from_kind == crate::links::EntityKind::JournalEntry
+            && l.to_kind == crate::links::EntityKind::Method
+        {
+            pinned_links_by_entry
+                .entry(l.from_id.as_str())
+                .or_default()
+                .push((l.to_id.as_str(), l.to_rev));
+        } else if l.to_kind == crate::links::EntityKind::JournalEntry
+            && l.from_kind == crate::links::EntityKind::Method
+        {
+            pinned_links_by_entry
+                .entry(l.to_id.as_str())
+                .or_default()
+                .push((l.from_id.as_str(), l.from_rev));
+        }
+    }
+
+    let method_update_for_entry = |entry: &JournalEntry| -> Option<String> {
+        if entry.updated_at.trim().is_empty() {
+            return None;
+        }
+        let mut latest_ts: Option<String> = None;
+        let mut consider = |ts: &str| {
+            if !ts.is_empty()
+                && ts > entry.updated_at.as_str()
+                && latest_ts.as_deref().is_none_or(|cur| ts > cur)
+            {
+                latest_ts = Some(ts.to_owned());
+            }
+        };
+        if let Some(ts) = global_profile_updated {
+            consider(ts);
+        }
+        if let Some(ts) = global_protocol_updated {
+            consider(ts);
+        }
+        // Check pinned methods explicitly linked to this journal entry.
+        if let Some(pinned) = pinned_links_by_entry.get(entry.id.as_str()) {
+            for (method_id, linked_rev) in pinned {
+                if let Some(m) = methods_by_id.get(method_id) {
+                    if m.enabled
+                        && (m.revision > *linked_rev
+                            || m.updated_at.as_str() > entry.updated_at.as_str())
+                    {
+                        consider(m.updated_at.as_str());
+                    }
+                }
+            }
+        }
+        // Check enabled rules that apply globally (empty scope) or match this entry's symbol/tags.
+        let sym_lower = entry.symbol.to_ascii_lowercase();
+        let entry_tags: Vec<String> = entry
+            .tags
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for m in &enabled_methods {
+            if m.kind != crate::methods::Kind::Rule || m.updated_at.trim().is_empty() {
+                continue;
+            }
+            let scope_trim = m.scope.trim();
+            let applies = if scope_trim.is_empty() {
+                true
+            } else {
+                let scope_lower = scope_trim.to_ascii_lowercase();
+                scope_lower.contains(&sym_lower)
+                    || entry_tags.iter().any(|tag| scope_lower.contains(tag))
+            };
+            if applies {
+                consider(m.updated_at.as_str());
+            }
+        }
+        latest_ts
+    };
+
+    let price_floor_for_entry = |entry: &JournalEntry| -> String {
+        let session = NaiveDate::parse_from_str(entry.session_date.trim(), "%Y-%m-%d").ok();
+        let observed = observed_civil_date(&entry.anchor_observed_at);
+        match (session, observed) {
+            (Some(s), Some(o)) => s.max(o).format("%Y-%m-%d").to_string(),
+            (Some(s), None) => s.format("%Y-%m-%d").to_string(),
+            (None, Some(o)) => o.format("%Y-%m-%d").to_string(),
+            (None, None) => entry.session_date.clone(),
+        }
+    };
 
     let mut out = BTreeMap::new();
-    let _ = warehouse.with(|db| -> rusqlite::Result<()> {
+    let mut unchecked: BTreeSet<String> = BTreeSet::new();
+    let db_res = warehouse.with(|db| -> rusqlite::Result<()> {
         let mut price_stmt = db.prepare(
             "SELECT trade_date, close FROM stock_daily
              WHERE symbol=?1 AND trade_date>?2
@@ -1236,13 +1351,9 @@ pub fn compute_staleness(
                 continue;
             }
             let mut reasons = Vec::new();
-            let mut latest_method_out = None;
-            if let Some(ref m_ts) = latest_method_updated {
-                if !entry.updated_at.trim().is_empty() && m_ts.as_str() > entry.updated_at.as_str()
-                {
-                    reasons.push(StalenessReason::MethodUpdated);
-                    latest_method_out = Some(m_ts.clone());
-                }
+            let latest_method_out = method_update_for_entry(entry);
+            if latest_method_out.is_some() {
+                reasons.push(StalenessReason::MethodUpdated);
             }
 
             let mut newest_filing: Option<String> = None;
@@ -1281,13 +1392,16 @@ pub fn compute_staleness(
             }
 
             let mut price_move_pct = None;
+            let mut saw_fresh_price = false;
+            let price_floor = price_floor_for_entry(entry);
             if let Some(anchor) = entry.anchor_price.filter(|p| p.is_finite() && *p > 0.0) {
                 if let Some((_, latest_close)) = price_stmt
-                    .query_row(params![canonical, &entry.session_date], |r| {
+                    .query_row(params![canonical, &price_floor], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
                     })
                     .optional()?
                 {
+                    saw_fresh_price = true;
                     let pct = ((latest_close - anchor) / anchor) * 100.0;
                     if pct.abs() >= PRICE_MOVE_THRESHOLD_PCT {
                         reasons.push(StalenessReason::PriceMove);
@@ -1308,22 +1422,42 @@ pub fn compute_staleness(
                         latest_method_updated_at: latest_method_out,
                     },
                 );
+            } else if !saw_fresh_price {
+                unchecked.insert(entry.symbol.clone());
             }
         }
         Ok(())
     });
+    if db_res.is_err() {
+        for entry in latest_by_sym.values() {
+            if entry.stance != Stance::Abandoned && !out.contains_key(&entry.id) {
+                unchecked.insert(entry.symbol.clone());
+            }
+        }
+    }
 
+    (out, unchecked.into_iter().collect())
+}
+
+fn compute_comparability_keys(entries: &[JournalEntry]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        let key = primary_comparability_key(entry);
+        if !key.is_empty() {
+            out.insert(entry.id.clone(), key);
+        }
+    }
     out
 }
 
-pub fn enrich_bundle(bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
-    enrich_bundle_with_methods(bundle, warehouse, &[])
-}
-
-pub fn enrich_bundle_with_methods(
+fn enrich_bundle_with_options(
     mut bundle: JournalBundle,
     warehouse: &Warehouse,
     methods: &[crate::methods::Method],
+    protocol_updated_at: Option<&str>,
+    include_holdings: bool,
+    include_history: bool,
+    include_staleness: bool,
 ) -> JournalBundle {
     let today = if bundle.as_of_date.is_empty() {
         us_eastern_today()
@@ -1331,16 +1465,75 @@ pub fn enrich_bundle_with_methods(
         bundle.as_of_date.clone()
     };
     bundle.as_of_date = today.clone();
-    bundle.holdings = crate::portfolio::journal_holdings_summary(warehouse).unwrap_or_default();
-    if let Ok((hist, ever_held)) =
-        crate::portfolio::journal_historical_holdings(warehouse, &bundle.entries)
-    {
-        bundle.historical_holdings = hist;
-        bundle.ever_held_symbols = ever_held;
+    if include_holdings {
+        bundle.holdings = crate::portfolio::journal_holdings_summary(warehouse).unwrap_or_default();
+        if include_history {
+            if let Ok((hist, ever_held)) =
+                crate::portfolio::journal_historical_holdings(warehouse, &bundle.entries)
+            {
+                bundle.historical_holdings = hist;
+                bundle.ever_held_symbols = ever_held;
+            }
+        }
     }
     bundle.realizations = compute_realizations(&bundle.entries, warehouse, &today);
-    bundle.stale_entries = compute_staleness(&bundle.entries, methods, warehouse);
+    bundle.comparability_keys = compute_comparability_keys(&bundle.entries);
+    if include_staleness {
+        let (stale, unchecked) = compute_staleness(
+            &bundle.entries,
+            methods,
+            &bundle.links,
+            protocol_updated_at,
+            warehouse,
+        );
+        bundle.stale_entries = stale;
+        bundle.stale_unchecked_symbols = unchecked;
+    }
     bundle
+}
+
+#[cfg(test)]
+pub fn enrich_bundle(bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
+    enrich_bundle_with_options(bundle, warehouse, &[], None, true, true, true)
+}
+
+pub fn enrich_bundle_for_assistant(bundle: JournalBundle, warehouse: &Warehouse) -> JournalBundle {
+    enrich_bundle_with_options(bundle, warehouse, &[], None, true, false, false)
+}
+
+pub fn enrich_bundle_for_ui(
+    bundle: JournalBundle,
+    warehouse: &Warehouse,
+    methods: &[crate::methods::Method],
+    protocol_updated_at: Option<&str>,
+) -> JournalBundle {
+    enrich_bundle_with_options(
+        bundle,
+        warehouse,
+        methods,
+        protocol_updated_at,
+        true,
+        true,
+        true,
+    )
+}
+
+pub fn enrich_bundle_for_journal_tool(
+    bundle: JournalBundle,
+    warehouse: &Warehouse,
+    methods: &[crate::methods::Method],
+    protocol_updated_at: Option<&str>,
+    include_holdings: bool,
+) -> JournalBundle {
+    enrich_bundle_with_options(
+        bundle,
+        warehouse,
+        methods,
+        protocol_updated_at,
+        include_holdings,
+        false,
+        true,
+    )
 }
 
 // =========================================================================
@@ -1613,7 +1806,7 @@ impl JournalContext {
     }
 
     pub fn prepare_with_warehouse(&mut self, store: &Store, warehouse: &Warehouse) -> Result<()> {
-        let bundle = enrich_bundle(store.journal_bundle()?, warehouse);
+        let bundle = enrich_bundle_for_assistant(store.journal_bundle()?, warehouse);
         self.apply_bundle(bundle);
         Ok(())
     }
@@ -2983,10 +3176,11 @@ mod tests {
             updated_at: "2099-01-01T00:00:00Z".into(),
         };
 
-        let bundle = enrich_bundle_with_methods(
+        let bundle = enrich_bundle_for_ui(
             db.journal_bundle_as_of("2026-02-10").unwrap(),
             &wh,
             &[rule],
+            None,
         );
         let nvda_stale = bundle
             .stale_entries
@@ -2998,5 +3192,44 @@ mod tests {
         assert_eq!(nvda_stale.price_move_pct, Some(16.5));
         assert_eq!(nvda_stale.latest_filing_date.as_deref(), Some("2026-02-05"));
         assert!(!bundle.stale_entries.contains_key(&aband.id));
+
+        // Verify observation-date floor (anchor_observed_at > session_date), rule scope isolation,
+        // and unchecked_symbols reporting when no fresh price exists after observation.
+        let mut aapl = sample_entry("AAPL", "2026-06-01", Stance::Watching);
+        aapl.anchor_price = Some(100.0);
+        aapl.anchor_observed_at = "2026-06-05T20:00:00Z".into();
+        let aapl = db.save_journal_entry(aapl, false).unwrap().unwrap();
+        wh.with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at)
+                 VALUES('AAPL','2026-06-03',80.0,'2026-06-03T20:00:00Z')",
+                [],
+            )
+        })
+        .unwrap();
+        let scoped_biotech_rule = crate::methods::Method {
+            id: "r-bio".into(),
+            revision: 1,
+            kind: crate::methods::Kind::Rule,
+            title: "Biotech only".into(),
+            body: "Clinical trials".into(),
+            group: String::new(),
+            tags: vec![],
+            scope: "MRNA biotech".into(),
+            quote: String::new(),
+            enabled: true,
+            constraints: None,
+            clauses: vec![],
+            updated_at: "2099-01-01T00:00:00Z".into(),
+        };
+        let bundle2 = enrich_bundle_for_ui(
+            db.journal_bundle_as_of("2026-06-10").unwrap(),
+            &wh,
+            &[scoped_biotech_rule],
+            None,
+        );
+        // 2026-06-03 close (80.0) preceded anchor_observed_at (2026-06-05), and biotech rule does not apply to AAPL.
+        assert!(!bundle2.stale_entries.contains_key(&aapl.id));
+        assert!(bundle2.stale_unchecked_symbols.contains(&"AAPL".to_owned()));
     }
 }

@@ -24,7 +24,12 @@ import { uid, type Filters } from "../features/boards/board"
 import type { Program } from "../lib/workspace"
 import { BoardView } from "../features/boards/BoardView"
 import { Chat } from "../features/assistant/Chat"
-import { applyAssistantPrefill, findVisibleAssistantInput } from "../features/assistant/composerInput"
+import {
+  applyAssistantPrefill,
+  findVisibleAssistantInput,
+  hasAssistantDraft,
+  type PrefillMode,
+} from "../features/assistant/composerInput"
 import { buildBrokerSyncPrompt } from "../features/assistant/portfolioSync"
 import { runtimeCopy } from "../features/settings/runtime"
 import type { BrokerSyncRequest } from "../features/settings/brokerages"
@@ -74,7 +79,7 @@ export function App({ setup }: { setup: Setup }) {
   const consumeQueuedPrompt = useCallback((id: string) => {
     setQueuedPrompt((prev) => (prev?.id === id ? null : prev))
   }, [])
-  const pendingPrefill = useRef<string | null>(null)
+  const pendingPrefill = useRef<{ text: string; mode: PrefillMode } | null>(null)
   const onBoard = page === "boards"
   const chrome = useWindowChrome()
   const [overlay, open] = useState<Overlay>(null)
@@ -161,7 +166,7 @@ export function App({ setup }: { setup: Setup }) {
       const draft = pendingPrefill.current
       if (draft) {
         pendingPrefill.current = null
-        applyAssistantPrefill(input, draft)
+        applyAssistantPrefill(input, draft.text, draft.mode)
       } else {
         input.focus({ preventScroll: true })
       }
@@ -234,10 +239,13 @@ export function App({ setup }: { setup: Setup }) {
   }
   function addStoryToJournal(story: NewsStory) {
     news.quoteStory(story)
-    pendingPrefill.current = buildNewsJournalPrefill(story, {
-      withSymbols: (symbols) => t("news.journalPrefillWithSymbols", { symbols }),
-      noSymbols: () => t("news.journalPrefillNoSymbols"),
-    })
+    pendingPrefill.current = {
+      text: buildNewsJournalPrefill(story, {
+        withSymbols: (symbols) => t("news.journalPrefillWithSymbols", { symbols }),
+        noSymbols: () => t("news.journalPrefillNoSymbols"),
+      }),
+      mode: "if_empty",
+    }
     chrome.assistant(true)
     requestFocus()
   }
@@ -294,8 +302,12 @@ export function App({ setup }: { setup: Setup }) {
                   journal={journal}
                   methods={methods.items}
                   askAssistant={focus}
-                  prefillAssistant={(prompt) => {
-                    pendingPrefill.current = prompt
+                  hasAssistantDraft={() => {
+                    const input = findVisibleAssistantInput()
+                    return input ? hasAssistantDraft(input) : false
+                  }}
+                  prefillAssistant={(prompt, mode = "if_empty") => {
+                    pendingPrefill.current = { text: prompt, mode }
                     chrome.assistant(true)
                     requestFocus()
                   }}

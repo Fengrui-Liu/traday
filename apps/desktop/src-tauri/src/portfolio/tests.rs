@@ -2076,5 +2076,158 @@ fn legacy_uncaptured_snapshots_stay_unknown_and_multi_account_weights_normalize_
         nvda_mix.status,
         crate::journal::HistoricalHoldingStatus::Held
     );
+    assert_eq!(
+        nvda_mix.coverage,
+        crate::journal::HistoricalHoldingCoverage::Full
+    );
+    assert_eq!(nvda_mix.earliest_as_of, "2026-06-01");
+    assert_eq!(nvda_mix.as_of, "2026-06-10");
     assert_eq!(nvda_mix.weight_pct, None);
+}
+
+#[test]
+fn partial_account_coverage_legacy_undo_and_canonical_symbols() {
+    let wh = Warehouse::open(std::path::Path::new(":memory:")).unwrap();
+    let store = crate::store::open(std::path::Path::new(":memory:")).unwrap();
+
+    // Account A has ONLY a legacy pre-v8 snapshot on 2026-06-01 (no _portfolio_holdings_history_days row).
+    wh.with(|c| {
+        c.execute(
+            "INSERT INTO _portfolio_snapshots(
+                account_key, as_of, broker, account_id, account_name, account_type,
+                base_currency, net_liquidation, total_cash, market_value, unrealized_pnl,
+                realized_pnl, day_pnl, buying_power, positions_count, source_provider,
+                notes, batch_id, observed_at
+             ) VALUES(
+                'ibkr:acctA', '2026-06-01', 'ibkr', 'acctA', 'Account A', 'margin',
+                'USD', 100000.0, 50000.0, 50000.0, 0.0, 0.0, 0.0, 50000.0, 1, 'legacy',
+                '', 'legacy-batch', '2026-06-01T00:00:00Z'
+             )",
+            [],
+        )
+    })
+    .unwrap();
+
+    // Account B has a captured holdings sync on 2026-06-05 holding BRK.B + NVDA.
+    let b1 = sync_batch(
+        &wh,
+        json!({
+            "broker": "futu",
+            "accountId": "acctB",
+            "asOf": "2026-06-05",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 500.0, "marketPrice": 100.0, "marketValue": 50_000.0, "weightPct": 50.0},
+                {"symbol": "BRK.B", "quantity": 100.0, "marketPrice": 400.0, "marketValue": 40_000.0, "weightPct": 40.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    let _ = b1;
+
+    let mk = |sym: &str, date: &str| {
+        store
+            .save_journal_entry(
+                crate::journal::JournalEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    revision: 0,
+                    symbol: sym.into(),
+                    company_name: String::new(),
+                    session_date: date.into(),
+                    stance: crate::journal::Stance::Watching,
+                    previous_stance: None,
+                    direction: None,
+                    conviction: None,
+                    anchor_price: Some(100.0),
+                    anchor_observed_at: String::new(),
+                    anchor_change_pct: None,
+                    target_bear: None,
+                    target_base: None,
+                    target_bull: None,
+                    target_horizon_days: None,
+                    target_horizon_unit: crate::calendar::HorizonUnit::CalendarDays,
+                    target_date: String::new(),
+                    target_calendar_version: String::new(),
+                    summary: format!("{sym} on {date}"),
+                    analysis: String::new(),
+                    invalidation: String::new(),
+                    review_date: String::new(),
+                    review_note: String::new(),
+                    catalysts: vec![],
+                    claims: vec![],
+                    tags: vec![],
+                    review_verdict: None,
+                    source_quote: String::new(),
+                    updated_at: String::new(),
+                },
+                false,
+            )
+            .unwrap()
+            .unwrap()
+    };
+
+    let e_aapl = mk("AAPL", "2026-06-06");
+    let e_nvda = mk("NVDA", "2026-06-06");
+    let enriched = crate::journal::enrich_bundle(store.journal_bundle().unwrap(), &wh);
+
+    // 1. Account A is uncovered, so AAPL (absent from B) MUST stay unknown (never NotHeld/Cleared).
+    assert!(!enriched.historical_holdings.contains_key(&e_aapl.id));
+
+    // 2. NVDA IS held in B, so report Held with Partial coverage (1/2) and weight_pct = None.
+    let nvda_h = enriched.historical_holdings.get(&e_nvda.id).unwrap();
+    assert_eq!(nvda_h.status, crate::journal::HistoricalHoldingStatus::Held);
+    assert_eq!(
+        nvda_h.coverage,
+        crate::journal::HistoricalHoldingCoverage::Partial
+    );
+    assert_eq!(nvda_h.covered_accounts, 1);
+    assert_eq!(nvda_h.total_accounts, 2);
+    assert_eq!(nvda_h.weight_pct, None);
+
+    // 3. Current holdings summary normalizes BRK.B -> BRK-B to match canonical journal symbols.
+    let current_summary = journal_holdings_summary(&wh).unwrap();
+    assert!(current_summary.iter().any(|h| h.symbol == "BRK-B"));
+
+    // 4. Undoing a legacy pre-v8 same-day overwrite batch (has_history_snapshot = false) restores day history.
+    let b2 = sync_batch(
+        &wh,
+        json!({
+            "broker": "futu",
+            "accountId": "acctB",
+            "asOf": "2026-06-05",
+            "baseCurrency": "USD",
+            "netLiquidation": 100_000.0,
+            "positions": [
+                {"symbol": "NVDA", "quantity": 600.0, "marketPrice": 100.0, "marketValue": 60_000.0, "weightPct": 60.0}
+            ]
+        }),
+        "codex",
+    )
+    .unwrap();
+    let b2_id = b2["batchId"].as_str().unwrap().to_owned();
+    // Simulate a legacy pre-v8 batch snapshot JSON (missing `has_history_snapshot`, `prior_day_history`, `prior_day_captured`).
+    wh.with(|c| {
+        let raw: String = c.query_row(
+            "SELECT snapshot FROM _portfolio_batches WHERE batch_id=?1",
+            [&b2_id],
+            |r| r.get(0),
+        )?;
+        let mut val: Value = serde_json::from_str(&raw).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("has_history_snapshot");
+        obj.remove("prior_day_history");
+        obj.remove("prior_day_captured");
+        c.execute(
+            "UPDATE _portfolio_batches SET snapshot=?1 WHERE batch_id=?2",
+            params![val.to_string(), &b2_id],
+        )
+    })
+    .unwrap();
+
+    undo_batch(&wh, &b2_id).unwrap();
+    let after_undo = crate::journal::enrich_bundle(store.journal_bundle().unwrap(), &wh);
+    let nvda_after = after_undo.historical_holdings.get(&e_nvda.id).unwrap();
+    assert_eq!(nvda_after.quantity, Some(500.0));
 }

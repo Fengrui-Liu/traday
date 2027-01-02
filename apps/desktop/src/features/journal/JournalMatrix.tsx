@@ -14,12 +14,12 @@ import {
   Play,
 } from "lucide-react"
 import { EmptyState, LoadingPanel, PageHeader, SearchInput, Select } from "../../components/Controls"
+import type { PrefillMode } from "../assistant/composerInput"
 import { MetricTerm } from "../../components/MetricTerm"
 import { formatStalenessReasonLabel, ResearchRunModal } from "./ResearchRunModal"
 import {
   cellKey,
   clampDownsidePenalty,
-  computeLocalComparisonScore,
   DEFAULT_MATRIX_FILTERS,
   formatDateSlash,
   formatPrice,
@@ -133,8 +133,13 @@ function TickerHeader({
               <span
                 className={"jm-pill " + (localScore.score >= 0 ? "is-pine" : "is-bronze")}
                 title={t("journal.comparison.scoreTooltip", {
+                  basis: localScore.usedDistribution
+                    ? t("journal.comparison.basisEv")
+                    : t("journal.comparison.basisBase"),
                   ev: formatSignedPct(localScore.expectedReturnPct, 1),
-                  down: `${localScore.downsidePct.toFixed(1)}%`,
+                  down: localScore.downsidePct !== null ? `${localScore.downsidePct.toFixed(1)}%` : "—",
+                  horizon: localScore.horizonLabel,
+                  priceSrc: t(`journal.comparison.priceSource.${localScore.priceSource}`),
                 })}
               >
                 {t("journal.comparison.scorePill", {
@@ -254,16 +259,20 @@ function TargetStrip({
 export function JournalMatrix({
   journal,
   askAssistant,
+  hasAssistantDraft,
   prefillAssistant,
 }: {
   journal: JournalStore
   askAssistant: () => void
-  prefillAssistant?: (prompt: string) => void
+  hasAssistantDraft?: () => boolean
+  prefillAssistant?: (prompt: string, mode?: PrefillMode) => void
 }) {
   const { t } = useTranslation()
   const [runModalOpen, setRunModalOpen] = useState(false)
   const {
     matrix,
+    displayMatrix,
+    localScoresBySym,
     quotes,
     filters,
     setFilters,
@@ -298,28 +307,7 @@ export function JournalMatrix({
     return prevMap
   }, [journal.bundle.entries])
 
-  const localScoresBySym = useMemo(() => {
-    const map = new Map<string, LocalComparisonScore>()
-    if (comparisonPrefs.mode === "none") return map
-    for (const col of matrix.columns) {
-      const refPrice = quotes[col.symbol]?.close ?? col.latest?.anchorPrice ?? null
-      const scored = computeLocalComparisonScore(col.latest, refPrice, comparisonPrefs)
-      if (scored) map.set(col.symbol, scored)
-    }
-    return map
-  }, [matrix.columns, quotes, comparisonPrefs])
-
-  const displayColumns = useMemo(() => {
-    if (comparisonPrefs.mode === "none") return matrix.columns
-    return [...matrix.columns].sort((a, b) => {
-      const sa = localScoresBySym.get(a.symbol)?.score
-      const sb = localScoresBySym.get(b.symbol)?.score
-      if (sa === undefined && sb === undefined) return 0
-      if (sa === undefined) return 1
-      if (sb === undefined) return -1
-      return sb - sa
-    })
-  }, [matrix.columns, comparisonPrefs.mode, localScoresBySym])
+  const displayColumns = displayMatrix.columns
 
   const scopeTabs: { id: MatrixScope; label: string; count: number; alwaysShow?: boolean }[] = [
     { id: "all", label: t("common.all"), count: journal.bundle.entries.length, alwaysShow: true },
@@ -653,6 +641,7 @@ export function JournalMatrix({
                           entry,
                           prevEntryById.get(entry.id),
                           journal.bundle.realizations,
+                          journal.bundle.comparabilityKeys,
                         )
                         const realization = journal.bundle.realizations?.[entry.id]
                         const condEvals = realization?.conditionEvaluations ?? []
@@ -818,9 +807,10 @@ export function JournalMatrix({
         <ResearchRunModal
           bundle={journal.bundle}
           latestDueIds={matrix.latestDueIds}
+          hasExistingDraft={hasAssistantDraft}
           close={() => setRunModalOpen(false)}
-          onLaunch={(prompt) => {
-            if (prefillAssistant) prefillAssistant(prompt)
+          onLaunch={(prompt, mode) => {
+            if (prefillAssistant) prefillAssistant(prompt, mode)
             else askAssistant()
           }}
         />

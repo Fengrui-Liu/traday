@@ -188,4 +188,4 @@ export const startLocalMcp = (port?: number) =>
   invoke<LocalMcpStatus>("start_local_mcp", { port: port ?? null })
 export const stopLocalMcp = () => invoke<LocalMcpStatus>("stop_local_mcp")
 export const localMcpClientConfig = (client: LocalMcpClientKind) =>
-  invoke<string>("local_mcp_client_config", { client })
+  invoke<void>("local_mcp_client_config", { client })

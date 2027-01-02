@@ -118,7 +118,9 @@ export type JournalHolding = { symbol: string, broker: string, accountCount: num
 
 export type HistoricalHoldingStatus = "held" | "cleared" | "not_held";
 
-export type HistoricalHolding = { status: HistoricalHoldingStatus, asOf: string, broker: string, quantity?: number | null, weightPct?: number | null, unrealizedPnlPct?: number | null, };
+export type HistoricalHoldingCoverage = "full" | "partial";
+
+export type HistoricalHolding = { status: HistoricalHoldingStatus, asOf: string, earliestAsOf: string, coverage: HistoricalHoldingCoverage, coveredAccounts: number, totalAccounts: number, broker: string, quantity?: number | null, weightPct?: number | null, unrealizedPnlPct?: number | null, };
 
 export type RealizationStatus = "pending" | "matured" | "missing_price";
 
@@ -136,7 +138,7 @@ export type StalenessReason = "method_updated" | "new_filing" | "price_move";
 
 export type EntryStaleness = { entryId: string, symbol: string, reasons: Array<StalenessReason>, priceMovePct?: number | null, latestFilingDate?: string | null, latestMethodUpdatedAt?: string | null, };
 
-export type JournalBundle = { asOfDate: string, entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, holdings: Array<JournalHolding>, historicalHoldings: { [key in string]: HistoricalHolding }, everHeldSymbols: Array<string>, realizations: { [key in string]: JournalRealization }, staleEntries: { [key in string]: EntryStaleness }, reviewDueIds: Array<string>, links: Array<EntityLink>, };
+export type JournalBundle = { asOfDate: string, entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, holdings: Array<JournalHolding>, historicalHoldings: { [key in string]: HistoricalHolding }, everHeldSymbols: Array<string>, realizations: { [key in string]: JournalRealization }, comparabilityKeys: { [key in string]: string }, staleEntries: { [key in string]: EntryStaleness }, staleUncheckedSymbols: Array<string>, reviewDueIds: Array<string>, links: Array<EntityLink>, };
 
 export type JournalProposal = { symbol: string, companyName?: string, sessionDate: string, stance: Stance, direction?: ResearchDirection | null, conviction?: Conviction | null, anchorPrice?: number | null, anchorObservedAt?: string, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetHorizonUnit: HorizonUnit, targetDate?: string, targetCalendarVersion?: string, summary: string, analysis?: string, invalidation?: string, reviewDate?: string, reviewNote?: string, claims: Array<ResearchClaim>, methodLinks: Array<MethodLinkInput>, quote?: string, };
 

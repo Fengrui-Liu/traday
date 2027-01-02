@@ -148,6 +148,6 @@ pub(crate) fn stop_local_mcp(
 pub(crate) fn local_mcp_client_config(
     mgr: State<crate::local_mcp::LocalMcpManager>,
     client: String,
-) -> Result<String> {
-    mgr.client_config(&client)
+) -> Result<()> {
+    mgr.copy_client_config(&client)
 }

@@ -3,6 +3,8 @@ import {
   addDaysIso,
   buildMatrixModel,
   buildNewsJournalPrefill,
+  canonicalJournalSymbol,
+  comparabilityKeyForEntry,
   computeLocalComparisonScore,
   DEFAULT_COMPARISON_PREFS,
   DEFAULT_MATRIX_FILTERS,
@@ -57,7 +59,9 @@ function journalRecords(): JournalBundle {
     historicalHoldings: {},
     everHeldSymbols: [],
     realizations: {},
+    comparabilityKeys: {},
     staleEntries: {},
+    staleUncheckedSymbols: [],
     reviewDueIds: [muLatest.id],
     links: [],
   }
@@ -75,7 +79,9 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
         historicalHoldings: {},
         everHeldSymbols: [],
         realizations: {},
+        comparabilityKeys: {},
         staleEntries: {},
+        staleUncheckedSymbols: [],
         reviewDueIds: [],
         links: [],
       },
@@ -402,7 +408,9 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       historicalHoldings: {},
       everHeldSymbols: [],
       realizations: {},
+      comparabilityKeys: {},
       staleEntries: {},
+      staleUncheckedSymbols: [],
       reviewDueIds: ["nvda-old", "amd-ldef"],
       links: [],
     }
@@ -450,7 +458,9 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       historicalHoldings: {},
       everHeldSymbols: [],
       realizations: {},
+      comparabilityKeys: {},
       staleEntries: {},
+      staleUncheckedSymbols: [],
       reviewDueIds: [],
       links: [],
     }
@@ -908,6 +918,76 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(matchingDistScore?.expectedReturnPct).toBeCloseTo(20, 1)
     expect(matchingDistScore?.downsidePct).toBeCloseTo(10, 1)
     expect(matchingDistScore?.score).toBeCloseTo(5, 1)
+
+    // Missing Bear target MUST NOT be rewarded with 0% downside in downside_adjusted mode.
+    const noBearEntry = {
+      ...freshEntry("MSFT", "2026-02-10"),
+      targetBear: null,
+      targetBase: 120,
+      targetBull: 150,
+    }
+    expect(
+      computeLocalComparisonScore(noBearEntry, 100, {
+        mode: "downside_adjusted",
+        downsidePenalty: 1.5,
+        compactDensity: false,
+      }),
+    ).toBeNull()
+    expect(
+      computeLocalComparisonScore(noBearEntry, 100, {
+        mode: "expected_return",
+        downsidePenalty: 1.5,
+        compactDensity: false,
+      })?.score,
+    ).toBeCloseTo(20, 1)
+
+    // Multiple ambiguous same-horizon valuation distributions MUST fall back cleanly and stay order-invariant.
+    const distA = {
+      kind: "distribution" as const,
+      id: "val-a",
+      metric: "price",
+      role: "valuation",
+      horizonDays: 90,
+      horizonUnit: "calendar_days" as const,
+      targetDate: "",
+      calendarVersion: "",
+      comparabilityKey: "",
+      outcomes: [
+        { label: "Low", value: 80, probabilityPct: 50, assumptions: [] },
+        { label: "High", value: 120, probabilityPct: 50, assumptions: [] },
+      ],
+    }
+    const distB = {
+      ...distA,
+      id: "val-b",
+      outcomes: [
+        { label: "Low", value: 100, probabilityPct: 50, assumptions: [] },
+        { label: "High", value: 140, probabilityPct: 50, assumptions: [] },
+      ],
+    }
+    const orderAB = { ...withTacticalAndValuation, claims: [distA, distB] }
+    const orderBA = { ...withTacticalAndValuation, claims: [distB, distA] }
+    const scoreAB = computeLocalComparisonScore(orderAB, 100, {
+      mode: "downside_adjusted",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    const scoreBA = computeLocalComparisonScore(orderBA, 100, {
+      mode: "downside_adjusted",
+      downsidePenalty: 1.5,
+      compactDensity: false,
+    })
+    expect(scoreAB?.usedDistribution).toBe(false)
+    expect(scoreAB?.score).toBe(scoreBA?.score)
+
+    // Comparability key matches Rust `primary_comparability_key` (including tier set) & symbol canonicalization.
+    expect(comparabilityKeyForEntry({ ...prev, targetBear: null, targetBull: null })).toBe(
+      "price:us_trading_days:90:base",
+    )
+    expect(comparabilityKeyForEntry(prev)).toBe("price:us_trading_days:90:bear,base,bull")
+    expect(canonicalJournalSymbol("BRK.B")).toBe("BRK-B")
+    expect(canonicalJournalSymbol("NVDA.US")).toBe("NVDA")
+    expect(canonicalJournalSymbol("0700.HK")).toBe("0700.HK")
 
     const prompt = buildScopedResearchPrompt({
       includeMacro: true,

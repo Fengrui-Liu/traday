@@ -541,10 +541,14 @@ pub(crate) fn macro_pulse_source() -> ConnectionSource {
             ),
             SourceTool::new(
                 "macro_inflation_labor",
-                "查询免密钥通胀结构与官方就业指标：旧金山联储（FRBSF）核心 PCE 需求/供给/模糊驱动拆解，以及美国劳工部（BLS Public API）CPI、核心 CPI、失业率、非农就业、时薪与 JOLTS 职位空缺。支持单源降级并在 issues 标注失败源。",
+                "查询免密钥通胀结构与官方就业指标：旧金山联储（FRBSF）核心 PCE 需求/供给/模糊驱动贡献（百分点 pp），以及美国劳工部（BLS Public API）CPI、核心 CPI、失业率、非农就业、时薪与 JOLTS 职位空缺。日期为月度观测期（YYYY-MM-01）而非实际公布日；支持单源降级并在 providerStatus / issues 标注各子源可用性。",
                 SHARED,
                 json!({
                     "asOf": "date",
+                    "dateSemantics": "observation_period",
+                    "releaseAvailabilityVerified": false,
+                    "releaseLagNote": "string | null",
+                    "providerStatus": {"frbsf": "string", "bls": "string"},
                     "issues": ["string"],
                     "rows": [{
                         "series_id": "string", "provider": "string", "name": "string",
@@ -582,11 +586,11 @@ pub(crate) fn macro_pulse_source() -> ConnectionSource {
                         };
 
                         let mut issues = Vec::new();
-                        if let Some(msg) = frbsf_issue {
-                            issues.push(msg);
+                        if let Some(ref msg) = frbsf_issue {
+                            issues.push(msg.clone());
                         }
-                        if let Some(msg) = bls_issue {
-                            issues.push(msg);
+                        if let Some(ref msg) = bls_issue {
+                            issues.push(msg.clone());
                         }
 
                         let round4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
@@ -663,8 +667,37 @@ pub(crate) fn macro_pulse_source() -> ConnectionSource {
                                 "所选截止日前暂无 FRBSF / BLS 宏观观测数据",
                             ));
                         }
+                        let provider_status = json!({
+                            "frbsf": if !want_frbsf {
+                                "skipped"
+                            } else if !frbsf_map.is_empty() && frbsf_issue.is_none() {
+                                "ok"
+                            } else if !frbsf_map.is_empty() {
+                                "cached_with_error"
+                            } else {
+                                "error"
+                            },
+                            "bls": if !want_bls {
+                                "skipped"
+                            } else if !bls_map.is_empty() && bls_issue.is_none() {
+                                "ok"
+                            } else if !bls_map.is_empty() {
+                                "cached_with_error"
+                            } else {
+                                "error"
+                            },
+                        });
+                        let release_lag_note = if !ctx.date.trim().is_empty() {
+                            Some("月度指标日期为观测期（YYYY-MM-01）而非实际统计发布日，历史截止日筛选无法证明该数据在历史当日已对外公布。")
+                        } else {
+                            None
+                        };
                         Ok(json!({
                             "asOf": as_of,
+                            "dateSemantics": "observation_period",
+                            "releaseAvailabilityVerified": false,
+                            "releaseLagNote": release_lag_note,
+                            "providerStatus": provider_status,
                             "issues": issues,
                             "rows": rows,
                             "frbsfSeries": frbsf_series,

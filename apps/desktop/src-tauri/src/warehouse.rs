@@ -219,7 +219,7 @@ PRAGMA trusted_schema=OFF;
 ";
 
 #[cfg(test)]
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 fn table_columns(
     c: &Connection,
@@ -510,17 +510,6 @@ const WAREHOUSE_MIGRATIONS: &[crate::db_migrations::Migration] = &[
         name: "add_portfolio_holdings_history",
         run: |tx| {
             tx.execute_batch(include_str!("../sql/datasets.sql"))?;
-            if !table_columns(tx, "macro_series")?.contains("source") {
-                tx.execute(
-                    "ALTER TABLE macro_series ADD COLUMN source TEXT NOT NULL DEFAULT 'fred' CHECK(source IN ('fred', 'macro_pulse'))",
-                    [],
-                )?;
-            }
-            tx.execute(
-                "UPDATE macro_series SET source='macro_pulse'
-                 WHERE series_id LIKE 'FRBSF_%' OR series_id LIKE 'BLS_%' OR series_id LIKE 'CNN_%'",
-                [],
-            )?;
             tx.execute(
                 "INSERT OR IGNORE INTO _portfolio_holdings_history(
                     account_key, as_of, position_key, broker, account_id, symbol,
@@ -552,6 +541,54 @@ const WAREHOUSE_MIGRATIONS: &[crate::db_migrations::Migration] = &[
                    AND s.as_of = (SELECT MAX(as_of) FROM _portfolio_snapshots WHERE account_key = s.account_key)
                    AND NOT EXISTS (SELECT 1 FROM _portfolio_holdings h WHERE h.account_key = s.account_key)",
                 [],
+            )?;
+            Ok(())
+        },
+    },
+    crate::db_migrations::Migration {
+        version: 9,
+        name: "add_macro_series_source_pk",
+        run: |tx| {
+            // Rebuild macro_series with `source` in PRIMARY KEY(source, series_id, obs_date) so
+            // FRED and Macro Pulse rows can never overwrite each other and upgrades from v7,
+            // early v8 (without `source`), and current v8 all converge to the exact same schema.
+            const PULSE_IDS_SQL: &str = "(\
+                'FRBSF_CORE_PCE_DEMAND_YOY',\
+                'FRBSF_CORE_PCE_AMBIGUOUS_YOY',\
+                'FRBSF_CORE_PCE_SUPPLY_YOY',\
+                'CNN_FEAR_GREED',\
+                'BLS_CUSR0000SA0',\
+                'BLS_CUSR0000SA0L1E',\
+                'BLS_LNS14000000',\
+                'BLS_CES0000000001',\
+                'BLS_CES0500000003',\
+                'BLS_JTS000000000000000JOL'\
+            )";
+            tx.execute_batch(
+                "CREATE TABLE macro_series_v9 (
+                   series_id TEXT NOT NULL,
+                   obs_date TEXT NOT NULL,
+                   value REAL NOT NULL,
+                   observed_at TEXT NOT NULL,
+                   source TEXT NOT NULL DEFAULT 'fred' CHECK(source IN ('fred', 'macro_pulse')),
+                   PRIMARY KEY(source, series_id, obs_date)
+                 ) STRICT, WITHOUT ROWID;",
+            )?;
+            // Classify strictly by the exact Macro Pulse allowlist (works identically for v7,
+            // early v8 without `source`, and dev v8 with `source`, repairing any LIKE '_' misfire).
+            tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO macro_series_v9(series_id, obs_date, value, observed_at, source)
+                     SELECT series_id, obs_date, value, observed_at,
+                            CASE WHEN series_id IN {PULSE_IDS_SQL} THEN 'macro_pulse' ELSE 'fred' END
+                     FROM macro_series"
+                ),
+                [],
+            )?;
+            tx.execute_batch(
+                "DROP TABLE macro_series;
+                 ALTER TABLE macro_series_v9 RENAME TO macro_series;
+                 CREATE INDEX IF NOT EXISTS macro_series_date ON macro_series(obs_date);",
             )?;
             Ok(())
         },

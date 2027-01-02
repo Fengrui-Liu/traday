@@ -38,22 +38,22 @@ pub(crate) const FRBSF_SERIES: &[ExtraSeriesMeta] = &[
         id: FRBSF_DEMAND_ID,
         bls_code: "",
         provider: "FRBSF",
-        name: "Core PCE Demand-Driven YoY",
-        unit: "%",
+        name: "Core PCE Demand-Driven Contribution (YoY)",
+        unit: "pp",
     },
     ExtraSeriesMeta {
         id: FRBSF_SUPPLY_ID,
         bls_code: "",
         provider: "FRBSF",
-        name: "Core PCE Supply-Driven YoY",
-        unit: "%",
+        name: "Core PCE Supply-Driven Contribution (YoY)",
+        unit: "pp",
     },
     ExtraSeriesMeta {
         id: FRBSF_AMBIGUOUS_ID,
         bls_code: "",
         provider: "FRBSF",
-        name: "Core PCE Ambiguous YoY",
-        unit: "%",
+        name: "Core PCE Ambiguous Contribution (YoY)",
+        unit: "pp",
     },
 ];
 
@@ -284,9 +284,9 @@ fn upsert_series_rows(
     let mut stmt = tx.prepare(
         "INSERT INTO macro_series(series_id,obs_date,value,observed_at,source)
          VALUES(?1,?2,?3,?4,'macro_pulse')
-         ON CONFLICT(series_id,obs_date) DO UPDATE SET
-           value=excluded.value, observed_at=excluded.observed_at, source=excluded.source
-         WHERE value!=excluded.value OR source!=excluded.source",
+         ON CONFLICT(source,series_id,obs_date) DO UPDATE SET
+           value=excluded.value, observed_at=excluded.observed_at
+         WHERE value!=excluded.value",
     )?;
     for (series_id, obs_date, val) in rows {
         stmt.execute(params![series_id, obs_date, val, observed])?;

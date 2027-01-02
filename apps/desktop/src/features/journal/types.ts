@@ -17,6 +17,7 @@ export type {
   EntryStaleness,
   EvidenceStatus,
   HistoricalHolding,
+  HistoricalHoldingCoverage,
   HistoricalHoldingStatus,
   HorizonUnit,
   JournalBundle,

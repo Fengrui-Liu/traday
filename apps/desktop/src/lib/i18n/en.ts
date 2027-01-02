@@ -1564,6 +1564,9 @@ export const en: Record<keyof TranslationDict, string> = {
   "journal.detail.positionHistHeldHidden": "Held on session date ({{broker}} {{date}} · weights hidden)",
   "journal.detail.positionHistCleared": "Cleared as of {{date}} ({{broker}})",
   "journal.detail.positionHistNotHeld": "Not held as of {{date}} ({{broker}})",
+  "journal.detail.positionHistPartial":
+    "Partial coverage {{covered}}/{{total}} accounts (portfolio weight omitted)",
+  "journal.detail.backTimeline": "Back to Timeline",
   "journal.detail.positionNowHeld": "Now {{qty}} sh · {{weight}} ({{date}})",
   "journal.detail.positionNowHeldHidden": "Now held ({{date}})",
   "journal.detail.positionNowCleared": "Now cleared",
@@ -1883,8 +1886,12 @@ export const en: Record<keyof TranslationDict, string> = {
   "journal.comparison.mode.downside_adjusted": "Local Sort: Downside-Adjusted",
   "journal.comparison.penaltyAria": "Downside penalty weight",
   "journal.comparison.scorePill": "View {{score}}",
+  "journal.comparison.basisEv": "EV",
+  "journal.comparison.basisBase": "Base",
+  "journal.comparison.priceSource.live": "Live close",
+  "journal.comparison.priceSource.anchor": "Anchor price",
   "journal.comparison.scoreTooltip":
-    "Local read-only display calculation (EV {{ev}} / Downside {{down}}). Never saved to SQLite and not an AI rating or investment recommendation.",
+    "Local read-only calculation ({{basis}} {{ev}} / Downside {{down}} · Horizon {{horizon}} · Basis {{priceSrc}}). Never saved to SQLite or treated as an AI conclusion.",
   "journal.comparison.disclaimer":
     "Optional local read-only comparison formula (default off): adjusts display order only — never persisted or treated as an AI conclusion.",
   "journal.comparison.deltaTooltip": "Target change vs prior same-comparability session: {{pct}}",
@@ -1899,38 +1906,45 @@ export const en: Record<keyof TranslationDict, string> = {
   "journal.stale.reason.new_filing_date": "Filing {{date}}",
   "journal.stale.reason.price_move": "Large Price Move",
   "journal.stale.reason.price_move_pct": "Price {{pct}}",
-  "journal.run.openBtn": "Research Run",
-  "journal.run.title": "Start Scoped Research Run (Affected Symbols Only)",
+  "journal.run.openBtn": "Research Scope",
+  "journal.run.title": "Select Research Scope (Affected Tickers First)",
   "journal.run.desc":
-    "Structure your session as Macro Regime → Isolated Per-Ticker Reviews → Portfolio Synthesis while skipping unaffected tickers.",
-  "journal.run.stageMacro": "Stage 1 · Macro & Sentiment",
+    "Pick macro review, tickers, and portfolio check for this session. Follows the Research Strategy and rules you configured in Methods.",
+  "journal.run.stageMacro": "Macro & Sentiment Overview",
   "journal.run.stageMacroDesc":
     "Review FRED, US Treasury, FRBSF supply/demand PCE, BLS labor/CPI & CNN Fear & Greed",
-  "journal.run.stageStocks": "Stage 2 · Isolated Ticker Reviews",
+  "journal.run.stageStocks": "Tickers to Review",
   "journal.run.selectAffected": "Affected Only",
   "journal.run.clear": "Clear",
   "journal.run.noSymbols": "No active tickers in your journal yet.",
-  "journal.run.unchangedLabel": "Unchanged",
-  "journal.run.stagePortfolio": "Stage 3 · Portfolio Risk & Rebalance",
+  "journal.run.noAffectedHint":
+    "No input changes or due reviews detected. You can still select tickers manually.",
+  "journal.run.unchangedLabel": "No changes detected",
+  "journal.run.uncheckedLabel": "No fresh quote",
+  "journal.run.stagePortfolio": "Portfolio Risk & Rebalance",
   "journal.run.stagePortfolioDesc":
     "Evaluate live holdings, EWMA risk contribution, policy clauses & target plan diff",
   "journal.run.prefillNote":
     "Prefills the assistant composer without auto-sending so you can review or edit first.",
+  "journal.run.draftConflictDesc":
+    "The assistant composer already has an unsent draft. Choose how to proceed:",
+  "journal.run.appendDraft": "Append to Draft",
+  "journal.run.replaceDraft": "Replace Draft",
   "journal.run.launchBtn": "Prepare in Assistant",
   "journal.run.promptHeader":
-    "Run a structured research workflow as of {{date}}. Keep each ticker analysis isolated and grounded strictly in fresh tool data:",
+    "Review the selected research scope as of {{date}}, following my active Research Strategy and rules and grounded strictly in fresh tool data:",
   "journal.run.promptMacro":
-    "[Macro & Sentiment] Fetch current FRED, US Treasury, FRBSF supply/demand PCE, BLS labor/CPI, and CNN Fear & Greed readings; summarize regime shifts and propose a daily note update (propose_journal_day) if material.",
+    "[Macro & Sentiment] Fetch current FRED, US Treasury, FRBSF supply/demand PCE, BLS labor/CPI, and CNN Fear & Greed readings; summarize key shifts and risks, and propose a daily note update (propose_journal_day) if material.",
   "journal.run.promptStocks":
-    "[Isolated Ticker Reviews] Re-analyze only these affected tickers independently: {{symbols}}. Pull fresh prices, financials, and indicators, follow my active research discipline (dual independent valuation, adversarial check, falsifiable invalidation), and propose entry updates (propose_journal_entry).",
+    "[Ticker Reviews] Review these selected tickers one by one: {{symbols}}. Pull fresh prices, financials, and indicators, follow my configured Research Strategy and rules, and propose entry updates (propose_journal_entry).",
   "journal.run.promptPortfolio":
-    "[Portfolio Synthesis] After completing the ticker reviews, run portfolio_holdings, portfolio_risk, and portfolio_rebalance_check against my profile constraints/clauses, and propose a versioned plan (propose_portfolio_plan) if rebalancing is warranted.",
+    "[Portfolio Check] After reviewing the tickers, run portfolio_holdings, portfolio_risk, and portfolio_rebalance_check against my profile constraints/clauses, and propose a versioned plan (propose_portfolio_plan) if rebalancing is warranted.",
   "settings.localMcp.title": "Local Read-Only MCP Server (External Agents)",
-  "settings.localMcp.readOnlyBadge": "Read-Only",
+  "settings.localMcp.readOnlyBadge": "Read-Only Workspace",
   "settings.localMcp.runningStatus": "Running · :{{port}}",
   "settings.localMcp.stoppedStatus": "Stopped",
   "settings.localMcp.desc":
-    "Optionally expose a loopback-only (127.0.0.1) Streamable HTTP MCP server so local Claude Code, Codex CLI, or Cursor agents can read your Traday journal, methods, portfolio risk, SQL warehouse, and macro data.",
+    "Optionally expose a loopback-only (127.0.0.1) Streamable HTTP MCP server so local Claude Code, Codex CLI, or Cursor agents can read your enabled Traday journal, methods (source quotes redacted), portfolio risk, SQL warehouse, and macro data.",
   "settings.localMcp.portLabel": "Loopback port (leave blank for automatic)",
   "settings.localMcp.portPlaceholder": "Port (auto)",
   "settings.localMcp.portInvalid": "Port must be an integer between 1024 and 65535, or blank for auto.",
@@ -1938,7 +1952,7 @@ export const en: Record<keyof TranslationDict, string> = {
   "settings.localMcp.stopBtn": "Stop Server",
   "settings.localMcp.startedToast": "Local read-only MCP started on 127.0.0.1:{{port}}",
   "settings.localMcp.stoppedToast": "Local read-only MCP stopped and session token invalidated",
-  "settings.localMcp.toolCount": "{{count}} read-only tools exposed",
+  "settings.localMcp.toolCount": "{{count}} read-only tools currently accessible",
   "settings.localMcp.clientClaude": "Copy Claude Code Cmd",
   "settings.localMcp.clientCodex": "Copy Codex TOML",
   "settings.localMcp.clientCursor": "Copy Cursor JSON",
@@ -1948,9 +1962,9 @@ export const en: Record<keyof TranslationDict, string> = {
   "settings.localMcp.client.cursor": "Cursor",
   "settings.localMcp.client.http": "HTTP",
   "settings.localMcp.copiedToast":
-    "Copied {{client}} config to clipboard (includes ephemeral session Bearer token)",
+    "Copied {{client}} config directly to the macOS clipboard (includes ephemeral Bearer token; stop/restart to revoke)",
   "settings.localMcp.securityNote":
-    "Security boundary: binds strictly to 127.0.0.1, rejects any browser Origin header and non-loopback Host, uses an in-memory ephemeral Bearer token cleared on stop/exit, and enforces a strict read-only tool allowlist (never writes or trades).",
+    "Security boundary: binds strictly to 127.0.0.1, rejects browser Origin headers and non-loopback Hosts; tool access is the intersection of startup and currently enabled sources and never writes workspace data or trades (online queries may refresh public market/macro cache); research methods redact source quotes; ephemeral Bearer tokens stay in Rust memory, are copied via the host clipboard without crossing WebView IPC, and expire on stop/exit.",
   "error.localMcpPortInvalid": "Local MCP port must be between 1024 and 65535.",
   "error.localMcpBindFailed": "Could not bind on 127.0.0.1. Choose another port or leave blank for auto.",
   "error.localMcpNotRunning": "Local read-only MCP server is not currently running.",

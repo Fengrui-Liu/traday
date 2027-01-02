@@ -89,10 +89,9 @@ export function LocalMcpSection({ notify }: { notify: (message: string) => void 
   async function copyConfig(client: LocalMcpClientKind) {
     setError("")
     try {
-      // Fetch ephemeral token config strictly on explicit click and send directly to clipboard
-      // without storing the token in React state or rendering it in the DOM.
-      const snippet = await localMcpClientConfig(client)
-      await navigator.clipboard.writeText(snippet)
+      // Rust copies the config directly to the macOS clipboard so the ephemeral
+      // Bearer token never crosses IPC into WebView JS state or DOM.
+      await localMcpClientConfig(client)
       setCopiedClient(client)
       notify(t("settings.localMcp.copiedToast", { client: t(`settings.localMcp.client.${client}` as never) }))
       setTimeout(() => {
