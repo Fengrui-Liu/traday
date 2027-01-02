@@ -416,6 +416,18 @@ pub fn calculate_portfolio_risk(
                 ret.len()
             ));
         }
+        // Detect split-like single-session discontinuities (e.g. unadjusted 2:1 / 10:1 splits).
+        if let Some((jump_date, jump_log)) = ret
+            .iter()
+            .rev()
+            .take(MAX_OBSERVATIONS)
+            .find(|(_, r)| r.abs() > 0.60)
+        {
+            let move_pct = (jump_log.exp() - 1.0) * 100.0;
+            issues.push(format!(
+                "{sym}: possible unadjusted split or corporate action on {jump_date} ({move_pct:+.1}% 1-day move); verify price adjustment before relying on covariance."
+            ));
+        }
         returns_by_sym.insert(sym.clone(), ret);
     }
 
@@ -1336,6 +1348,7 @@ mod tests {
                 direction: None,
                 conviction: None,
                 anchor_price: Some(120.0),
+                anchor_observed_at: String::new(),
                 anchor_change_pct: None,
                 target_bear: None,
                 target_base: Some(150.0),

@@ -22,6 +22,8 @@ import {
   type MatrixFilters,
 } from "../src/features/journal"
 import { applyAssistantPrefill, findVisibleAssistantInput } from "../src/features/assistant/composerInput"
+import { interpolateSessionX, selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
+import { clearDerivedClaimTargetDates, updateDistributionHorizon } from "../src/features/journal/ClaimsEditor"
 import { NEWS_CUSTOM_TAG, NEWS_MACRO_TAG } from "../src/features/news/types"
 
 const defaultFilters: MatrixFilters = DEFAULT_MATRIX_FILTERS
@@ -610,5 +612,99 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(existingDraft.value).toBe("我写了一半的草稿")
     expect(existingDraft.state.focused).toBe(true)
     expect(existingDraft.state.inputEvents).toBe(0)
+  })
+
+  it("clamps extreme outer price targets at 1.75x trend span while keeping moderate targets visible", () => {
+    // Prices around $95–$105 -> trendSpan = max(10, 12, 1) = 12, margin = 21 -> band [$74, $126].
+    const normal = selectVisibleTargets([95, 100, 105], { bear: 85, base: 112, bull: 124 })
+    expect(normal.bear).toBe(85)
+    expect(normal.base).toBe(112)
+    expect(normal.bull).toBe(124)
+    expect(normal.clipped).toEqual([])
+
+    // Extreme Bear ($20) and Bull ($350) are folded off-scale so price trajectory isn't flattened.
+    const extreme = selectVisibleTargets([95, 100, 105], { bear: 20, base: 115, bull: 350 })
+    expect(extreme.bear).toBeNull()
+    expect(extreme.base).toBe(115)
+    expect(extreme.bull).toBeNull()
+    expect(extreme.clipped).toEqual([
+      { key: "bear", value: 20 },
+      { key: "bull", value: 350 },
+    ])
+
+    // Without anchor prices, no targets are clipped.
+    const noPrices = selectVisibleTargets([], { bear: 20, base: 115, bull: 350 })
+    expect(noPrices.bear).toBe(20)
+    expect(noPrices.base).toBe(115)
+    expect(noPrices.bull).toBe(350)
+    expect(noPrices.clipped).toEqual([])
+  })
+
+  it("clears derived distribution claim target dates when horizon or session date changes", () => {
+    const savedDist = {
+      kind: "distribution" as const,
+      id: "dist-1",
+      metric: "price",
+      role: "valuation",
+      horizonDays: 90,
+      horizonUnit: "calendar_days" as const,
+      targetDate: "2026-06-30",
+      calendarVersion: "cal-v1",
+      outcomes: [
+        { label: "Bear", value: 80, probabilityPct: 25, assumptions: [] },
+        { label: "Base", value: 100, probabilityPct: 50, assumptions: [] },
+        { label: "Bull", value: 125, probabilityPct: 25, assumptions: [] },
+      ],
+      comparabilityKey: "price:calendar_days:90",
+    }
+
+    const updatedDays = updateDistributionHorizon(savedDist, { horizonDays: 180 })
+    expect(updatedDays.horizonDays).toBe(180)
+    expect(updatedDays.targetDate).toBe("")
+    expect(updatedDays.calendarVersion).toBe("")
+
+    const updatedUnit = updateDistributionHorizon(savedDist, { horizonUnit: "us_trading_days" })
+    expect(updatedUnit.horizonUnit).toBe("us_trading_days")
+    expect(updatedUnit.targetDate).toBe("")
+    expect(updatedUnit.calendarVersion).toBe("")
+
+    const fixedDateDist = {
+      ...savedDist,
+      id: "dist-fixed",
+      horizonDays: null,
+      targetDate: "2026-12-31",
+      calendarVersion: "",
+    }
+    const conditionClaim = {
+      kind: "condition" as const,
+      id: "cond-1",
+      role: "invalidation" as const,
+      statement: "Breaks below $80",
+      metric: "price",
+      op: "lte" as const,
+      threshold: 80,
+      validUntil: "2026-06-30",
+      fillProbabilityPct: null,
+      status: "pending" as const,
+    }
+    const afterSessionChange = clearDerivedClaimTargetDates([savedDist, fixedDateDist, conditionClaim])
+    expect(afterSessionChange[0].kind === "distribution" && afterSessionChange[0].targetDate).toBe("")
+    expect(afterSessionChange[1].kind === "distribution" && afterSessionChange[1].targetDate).toBe(
+      "2026-12-31",
+    )
+    expect(afterSessionChange[2]).toEqual(conditionClaim)
+  })
+
+  it("positions catalyst disclosure markers on the same coordinate scale as unevenly spaced sessions", () => {
+    const sessions = ["2026-01-01", "2026-01-02", "2026-01-31"]
+    // Session coordinates are x = 54, 384, 714.
+    expect(interpolateSessionX("2026-01-01", sessions, 54, 714)).toBeCloseTo(54, 4)
+    expect(interpolateSessionX("2026-01-02", sessions, 54, 714)).toBeCloseTo(384, 4)
+    expect(interpolateSessionX("2026-01-31", sessions, 54, 714)).toBeCloseTo(714, 4)
+    // Mid-segment between Jan 2 (x=384) and Jan 31 (x=714): 14/29 of segment length 330.
+    expect(interpolateSessionX("2026-01-16", sessions, 54, 714)).toBeCloseTo(384 + (14 / 29) * 330, 4)
+    // Out-of-range dates are omitted.
+    expect(interpolateSessionX("2025-12-31", sessions, 54, 714)).toBeNull()
+    expect(interpolateSessionX("2026-02-01", sessions, 54, 714)).toBeNull()
   })
 })

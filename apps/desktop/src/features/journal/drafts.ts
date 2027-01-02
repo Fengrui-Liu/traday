@@ -37,6 +37,7 @@ export function freshEntry(
     direction,
     conviction: direction === "no_consensus" ? null : (previous?.conviction ?? "medium"),
     anchorPrice: null,
+    anchorObservedAt: "",
     anchorChangePct: null,
     targetBear: previous?.targetBear ?? null,
     targetBase: previous?.targetBase ?? null,
@@ -103,6 +104,7 @@ export function proposalToEntry(
       direction,
       conviction,
       anchorPrice: proposal.anchorPrice ?? existing.anchorPrice ?? sameDayQuote?.close ?? null,
+      anchorObservedAt: proposal.anchorObservedAt || existing.anchorObservedAt || sameDayQuote?.asOf || "",
       anchorChangePct:
         proposal.anchorChangePct ?? existing.anchorChangePct ?? sameDayQuote?.changePct ?? null,
       targetBear: proposal.targetBear ?? existing.targetBear ?? null,
@@ -133,6 +135,7 @@ export function proposalToEntry(
     direction,
     conviction,
     anchorPrice: proposal.anchorPrice ?? sameDayQuote?.close ?? null,
+    anchorObservedAt: proposal.anchorObservedAt || sameDayQuote?.asOf || "",
     anchorChangePct: proposal.anchorChangePct ?? sameDayQuote?.changePct ?? null,
     targetBear: proposal.targetBear ?? prev?.targetBear ?? null,
     targetBase: proposal.targetBase ?? prev?.targetBase ?? null,

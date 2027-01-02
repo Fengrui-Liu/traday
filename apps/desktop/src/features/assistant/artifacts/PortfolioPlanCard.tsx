@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import { Button, Card, CardHeader } from "@openuidev/react-ui"
 import { ChatContext, useResolvedStatus, type PortfolioPlanReview } from "../chatContext"
 import { formatSignedPct, type JournalDayReview } from "../../journal"
+import { MarkdownText } from "../../../components/MarkdownText"
 import { localizeIpcMessage } from "../../../lib/ipc/invoke"
 
 export function ProposalActions({
@@ -115,7 +116,7 @@ export function PortfolioPlanProposalResult({ value }: { value: PortfolioPlanRev
         title={value.title}
         subtitle={`${value.baseAsOf} · ${t(`methods.constraints.mode.${value.policyMode}`)} · ${status ?? t("common.pending")}`}
       />
-      <p className="prose">{value.rationale}</p>
+      <MarkdownText text={value.rationale} className="is-compact" />
 
       <div className="pp-kpis">
         <div className="pr-kpi">
@@ -201,6 +202,20 @@ export function PortfolioPlanProposalResult({ value }: { value: PortfolioPlanRev
             })}
           </span>
         )}
+        {value.scenarioBridge.fundingSourceBaseReturnPct !== null &&
+          value.scenarioBridge.fundingSourceBaseReturnPct !== undefined &&
+          value.scenarioBridge.fundedTargetBaseReturnPct !== null &&
+          value.scenarioBridge.fundedTargetBaseReturnPct !== undefined &&
+          value.scenarioBridge.fundingSpreadPp !== null &&
+          value.scenarioBridge.fundingSpreadPp !== undefined && (
+            <div className="pp-funding-spread">
+              {t("artifact.planFundingSpread", {
+                source: formatSignedPct(value.scenarioBridge.fundingSourceBaseReturnPct, 1),
+                target: formatSignedPct(value.scenarioBridge.fundedTargetBaseReturnPct, 1),
+                spread: `${value.scenarioBridge.fundingSpreadPp >= 0 ? "+" : ""}${value.scenarioBridge.fundingSpreadPp.toFixed(1)}pp`,
+              })}
+            </div>
+          )}
       </div>
 
       {value.policyViolations.length > 0 && (

@@ -2,11 +2,13 @@ import {
   createEntityLink,
   deleteEntityLink,
   fetchJournalQuotes,
+  journalDayHistory,
   journalEntryHistory,
   listJournal,
   saveJournalDay,
   saveJournalEntry,
 } from "../../lib/ipc/journal"
+import { listPortfolioPlans } from "../../lib/ipc"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   buildMatrixModel,
@@ -24,6 +26,7 @@ export type JournalViewState =
   | { mode: "matrix" }
   | { mode: "detail"; symbol: string; sessionDate: string; entryId: string }
   | { mode: "day"; sessionDate: string }
+  | { mode: "plans" }
 
 export type JournalEntryEditorState = {
   value: JournalEntry
@@ -59,22 +62,36 @@ export function useJournal(epoch: number, active = true) {
   const [filters, setFilters] = useState<MatrixFilters>(DEFAULT_MATRIX_FILTERS)
   const [entryEditor, setEntryEditor] = useState<JournalEntryEditorState | null>(null)
   const [dayEditor, setDayEditor] = useState<JournalDayEditorState | null>(null)
+  const [plansCount, setPlansCount] = useState(0)
   const quoteRun = useRef(0)
   const lastLiveFetch = useRef<{ key: string; at: number } | null>(null)
   const mounted = useRef(false)
 
-  const refresh = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true)
+  const refreshPlansCount = useCallback(async () => {
     try {
-      const next = await listJournal()
-      setBundle(next)
-      setError("")
-    } catch (e) {
-      setError(String(e))
-    } finally {
-      if (!silent) setLoading(false)
+      const plans = await listPortfolioPlans()
+      setPlansCount(plans.length)
+    } catch {
+      // Portfolio warehouse may be disabled; keep count at 0 silently.
     }
   }, [])
+
+  const refresh = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true)
+      try {
+        const next = await listJournal()
+        setBundle(next)
+        setError("")
+        void refreshPlansCount()
+      } catch (e) {
+        setError(String(e))
+      } finally {
+        if (!silent) setLoading(false)
+      }
+    },
+    [refreshPlansCount],
+  )
 
   useEffect(() => {
     void refresh()
@@ -154,6 +171,9 @@ export function useJournal(epoch: number, active = true) {
         view: "day",
         sessionDate: view.sessionDate,
       }
+    }
+    if (view.mode === "plans") {
+      return { view: "plans" }
     }
     if (selectedCell) {
       const cell = bundle.entries.find(
@@ -251,6 +271,10 @@ export function useJournal(epoch: number, active = true) {
     setView({ mode: "day", sessionDate })
   }
 
+  function openPlans() {
+    setView({ mode: "plans" })
+  }
+
   function backToMatrix() {
     setView({ mode: "matrix" })
   }
@@ -261,7 +285,9 @@ export function useJournal(epoch: number, active = true) {
     loading,
     error,
     busy,
+    plansCount,
     refresh,
+    refreshPlansCount,
     refreshQuotesNow,
     matrix,
     view,
@@ -281,8 +307,10 @@ export function useJournal(epoch: number, active = true) {
     linkEntity,
     unlinkEntity,
     journalEntryHistory,
+    journalDayHistory,
     openDetail,
     openDay,
+    openPlans,
     backToMatrix,
   }
 }

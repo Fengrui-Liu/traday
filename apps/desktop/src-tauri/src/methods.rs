@@ -474,6 +474,9 @@ impl Store {
             if old.is_none() {
                 return Err(CHANGED.into());
             }
+            if crate::links::has_links_for_conn(&tx, crate::links::EntityKind::Method, &item.id)? {
+                return Err("error.methodDeleteBlockedByLinks".into());
+            }
             tx.execute("DELETE FROM method_versions WHERE id=?1", [&item.id])
                 .map_err(db)?;
             tx.commit().map_err(db)?;

@@ -13,6 +13,7 @@ async fn live_codex_theme() {
     let request = Request {
         provider: model::Provider::Codex,
         endpoint: None,
+        research_protocol: None,
         research: Default::default(),
         journal: Default::default(),
         news: Default::default(),
@@ -98,6 +99,7 @@ async fn scenarios() {
         let target = (id == "00-edit").then(|| json!({"dashboard":"test"}));
         let request = Request {
             endpoint: model::Endpoint::read(&dir).ok(),
+            research_protocol: None,
             research: Default::default(),
             journal: Default::default(),
             news: Default::default(),
@@ -175,6 +177,7 @@ async fn live_agent_reads_before_answering() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.test-output");
     let request = Request {
         endpoint:model::Endpoint::read(&dir).ok(),
+        research_protocol: None,
         research: Default::default(),
         journal: Default::default(),
         news: Default::default(),
@@ -386,6 +389,7 @@ async fn live_composable_primitives_suite() {
             direction: Some(ResearchDirection::Bullish),
             conviction: Some(Conviction::Medium),
             anchor_price: Some(prices.0),
+            anchor_observed_at: String::new(),
             anchor_change_pct: None,
             target_bear: Some(prices.1),
             target_base: Some(prices.2),
@@ -453,6 +457,7 @@ async fn live_composable_primitives_suite() {
             let request = Request {
                 provider,
                 endpoint: None,
+                research_protocol: None,
                 research,
                 journal: journal_ctx,
                 news: Default::default(),
@@ -608,6 +613,7 @@ async fn live_composable_primitives_suite() {
                         direction: prop.direction,
                         conviction: prop.conviction,
                         anchor_price: prop.anchor_price,
+                        anchor_observed_at: prop.anchor_observed_at.clone(),
                         anchor_change_pct: prop.anchor_change_pct,
                         target_bear: prop.target_bear,
                         target_base: prop.target_base,

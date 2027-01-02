@@ -5,6 +5,8 @@ export type {
   CatalystKind,
   ClaimAuthor,
   ClaimRealization,
+  ConditionEvalStatus,
+  ConditionEvaluation,
   ConditionRole,
   ConditionStatus,
   Conviction,
@@ -48,7 +50,7 @@ export type JournalQuote = {
 }
 
 export type JournalFocus = {
-  view: "matrix" | "detail" | "day"
+  view: "matrix" | "detail" | "day" | "plans"
   symbol?: string
   sessionDate?: string
   entryId?: string

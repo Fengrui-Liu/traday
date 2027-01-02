@@ -4,9 +4,9 @@ use super::{ConnectionSource, SourceTool, ToolSpec, SHARED};
 use crate::{
     calendar::{us_eastern_today, HorizonUnit},
     journal::{
-        enrich_bundle, primary_comparability_key, Conviction, JournalDayProposal, JournalEntry,
-        JournalHolding, JournalProposal, JournalTicker, RealizationStatus, RealizationTier,
-        ResearchDirection, ReviewVerdict, Stance,
+        enrich_bundle, primary_comparability_key, ConditionEvalStatus, Conviction,
+        JournalDayProposal, JournalEntry, JournalHolding, JournalProposal, JournalTicker,
+        RealizationStatus, RealizationTier, ResearchDirection, ReviewVerdict, Stance,
     },
     links::{EntityKind, EntityLinkQuery, LinkRelation},
 };
@@ -98,6 +98,8 @@ struct JournalEntryRow<'a> {
     realized_return_pct: Option<f64>,
     nearest_tier: Option<RealizationTier>,
     claims_count: usize,
+    triggered_conditions: usize,
+    expired_conditions: usize,
     review_date: &'a str,
     review_verdict: Option<ReviewVerdict>,
     summary: &'a str,
@@ -145,7 +147,8 @@ pub(crate) fn source() -> ConnectionSource {
                         "target_horizon_days", "target_horizon_unit", "target_date",
                         "comparability_key", "base_upside_pct", "holding_weight_pct",
                         "holding_pnl_pct", "realization_status", "realized_price",
-                        "realized_return_pct", "nearest_tier", "claims_count", "review_date",
+                        "realized_return_pct", "nearest_tier", "claims_count",
+                        "triggered_conditions", "expired_conditions", "review_date",
                         "review_verdict", "summary", "invalidation", "updated_at"
                     ],
                     "rows": [{
@@ -161,7 +164,8 @@ pub(crate) fn source() -> ConnectionSource {
                         "holding_weight_pct": "number | null", "holding_pnl_pct": "number | null",
                         "realization_status": "string | null", "realized_price": "number | null",
                         "realized_return_pct": "number | null", "nearest_tier": "string | null",
-                        "claims_count": "integer", "review_date": "string",
+                        "claims_count": "integer", "triggered_conditions": "integer",
+                        "expired_conditions": "integer", "review_date": "string",
                         "review_verdict": "string | null", "summary": "string",
                         "invalidation": "string", "updated_at": "string"
                     }],
@@ -315,6 +319,26 @@ pub(crate) fn source() -> ConnectionSource {
                                     realized_return_pct: real.and_then(|r| r.realized_return_pct),
                                     nearest_tier: real.and_then(|r| r.nearest_tier),
                                     claims_count: e.claims.len(),
+                                    triggered_conditions: real
+                                        .map(|r| {
+                                            r.condition_evaluations
+                                                .iter()
+                                                .filter(|c| {
+                                                    c.status == ConditionEvalStatus::Triggered
+                                                })
+                                                .count()
+                                        })
+                                        .unwrap_or(0),
+                                    expired_conditions: real
+                                        .map(|r| {
+                                            r.condition_evaluations
+                                                .iter()
+                                                .filter(|c| {
+                                                    c.status == ConditionEvalStatus::Expired
+                                                })
+                                                .count()
+                                        })
+                                        .unwrap_or(0),
                                     review_date: &e.review_date,
                                     review_verdict: e.review_verdict,
                                     summary: &e.summary,

@@ -83,7 +83,21 @@ pub struct ScenarioBridge {
     pub current_base_return_pct: Option<f64>,
     pub proposed_base_return_pct: Option<f64>,
     pub delta_pp: Option<f64>,
+    pub funding_source_base_return_pct: Option<f64>,
+    pub funded_target_base_return_pct: Option<f64>,
+    pub funding_spread_pp: Option<f64>,
     pub missing_symbols: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PortfolioPlanComparison {
+    pub plan: PortfolioPlan,
+    pub as_of: String,
+    pub previous_plan_revision: Option<i64>,
+    pub rows: Vec<PlanDiffRow>,
+    pub scenario_bridge: ScenarioBridge,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, ts_rs::TS)]
@@ -648,7 +662,6 @@ fn decode_plan_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PortfolioPlan> {
     })
 }
 
-#[cfg(test)]
 pub fn list_portfolio_plans(
     warehouse: &Warehouse,
     account_scope: Option<&str>,
@@ -668,6 +681,73 @@ pub fn list_portfolio_plans(
             .query_map(params![scope_filter], decode_plan_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    })
+}
+
+/// Computes live 3-way comparison (previous revision target vs live holdings vs selected plan)
+/// and comparable BASE scenario bridge for a persisted portfolio plan revision.
+pub fn compare_portfolio_plan(
+    warehouse: &Warehouse,
+    store: Option<&crate::store::Store>,
+    plan_id: &str,
+    revision: i64,
+) -> Result<PortfolioPlanComparison> {
+    let trimmed_id = plan_id.trim();
+    if trimmed_id.is_empty() || revision < 1 {
+        return Err("error.portfolioPlanNotFound".into());
+    }
+    let (plan, prev_plan) = warehouse.with(|db| {
+        let plan = db
+            .query_row(
+                "SELECT id, revision, account_scope, title, base_as_of, context_fingerprint,
+                        cash_target_weight_pct, allocations_json, rationale,
+                        risk_snapshot_json, policy_eval_json, status, created_at
+                 FROM _portfolio_plans
+                 WHERE id = ?1 AND revision = ?2",
+                params![trimmed_id, revision],
+                decode_plan_row,
+            )
+            .optional()?;
+        let prev = match &plan {
+            Some(p) => db
+                .query_row(
+                    "SELECT id, revision, account_scope, title, base_as_of, context_fingerprint,
+                            cash_target_weight_pct, allocations_json, rationale,
+                            risk_snapshot_json, policy_eval_json, status, created_at
+                     FROM _portfolio_plans
+                     WHERE account_scope = ?1
+                       AND (created_at < ?2 OR (created_at = ?2 AND revision < ?3))
+                     ORDER BY created_at DESC, revision DESC
+                     LIMIT 1",
+                    params![&p.account_scope, &p.created_at, p.revision],
+                    decode_plan_row,
+                )
+                .optional()?,
+            None => None,
+        };
+        Ok((plan, prev))
+    })?;
+    let Some(plan) = plan else {
+        return Err("error.portfolioPlanNotFound".into());
+    };
+    let (eff_broker, eff_account) = parse_account_scope(&plan.account_scope);
+    let current = current_position_weights(warehouse, eff_broker, eff_account.as_deref())?;
+    let latest_journal = latest_journal_by_symbol(store);
+    let (rows, scenario_bridge) = compute_diff_and_bridge(
+        warehouse,
+        &latest_journal,
+        &current.weights,
+        prev_plan.as_ref(),
+        &plan.allocations,
+    );
+    Ok(PortfolioPlanComparison {
+        as_of: current
+            .latest_as_of
+            .unwrap_or_else(|| plan.base_as_of.clone()),
+        previous_plan_revision: prev_plan.map(|p| p.revision),
+        plan,
+        rows,
+        scenario_bridge,
     })
 }
 
@@ -837,12 +917,45 @@ fn compute_diff_and_bridge(
     let bridge = if comparable {
         let cb = round2(curr_bridge);
         let pb = round2(prop_bridge);
+        // Weighted average comparable BASE return of trimmed/exited stock weights vs increased/new stock weights.
+        let mut sold_weight = 0.0_f64;
+        let mut sold_weighted_ret = 0.0_f64;
+        let mut bought_weight = 0.0_f64;
+        let mut bought_weighted_ret = 0.0_f64;
+        for row in &rows {
+            let Some(ret) = row.base_scenario_return_pct else {
+                continue;
+            };
+            if row.allocation_gap_pp < -0.01 {
+                let w = -row.allocation_gap_pp;
+                sold_weight += w;
+                sold_weighted_ret += w * ret;
+            } else if row.allocation_gap_pp > 0.01 {
+                let w = row.allocation_gap_pp;
+                bought_weight += w;
+                bought_weighted_ret += w * ret;
+            }
+        }
+        let funding_source_base_return_pct =
+            (sold_weight > 0.01).then(|| round2(sold_weighted_ret / sold_weight));
+        let funded_target_base_return_pct =
+            (bought_weight > 0.01).then(|| round2(bought_weighted_ret / bought_weight));
+        let funding_spread_pp = match (
+            funded_target_base_return_pct,
+            funding_source_base_return_pct,
+        ) {
+            (Some(target_ret), Some(source_ret)) => Some(round2(target_ret - source_ret)),
+            _ => None,
+        };
         ScenarioBridge {
             comparable: true,
             comparability_key,
             current_base_return_pct: Some(cb),
             proposed_base_return_pct: Some(pb),
             delta_pp: Some(round2(pb - cb)),
+            funding_source_base_return_pct,
+            funded_target_base_return_pct,
+            funding_spread_pp,
             missing_symbols,
         }
     } else {
@@ -852,6 +965,9 @@ fn compute_diff_and_bridge(
             current_base_return_pct: None,
             proposed_base_return_pct: None,
             delta_pp: None,
+            funding_source_base_return_pct: None,
+            funded_target_base_return_pct: None,
+            funding_spread_pp: None,
             missing_symbols,
         }
     };

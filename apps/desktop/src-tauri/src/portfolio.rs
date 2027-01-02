@@ -10,15 +10,16 @@ mod plan;
 pub mod risk;
 
 pub use plan::{
-    build_portfolio_plan_proposal, portfolio_context_fingerprint, save_portfolio_plan,
-    PortfolioPlan, PortfolioPlanProposal,
+    build_portfolio_plan_proposal, compare_portfolio_plan, list_portfolio_plans,
+    portfolio_context_fingerprint, save_portfolio_plan, PortfolioPlan, PortfolioPlanComparison,
+    PortfolioPlanProposal,
 };
 pub(crate) use plan::{
     evaluate_target_portfolio, query_plan_diff, validate_rebalance_current,
     ProposePortfolioPlanArgs, PLAN_DIFF_COLUMNS,
 };
 #[cfg(test)]
-pub use plan::{list_portfolio_plans, PlanAllocation, PlanDiffRow, ScenarioBridge};
+pub use plan::{PlanAllocation, PlanDiffRow, ScenarioBridge};
 
 use crate::{
     model::Result,
@@ -198,6 +199,7 @@ pub struct PortfolioSummary {
     pub realized_pnl: Option<f64>,
     pub day_pnl: Option<f64>,
     pub buying_power: Option<f64>,
+    pub twr_pct: Option<f64>,
     pub positions_count: i64,
     pub net_liquidation_delta: Option<f64>,
     pub total_cash_delta: Option<f64>,
@@ -323,6 +325,9 @@ pub struct SyncPortfolioInput {
     #[serde(default)]
     pub buying_power: Option<f64>,
     #[serde(default)]
+    #[schemars(range(min = -100.0, max = 10000.0))]
+    pub twr_pct: Option<f64>,
+    #[serde(default)]
     #[schemars(length(max = 24))]
     pub cash_balances: Vec<CashBalanceInput>,
     #[schemars(length(max = 500))]
@@ -352,6 +357,8 @@ struct StoredSnapshot {
     realized_pnl: Option<f64>,
     day_pnl: Option<f64>,
     buying_power: Option<f64>,
+    #[serde(default)]
+    twr_pct: Option<f64>,
     positions_count: i64,
     source_provider: String,
     notes: String,
@@ -786,6 +793,7 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
     let realized_pnl = finite_opt(input.realized_pnl, "realizedPnl")?;
     let mut day_pnl = finite_opt(input.day_pnl, "dayPnl")?;
     let buying_power = finite_opt(input.buying_power, "buyingPower")?;
+    let twr_pct = finite_opt(input.twr_pct, "twrPct")?;
 
     // Normalize multi-currency cash balances.
     let mut cash_by_cur: BTreeMap<String, StoredCash> = BTreeMap::new();
@@ -1021,6 +1029,7 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
         realized_pnl: realized_pnl.map(round2),
         day_pnl: day_pnl.map(round2),
         buying_power: buying_power.map(round2),
+        twr_pct: twr_pct.map(round2),
         positions_count: prepared_holdings.len() as i64,
         source_provider: reported_by.to_owned(),
         notes: input.notes.trim().to_owned(),
@@ -1162,6 +1171,7 @@ pub fn sync_batch(warehouse: &Warehouse, args: Value, reported_by: &str) -> Resu
             realized_pnl: snapshot_row.realized_pnl,
             day_pnl: snapshot_row.day_pnl,
             buying_power: snapshot_row.buying_power,
+            twr_pct: snapshot_row.twr_pct,
             positions_count: snapshot_row.positions_count,
             net_liquidation_delta: delta_opt(
                 snapshot_row.net_liquidation,
@@ -1477,6 +1487,7 @@ mapped_row!(
         realized_pnl,
         day_pnl,
         buying_power,
+        twr_pct,
         positions_count,
         source_provider,
         notes,

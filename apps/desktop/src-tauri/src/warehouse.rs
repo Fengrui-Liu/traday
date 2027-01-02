@@ -219,7 +219,7 @@ PRAGMA trusted_schema=OFF;
 ";
 
 #[cfg(test)]
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 fn table_columns(
     c: &Connection,
@@ -485,5 +485,24 @@ const WAREHOUSE_MIGRATIONS: &[crate::db_migrations::Migration] = &[
         version: 6,
         name: "add_portfolio_plans_table",
         run: |tx| tx.execute_batch(include_str!("../sql/datasets.sql")),
+    },
+    crate::db_migrations::Migration {
+        version: 7,
+        name: "add_snapshot_twr_pct",
+        run: |tx| {
+            tx.execute_batch(include_str!("../sql/datasets.sql"))?;
+            let has_twr: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('_portfolio_snapshots') WHERE name = 'twr_pct')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_twr {
+                tx.execute(
+                    "ALTER TABLE _portfolio_snapshots ADD COLUMN twr_pct REAL",
+                    [],
+                )?;
+            }
+            Ok(())
+        },
     },
 ];

@@ -1827,7 +1827,7 @@ async function testFirstJournalEntry() {
   assert(!entries.length && !days.length && !tickers.length, "New journal must be empty")
   const actions = await wait(".jm-empty-actions")
   assert(actions.querySelectorAll("button").length === 1, "Expected a single first-entry action")
-  await inArea(".jm-empty-actions", "和助手聊第一笔判断")
+  await inArea(".jm-empty-actions", "与助手记录判断")
   await wait(".agent textarea, .agent [contenteditable=true]")
   const draft = freshEntry("test")
   draft.summary = summary

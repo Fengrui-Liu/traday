@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  Layers,
   MessageSquareText,
   NotebookPen,
 } from "lucide-react"
@@ -184,6 +185,8 @@ export function JournalMatrix({
   const { matrix, quotes, filters, setFilters, hideWeight, setHideWeight, selectedCell, setSelectedCell } =
     journal
   const isEmpty = journal.bundle.entries.length === 0 && journal.bundle.tickers.length === 0
+  const isFiltered =
+    matrix.dates.length !== matrix.totalDates || matrix.columns.length !== matrix.totalSymbols
   const hasWeights = useMemo(
     () => matrix.columns.some((col) => (col.holding?.weightPct ?? col.ticker.weightPct) != null),
     [matrix.columns],
@@ -202,7 +205,7 @@ export function JournalMatrix({
       <PageHeader
         title={t("nav.journal")}
         subtitle={
-          !isEmpty ? (
+          !isEmpty && isFiltered ? (
             <>
               {t("journal.matrix.countsDate")} {matrix.dates.length}/{matrix.totalDates} ·{" "}
               {t("journal.matrix.countsSymbol")} {matrix.columns.length}/{matrix.totalSymbols}
@@ -210,88 +213,104 @@ export function JournalMatrix({
           ) : undefined
         }
         actions={
-          !isEmpty ? (
-            <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
-              {t("journal.matrix.askAssistant")}
-            </Button>
+          !isEmpty || journal.plansCount > 0 ? (
+            <>
+              <Button
+                size="small"
+                variant="secondary"
+                iconLeft={<Layers size={13} />}
+                onClick={journal.openPlans}
+              >
+                {journal.plansCount > 0
+                  ? `${t("journal.matrix.portfolioPlans")} (${journal.plansCount})`
+                  : t("journal.matrix.portfolioPlans")}
+              </Button>
+              {!isEmpty && (
+                <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
+                  {t("journal.matrix.askAssistant")}
+                </Button>
+              )}
+            </>
           ) : undefined
         }
       />
 
-      {/* Row 2: Unified Flush Scope, Date Range, Sort & Search Bar */}
-      <div className="wp-bar" aria-label={t("journal.matrix.toolbarAria")}>
-        <div className="wp-bar-left">
-          <div className="wp-bar-left" role="tablist" aria-label={t("journal.matrix.toolbarAria")}>
-            {scopeTabs
-              .filter((tab) => tab.alwaysShow || tab.count > 0)
-              .map((tab) => {
-                const active = filters.scope === tab.id
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    className={"wp-tab" + (active ? " is-active" : "")}
-                    onClick={() => setFilters((f) => ({ ...f, scope: tab.id }))}
-                  >
-                    {tab.label} <span>{tab.count}</span>
-                  </button>
-                )
-              })}
+      {/* Row 2: Unified Flush Scope, Date Range, Sort & Search Bar (hidden when journal is empty) */}
+      {!isEmpty && (
+        <div className="wp-bar" aria-label={t("journal.matrix.toolbarAria")}>
+          <div className="wp-bar-left">
+            <div className="wp-bar-left" role="tablist" aria-label={t("journal.matrix.toolbarAria")}>
+              {scopeTabs
+                .filter((tab) => tab.alwaysShow || tab.count > 0)
+                .map((tab) => {
+                  const active = filters.scope === tab.id
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      className={"wp-tab" + (active ? " is-active" : "")}
+                      onClick={() => setFilters((f) => ({ ...f, scope: tab.id }))}
+                    >
+                      {tab.label} <span>{tab.count}</span>
+                    </button>
+                  )
+                })}
+            </div>
+
+            <span className="wp-bar-sep" aria-hidden="true" />
+
+            <div className="jm-date-range" title={t("journal.matrix.dateRangeTitle")}>
+              <Calendar size={12.5} aria-hidden="true" />
+              <input
+                type="date"
+                aria-label={t("journal.matrix.fromDate")}
+                value={filters.fromDate}
+                onChange={(e) => setFilters((f) => ({ ...f, fromDate: e.target.value }))}
+              />
+              <span className="jm-range-sep">~</span>
+              <input
+                type="date"
+                aria-label={t("journal.matrix.toDate")}
+                value={filters.toDate}
+                onChange={(e) => setFilters((f) => ({ ...f, toDate: e.target.value }))}
+              />
+            </div>
           </div>
 
-          <span className="wp-bar-sep" aria-hidden="true" />
-
-          <div className="jm-date-range" title={t("journal.matrix.dateRangeTitle")}>
-            <Calendar size={12.5} aria-hidden="true" />
-            <input
-              type="date"
-              aria-label={t("journal.matrix.fromDate")}
-              value={filters.fromDate}
-              onChange={(e) => setFilters((f) => ({ ...f, fromDate: e.target.value }))}
-            />
-            <span className="jm-range-sep">~</span>
-            <input
-              type="date"
-              aria-label={t("journal.matrix.toDate")}
-              value={filters.toDate}
-              onChange={(e) => setFilters((f) => ({ ...f, toDate: e.target.value }))}
-            />
-          </div>
-        </div>
-
-        <div className="wp-bar-tools">
-          {hasWeights && (
-            <button
-              type="button"
-              className={"jm-icon-btn" + (hideWeight ? " is-active" : "")}
-              title={hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeightTitle")}
-              aria-label={hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeight")}
-              aria-pressed={hideWeight}
-              onClick={() => setHideWeight(!hideWeight)}
+          <div className="wp-bar-tools">
+            {hasWeights && (
+              <button
+                type="button"
+                className={"jm-icon-btn" + (hideWeight ? " is-active" : "")}
+                title={hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeightTitle")}
+                aria-label={hideWeight ? t("journal.matrix.weightHidden") : t("journal.matrix.hideWeight")}
+                aria-pressed={hideWeight}
+                onClick={() => setHideWeight(!hideWeight)}
+              >
+                {hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
+            )}
+            <Select
+              aria-label={t("journal.matrix.sortAria")}
+              value={filters.sort}
+              onChange={(e) => setFilters((f) => ({ ...f, sort: e.target.value as typeof f.sort }))}
             >
-              {hideWeight ? <EyeOff size={13} /> : <Eye size={13} />}
-            </button>
-          )}
-          <Select
-            aria-label={t("journal.matrix.sortAria")}
-            value={filters.sort}
-            onChange={(e) => setFilters((f) => ({ ...f, sort: e.target.value as typeof f.sort }))}
-          >
-            <option value="stance">{t("journal.matrix.sortStance")}</option>
-            <option value="recent">{t("journal.matrix.sortRecent")}</option>
-            <option value="symbol">{t("journal.matrix.sortSymbol")}</option>
-          </Select>
+              <option value="stance">{t("journal.matrix.sortStance")}</option>
+              <option value="recent">{t("journal.matrix.sortRecent")}</option>
+              <option value="symbol">{t("journal.matrix.sortSymbol")}</option>
+            </Select>
 
-          <SearchInput
-            value={filters.query}
-            onChange={(e) => setFilters((f) => ({ ...f, query: e.target.value }))}
-            placeholder={t("journal.matrix.searchPlaceholder")}
-            aria-label={t("journal.matrix.searchAria")}
-          />
+            <SearchInput
+              value={filters.query}
+              onChange={(e) => setFilters((f) => ({ ...f, query: e.target.value }))}
+              placeholder={t("journal.matrix.searchPlaceholder")}
+              aria-label={t("journal.matrix.searchAria")}
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       {journal.error && (
         <div className="jm-inline-error" role="alert">
@@ -441,6 +460,11 @@ export function JournalMatrix({
                         const isCarried = isCarriedJudgment(entry)
                         const pendingRev = matrix.latestDueIds.has(entry.id)
                         const realization = journal.bundle.realizations?.[entry.id]
+                        const condEvals = realization?.conditionEvaluations ?? []
+                        const triggeredCond = condEvals.find((c) => c.status === "triggered")
+                        const expiredCond = !triggeredCond
+                          ? condEvals.find((c) => c.status === "expired")
+                          : undefined
 
                         return (
                           <td
@@ -513,7 +537,19 @@ export function JournalMatrix({
                                   </span>
                                 )}
 
-                                {realization?.status === "matured" && realization.nearestTier ? (
+                                {triggeredCond ? (
+                                  <span
+                                    className={
+                                      "jm-foot-badge " +
+                                      (triggeredCond.role === "invalidation" ? "is-alert" : "is-pine")
+                                    }
+                                    title={triggeredCond.statement}
+                                  >
+                                    {t("journal.matrix.condTriggeredBadge", {
+                                      role: t(`journal.claims.conditionRole.${triggeredCond.role}`),
+                                    })}
+                                  </span>
+                                ) : realization?.status === "matured" && realization.nearestTier ? (
                                   <span className="jm-foot-badge is-pine">
                                     {t("journal.matrix.maturedBadge", {
                                       tier: t(`journal.tier.${realization.nearestTier}`),
@@ -523,6 +559,12 @@ export function JournalMatrix({
                                   <span className="jm-foot-badge is-bronze">
                                     {t("journal.matrix.maturedMissingBadge")}
                                   </span>
+                                ) : expiredCond ? (
+                                  <span className="jm-foot-badge is-bronze" title={expiredCond.statement}>
+                                    {t("journal.matrix.condExpiredBadge", {
+                                      role: t(`journal.claims.conditionRole.${expiredCond.role}`),
+                                    })}
+                                  </span>
                                 ) : pendingRev && entry.reviewDate ? (
                                   <span className="jm-foot-badge is-bronze">
                                     {t("journal.matrix.reviewDateBadge", {
@@ -530,6 +572,7 @@ export function JournalMatrix({
                                     })}
                                   </span>
                                 ) : realization?.status === "pending" &&
+                                  Boolean(realization.targetDate) &&
                                   realization.daysRemaining !== null &&
                                   realization.daysRemaining !== undefined &&
                                   realization.daysRemaining <= 14 ? (

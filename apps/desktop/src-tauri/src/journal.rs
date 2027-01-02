@@ -1,9 +1,12 @@
 mod claims;
 
-use claims::{evaluate_claim_realizations, resolve_target_horizon, validate_claims};
+use claims::{
+    evaluate_claim_realizations, evaluate_condition_claims, resolve_target_horizon,
+    validate_claims, PriceBarSample,
+};
 pub use claims::{
-    primary_comparability_key, ArgumentSide, ClaimRealization, ConditionRole, Conviction,
-    ResearchClaim, ResearchDirection,
+    primary_comparability_key, ArgumentSide, ClaimRealization, ConditionEvalStatus,
+    ConditionEvaluation, ConditionRole, Conviction, ResearchClaim, ResearchDirection,
 };
 #[cfg(test)]
 pub use claims::{ClaimAuthor, ConditionStatus, PredicateOp, PricedInStatus, ScenarioOutcome};
@@ -88,6 +91,8 @@ pub struct JournalEntry {
     pub conviction: Option<Conviction>,
     #[serde(default)]
     pub anchor_price: Option<f64>,
+    #[serde(default)]
+    pub anchor_observed_at: String,
     #[serde(default)]
     pub anchor_change_pct: Option<f64>,
     #[serde(default)]
@@ -248,6 +253,8 @@ pub struct JournalRealization {
     pub nearest_tier: Option<RealizationTier>,
     #[serde(default)]
     pub claim_realizations: Vec<ClaimRealization>,
+    #[serde(default)]
+    pub condition_evaluations: Vec<ConditionEvaluation>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ts_rs::TS)]
@@ -381,6 +388,7 @@ struct EntryCoreFields<'a> {
     direction: Option<ResearchDirection>,
     conviction: Option<Conviction>,
     anchor_price: &'a mut Option<f64>,
+    anchor_observed_at: &'a mut String,
     anchor_change_pct: &'a mut Option<f64>,
     target_bear: &'a mut Option<f64>,
     target_base: &'a mut Option<f64>,
@@ -416,6 +424,7 @@ fn validate_entry_core(f: EntryCoreFields<'_>) -> Result<()> {
     *f.target_calendar_version = calendar_version;
     for (field, limit, required, key) in [
         (f.company_name, 80, false, "companyName"),
+        (f.anchor_observed_at, 40, false, "anchorObservedAt"),
         (f.summary, 280, true, "summary"),
         (f.analysis, 6000, false, "analysis"),
         (f.invalidation, 600, false, "invalidation"),
@@ -740,7 +749,6 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
     pub fn journal_day_history(&self, session_date: &str) -> Result<Vec<JournalDay>> {
         let date = check_date(session_date, true, "sessionDate")?;
         let conn = self.conn()?;
@@ -785,6 +793,13 @@ impl Store {
             if old.is_none() {
                 return Err(CHANGED.into());
             }
+            if crate::links::has_links_for_conn(
+                &tx,
+                crate::links::EntityKind::JournalEntry,
+                &item.id,
+            )? {
+                return Err("error.journalDeleteBlockedByLinks".into());
+            }
             tx.execute("DELETE FROM journal_entry_versions WHERE id=?1", [&item.id])
                 .map_err(db)?;
             tx.commit().map_err(db)?;
@@ -798,6 +813,7 @@ impl Store {
             direction: item.direction,
             conviction: item.conviction,
             anchor_price: &mut item.anchor_price,
+            anchor_observed_at: &mut item.anchor_observed_at,
             anchor_change_pct: &mut item.anchor_change_pct,
             target_bear: &mut item.target_bear,
             target_base: &mut item.target_base,
@@ -1022,6 +1038,29 @@ pub fn compute_realizations(
             .flatten()
     };
 
+    let load_bars = |sym: &str, start_date: &str, end_date: &str| -> Vec<PriceBarSample> {
+        warehouse
+            .with(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT trade_date, high, low, close FROM stock_daily
+                     WHERE symbol=?1 AND trade_date>=?2 AND trade_date<=?3
+                     ORDER BY trade_date ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![sym, start_date, end_date], |r| {
+                        Ok(PriceBarSample {
+                            trade_date: r.get(0)?,
+                            high: r.get(1)?,
+                            low: r.get(2)?,
+                            close: r.get(3)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default()
+    };
+
     for entry in entries {
         let has_primary = !entry.target_date.trim().is_empty();
         let canonical = crate::sources::Sources::canonical_symbol(&entry.symbol);
@@ -1033,7 +1072,9 @@ pub fn compute_realizations(
             MAX_REALIZATION_LAG_DAYS,
             &lookup,
         );
-        if !has_primary && claim_realizations.is_empty() {
+        let condition_evaluations =
+            evaluate_condition_claims(entry, &canonical, today, today_date, &load_bars);
+        if !has_primary && claim_realizations.is_empty() && condition_evaluations.is_empty() {
             continue;
         }
 
@@ -1055,6 +1096,7 @@ pub fn compute_realizations(
             realized_return_pct: None,
             nearest_tier: None,
             claim_realizations,
+            condition_evaluations,
         };
         if has_primary && target_date <= today {
             let max_date = target_parsed
@@ -1144,6 +1186,10 @@ pub struct JournalProposal {
     #[schemars(extend("exclusiveMinimum" = 0.0))]
     pub anchor_price: Option<f64>,
     #[serde(default)]
+    #[schemars(length(max = 40))]
+    #[ts(optional = nullable)]
+    pub anchor_observed_at: String,
+    #[serde(default)]
     #[schemars(range(min = -100.0, max = 1000.0))]
     pub anchor_change_pct: Option<f64>,
     #[serde(default)]
@@ -1210,6 +1256,7 @@ impl JournalProposal {
             direction: self.direction,
             conviction: self.conviction,
             anchor_price: &mut self.anchor_price,
+            anchor_observed_at: &mut self.anchor_observed_at,
             anchor_change_pct: &mut self.anchor_change_pct,
             target_bear: &mut self.target_bear,
             target_base: &mut self.target_base,
@@ -1342,18 +1389,35 @@ pub struct JournalContext {
     #[serde(skip)]
     tickers: Vec<JournalTicker>,
     #[serde(skip)]
+    holdings: Vec<JournalHolding>,
+    #[serde(skip)]
+    realizations: BTreeMap<String, JournalRealization>,
+    #[serde(skip)]
     review_due_ids: BTreeSet<String>,
 }
 
 impl JournalContext {
+    #[cfg(test)]
     pub fn prepare(&mut self, store: &Store) -> Result<()> {
         let bundle = store.journal_bundle()?;
+        self.apply_bundle(bundle);
+        Ok(())
+    }
+
+    pub fn prepare_with_warehouse(&mut self, store: &Store, warehouse: &Warehouse) -> Result<()> {
+        let bundle = enrich_bundle(store.journal_bundle()?, warehouse);
+        self.apply_bundle(bundle);
+        Ok(())
+    }
+
+    fn apply_bundle(&mut self, bundle: JournalBundle) {
         self.as_of_date = bundle.as_of_date;
         self.entries = bundle.entries;
         self.days = bundle.days;
         self.tickers = bundle.tickers;
+        self.holdings = bundle.holdings;
+        self.realizations = bundle.realizations;
         self.review_due_ids = bundle.review_due_ids.into_iter().collect();
-        Ok(())
     }
 
     pub fn input(&self) -> Value {
@@ -1364,7 +1428,13 @@ impl JournalContext {
             .entry_id
             .as_deref()
             .and_then(|id| self.entries.iter().find(|e| e.id == id))
-            .map(|e| entry_view(e, self.review_due_ids.contains(&e.id)));
+            .map(|e| {
+                entry_view(
+                    e,
+                    self.review_due_ids.contains(&e.id),
+                    self.realizations.get(&e.id),
+                )
+            });
         let focused_day = focus
             .session_date
             .as_deref()
@@ -1413,7 +1483,11 @@ impl JournalContext {
                     continue;
                 }
             }
-            let view = entry_view(entry, self.review_due_ids.contains(&entry.id));
+            let view = entry_view(
+                entry,
+                self.review_due_ids.contains(&entry.id),
+                self.realizations.get(&entry.id),
+            );
             bytes += view.to_string().len();
             if !matched_entries.is_empty() && bytes > 44_000 {
                 break;
@@ -1442,12 +1516,75 @@ impl JournalContext {
             .take(10)
             .collect();
 
+        // Self-describing state signals let the AI plan incremental reviews without a rigid workflow state machine.
+        let tracked_symbols: BTreeSet<String> = self
+            .entries
+            .iter()
+            .map(|e| crate::sources::Sources::canonical_symbol(&e.symbol))
+            .collect();
+        let untracked_holdings: Vec<String> = self
+            .holdings
+            .iter()
+            .filter(|h| h.quantity.abs() > 1e-9)
+            .map(|h| crate::sources::Sources::canonical_symbol(&h.symbol))
+            .filter(|sym| !tracked_symbols.contains(sym))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut latest_by_sym: BTreeSet<String> = BTreeSet::new();
+        let mut triggered_conditions = Vec::new();
+        let mut expired_conditions = Vec::new();
+        let mut latest_sorted: Vec<&JournalEntry> = self.entries.iter().collect();
+        latest_sorted.sort_by(|a, b| {
+            b.session_date
+                .cmp(&a.session_date)
+                .then_with(|| b.revision.cmp(&a.revision))
+        });
+        for e in latest_sorted {
+            let sym = crate::sources::Sources::canonical_symbol(&e.symbol);
+            if !latest_by_sym.insert(sym) {
+                continue;
+            }
+            if let Some(real) = self.realizations.get(&e.id) {
+                for cond in &real.condition_evaluations {
+                    match cond.status {
+                        ConditionEvalStatus::Triggered => triggered_conditions.push(json!({
+                            "symbol": e.symbol,
+                            "entryId": e.id,
+                            "claimId": cond.claim_id,
+                            "role": cond.role,
+                            "statement": cond.statement,
+                            "triggerDate": cond.trigger_date,
+                            "triggerValue": cond.trigger_value,
+                            "priceBasis": cond.price_basis,
+                        })),
+                        ConditionEvalStatus::Expired => expired_conditions.push(json!({
+                            "symbol": e.symbol,
+                            "entryId": e.id,
+                            "claimId": cond.claim_id,
+                            "role": cond.role,
+                            "validUntil": cond.valid_until,
+                            "statement": cond.statement,
+                        })),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         Ok(json!({
             "asOfDate": self.as_of_date,
             "entries": matched_entries,
             "tickers": matched_tickers,
             "days": matched_days,
             "totalEntries": self.entries.len(),
+            "stateSignals": {
+                "asOfDate": self.as_of_date,
+                "dueReviewCount": self.review_due_ids.len(),
+                "triggeredConditions": triggered_conditions,
+                "expiredConditions": expired_conditions,
+                "untrackedHoldings": untracked_holdings,
+            },
         }))
     }
 
@@ -1469,8 +1606,12 @@ impl JournalContext {
     }
 }
 
-fn entry_view(e: &JournalEntry, review_due: bool) -> Value {
-    json!({
+fn entry_view(
+    e: &JournalEntry,
+    review_due: bool,
+    realization: Option<&JournalRealization>,
+) -> Value {
+    let mut v = json!({
         "id": e.id,
         "revision": e.revision,
         "symbol": e.symbol,
@@ -1481,6 +1622,7 @@ fn entry_view(e: &JournalEntry, review_due: bool) -> Value {
         "direction": e.direction,
         "conviction": e.conviction,
         "anchorPrice": e.anchor_price,
+        "anchorObservedAt": e.anchor_observed_at,
         "anchorChangePct": e.anchor_change_pct,
         "targetBear": e.target_bear,
         "targetBase": e.target_base,
@@ -1501,7 +1643,11 @@ fn entry_view(e: &JournalEntry, review_due: bool) -> Value {
         "tags": e.tags,
         "reviewVerdict": e.review_verdict,
         "updatedAt": e.updated_at,
-    })
+    });
+    if let Some(real) = realization {
+        v["realization"] = json!(real);
+    }
+    v
 }
 
 #[cfg(test)]
@@ -1522,6 +1668,7 @@ mod tests {
             direction: None,
             conviction: Some(Conviction::High),
             anchor_price: Some(96.20),
+            anchor_observed_at: String::new(),
             anchor_change_pct: Some(-11.3),
             target_bear: Some(84.0),
             target_base: Some(102.0),
@@ -2029,15 +2176,16 @@ mod tests {
         .unwrap();
 
         let stamp_updated_at = |id: &str, rev: i64, ts: &str| {
-            db.conn()
-                .unwrap()
-                .execute(
-                    "UPDATE journal_entry_versions
-                     SET document = json_set(document, '$.updatedAt', ?1)
-                     WHERE id=?2 AND revision=?3",
-                    params![ts, id, rev],
-                )
+            let conn = db.conn().unwrap();
+            conn.execute_batch("DROP TRIGGER IF EXISTS freeze_journal_entry_versions_update;")
                 .unwrap();
+            conn.execute(
+                "UPDATE journal_entry_versions
+                 SET document = json_set(document, '$.updatedAt', ?1)
+                 WHERE id=?2 AND revision=?3",
+                params![ts, id, rev],
+            )
+            .unwrap();
         };
 
         // 1. Target matured (2026-02-01 <= today), empty review_date, verdict=Keep:
@@ -2401,6 +2549,11 @@ mod tests {
         cand_v2.review_verdict = Some(ReviewVerdict::Keep);
         let cand_v2 = db.save_journal_entry(cand_v2, false).unwrap().unwrap();
 
+        // Simulate legacy disk corruption by dropping the immutability trigger strictly in this test.
+        db.conn()
+            .unwrap()
+            .execute_batch("DROP TRIGGER IF EXISTS freeze_journal_entry_versions_update;")
+            .unwrap();
         // Overwrite rev 1 of both entries with incompatible valid JSON `{}`.
         db.conn()
             .unwrap()
@@ -2428,5 +2581,149 @@ mod tests {
             .unwrap();
         let err = db.journal_bundle_as_of("2026-02-10").unwrap_err();
         assert_eq!(err, "error.journalEntryCorrupt");
+    }
+
+    #[test]
+    fn evaluates_condition_claims_and_enforces_freeze_and_link_guards() {
+        let db = store::open(Path::new(":memory:")).unwrap();
+        let wh = Warehouse::temporary();
+
+        // Seed stock_daily bars for NVDA:
+        // - 2026-04-01 has an intraday morning low of 94.0 (before the 16:00 ET close anchor at 100.0),
+        //   which MUST NOT trigger a buy limit recorded at 2026-04-01 close.
+        // - 2026-04-02 dips to 94.5 (subsequent session -> triggers <= 95 entry limit).
+        // Meanwhile AMD stays at 150 (never triggers <= 120 limit, which expires after 2026-04-10).
+        wh.with(|c| {
+            c.execute(
+                "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
+                 VALUES('NVDA','2026-04-01',100.0,'2026-04-01T20:00:00Z',96.0,101.0,94.0,1000,'yahoo'),
+                       ('NVDA','2026-04-02',98.0,'2026-04-02T20:00:00Z',99.0,100.0,94.5,1000,'yahoo'),
+                       ('AMD','2026-04-05',150.0,'2026-04-05T20:00:00Z',149.0,152.0,148.0,1000,'yahoo')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut nvda = sample_entry("NVDA", "2026-04-01", Stance::Watching);
+        nvda.anchor_price = Some(100.0);
+        nvda.anchor_observed_at = "2026-04-01T20:00:00Z".into();
+        nvda.target_horizon_days = None;
+        nvda.target_date = String::new();
+        nvda.claims = vec![ResearchClaim::Condition {
+            id: "limit-1".into(),
+            role: ConditionRole::EntryLimit,
+            statement: "Buy pullback at $95".into(),
+            metric: Some("price".into()),
+            op: Some(PredicateOp::Lte),
+            threshold: Some(95.0),
+            valid_until: "2026-04-30".into(),
+            fill_probability_pct: Some(40.0),
+            status: ConditionStatus::Pending,
+        }];
+        let saved_nvda = db.save_journal_entry(nvda, false).unwrap().unwrap();
+
+        let mut amd = sample_entry("AMD", "2026-04-01", Stance::Watching);
+        amd.anchor_price = Some(150.0);
+        amd.target_horizon_days = None;
+        amd.target_date = String::new();
+        amd.claims = vec![ResearchClaim::Condition {
+            id: "limit-2".into(),
+            role: ConditionRole::EntryLimit,
+            statement: "Buy pullback at $120".into(),
+            metric: Some("price".into()),
+            op: Some(PredicateOp::Lte),
+            threshold: Some(120.0),
+            valid_until: "2026-04-10".into(),
+            fill_probability_pct: Some(20.0),
+            status: ConditionStatus::Pending,
+        }];
+        let saved_amd = db.save_journal_entry(amd, false).unwrap().unwrap();
+
+        // Sync an untracked holding (MSFT) so stateSignals surfaces it.
+        crate::portfolio::sync_batch(
+            &wh,
+            json!({
+                "broker": "ibkr",
+                "accountId": "U1",
+                "asOf": "2026-04-15",
+                "twrPct": 12.4,
+                "netLiquidation": 100000.0,
+                "positions": [
+                    {"symbol": "MSFT", "quantity": 50.0, "marketPrice": 400.0, "marketValue": 20000.0}
+                ]
+            }),
+            "codex",
+        )
+        .unwrap();
+
+        // On the observation day itself (2026-04-01), morning low 94.0 must stay Pending (not Triggered or MissingPrice).
+        let same_day = compute_realizations(std::slice::from_ref(&saved_nvda), &wh, "2026-04-01");
+        let nvda_same_day = &same_day[&saved_nvda.id].condition_evaluations[0];
+        assert_eq!(nvda_same_day.status, ConditionEvalStatus::Pending);
+        assert_eq!(nvda_same_day.trigger_date, None);
+
+        // If anchor_observed_at is on 2026-04-02 close, 2026-04-02 low 94.5 must also be excluded.
+        let mut late_obs = saved_nvda.clone();
+        late_obs.anchor_observed_at = "2026-04-02T20:00:00Z".into();
+        let late_reals = compute_realizations(std::slice::from_ref(&late_obs), &wh, "2026-04-02");
+        assert_eq!(
+            late_reals[&late_obs.id].condition_evaluations[0].status,
+            ConditionEvalStatus::Pending
+        );
+
+        let reals =
+            compute_realizations(&[saved_nvda.clone(), saved_amd.clone()], &wh, "2026-04-15");
+        let nvda_cond = &reals[&saved_nvda.id].condition_evaluations[0];
+        assert_eq!(nvda_cond.status, ConditionEvalStatus::Triggered);
+        assert_eq!(nvda_cond.trigger_date.as_deref(), Some("2026-04-02"));
+        assert_eq!(nvda_cond.trigger_value, Some(94.5));
+        assert_eq!(nvda_cond.price_basis.as_deref(), Some("daily_low"));
+
+        let amd_cond = &reals[&saved_amd.id].condition_evaluations[0];
+        assert_eq!(amd_cond.status, ConditionEvalStatus::Expired);
+
+        // JournalContext::prepare_with_warehouse exposes stateSignals cleanly.
+        let mut ctx = JournalContext::default();
+        ctx.prepare_with_warehouse(&db, &wh).unwrap();
+        let read = ctx.read(json!({})).unwrap();
+        assert_eq!(
+            read["stateSignals"]["triggeredConditions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(read["stateSignals"]["untrackedHoldings"], json!(["MSFT"]));
+
+        // Immutability trigger blocks direct UPDATE on journal_entry_versions.
+        assert!(db
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE journal_entry_versions SET document='{}' WHERE id=?1",
+                [&saved_nvda.id]
+            )
+            .is_err());
+
+        // Linking a journal entry blocks physical delete until unlinked.
+        let link = db
+            .create_entity_link(crate::links::CreateEntityLinkInput {
+                from_kind: crate::links::EntityKind::JournalEntry,
+                from_id: saved_nvda.id.clone(),
+                from_rev: saved_nvda.revision,
+                to_kind: crate::links::EntityKind::Method,
+                to_id: "m-1".into(),
+                to_rev: 1,
+                relation: LinkRelation::AppliesMethod,
+                note: "used".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            db.save_journal_entry(saved_nvda.clone(), true).unwrap_err(),
+            "error.journalDeleteBlockedByLinks"
+        );
+        db.delete_entity_link(&link.id).unwrap();
+        assert!(db.save_journal_entry(saved_nvda, true).unwrap().is_none());
     }
 }

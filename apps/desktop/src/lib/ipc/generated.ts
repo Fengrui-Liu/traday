@@ -68,6 +68,8 @@ export type Suggestion = { kind: Kind, title: string, body: string, quote: strin
 
 export type Method = { id: string, revision: number, kind: Kind, title: string, body: string, group: string, tags: Array<string>, scope: string, quote: string, enabled: boolean, constraints?: PortfolioConstraints | null, clauses: Array<PolicyClause>, updatedAt: string, };
 
+export type ResearchProtocol = { enabled: boolean, customPrompt: string, defaultPrompt: string, effectivePrompt: string, isCustom: boolean, updatedAt: string, };
+
 export type Stance = "holding" | "focused" | "watching" | "abandoned";
 
 export type ResearchDirection = "bullish" | "bearish" | "neutral" | "no_consensus";
@@ -100,7 +102,7 @@ export type EvidenceStatus = "support" | "mixed" | "against";
 
 export type JournalCatalyst = { title: string, date: string, publishedDate: string, kind: CatalystKind, note: string, sourceUrl: string, };
 
-export type JournalEntry = { id: string, revision: number, symbol: string, companyName: string, sessionDate: string, stance: Stance, previousStance?: Stance | null, direction?: ResearchDirection | null, conviction?: Conviction | null, anchorPrice?: number | null, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetHorizonUnit: HorizonUnit, targetDate: string, targetCalendarVersion: string, summary: string, analysis: string, invalidation: string, reviewDate: string, reviewNote: string, catalysts: Array<JournalCatalyst>, claims: Array<ResearchClaim>, tags: Array<string>, reviewVerdict?: ReviewVerdict | null, sourceQuote: string, updatedAt: string, };
+export type JournalEntry = { id: string, revision: number, symbol: string, companyName: string, sessionDate: string, stance: Stance, previousStance?: Stance | null, direction?: ResearchDirection | null, conviction?: Conviction | null, anchorPrice?: number | null, anchorObservedAt: string, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetHorizonUnit: HorizonUnit, targetDate: string, targetCalendarVersion: string, summary: string, analysis: string, invalidation: string, reviewDate: string, reviewNote: string, catalysts: Array<JournalCatalyst>, claims: Array<ResearchClaim>, tags: Array<string>, reviewVerdict?: ReviewVerdict | null, sourceQuote: string, updatedAt: string, };
 
 export type SharedEvent = { id: string, category: string, title: string, date: string, publishedDate: string, impact: string, sourceUrl: string, };
 
@@ -118,11 +120,15 @@ export type RealizationTier = "bear" | "base" | "bull";
 
 export type ClaimRealization = { claimId: string, role: string, metric: string, comparabilityKey: string, status: RealizationStatus, targetDate: string, daysRemaining?: number | null, realizedDate?: string | null, realizedValue?: number | null, realizedReturnPct?: number | null, nearestOutcome?: string | null, };
 
-export type JournalRealization = { status: RealizationStatus, targetDate: string, horizonDays?: number | null, horizonUnit: HorizonUnit, comparabilityKey: string, daysRemaining?: number | null, anchorPrice?: number | null, realizedDate?: string | null, realizedPrice?: number | null, realizedReturnPct?: number | null, nearestTier?: RealizationTier | null, claimRealizations: Array<ClaimRealization>, };
+export type ConditionEvalStatus = "pending" | "triggered" | "expired" | "confirmed" | "refuted" | "missing_price";
+
+export type ConditionEvaluation = { claimId: string, role: ConditionRole, statement: string, status: ConditionEvalStatus, validUntil: string, metric?: string | null, op?: PredicateOp | null, threshold?: number | null, triggerDate?: string | null, triggerValue?: number | null, priceBasis?: string | null, daysRemaining?: number | null, };
+
+export type JournalRealization = { status: RealizationStatus, targetDate: string, horizonDays?: number | null, horizonUnit: HorizonUnit, comparabilityKey: string, daysRemaining?: number | null, anchorPrice?: number | null, realizedDate?: string | null, realizedPrice?: number | null, realizedReturnPct?: number | null, nearestTier?: RealizationTier | null, claimRealizations: Array<ClaimRealization>, conditionEvaluations: Array<ConditionEvaluation>, };
 
 export type JournalBundle = { asOfDate: string, entries: Array<JournalEntry>, days: Array<JournalDay>, tickers: Array<JournalTicker>, holdings: Array<JournalHolding>, realizations: { [key in string]: JournalRealization }, reviewDueIds: Array<string>, links: Array<EntityLink>, };
 
-export type JournalProposal = { symbol: string, companyName?: string, sessionDate: string, stance: Stance, direction?: ResearchDirection | null, conviction?: Conviction | null, anchorPrice?: number | null, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetHorizonUnit: HorizonUnit, targetDate?: string, targetCalendarVersion?: string, summary: string, analysis?: string, invalidation?: string, reviewDate?: string, reviewNote?: string, claims: Array<ResearchClaim>, methodLinks: Array<MethodLinkInput>, quote?: string, };
+export type JournalProposal = { symbol: string, companyName?: string, sessionDate: string, stance: Stance, direction?: ResearchDirection | null, conviction?: Conviction | null, anchorPrice?: number | null, anchorObservedAt?: string, anchorChangePct?: number | null, targetBear?: number | null, targetBase?: number | null, targetBull?: number | null, targetHorizonDays?: number | null, targetHorizonUnit: HorizonUnit, targetDate?: string, targetCalendarVersion?: string, summary: string, analysis?: string, invalidation?: string, reviewDate?: string, reviewNote?: string, claims: Array<ResearchClaim>, methodLinks: Array<MethodLinkInput>, quote?: string, };
 
 export type JournalDayProposal = { sessionDate: string, headline: string, marketNote: string, sharedEvents: Array<SharedEvent>, macroJudgments: Array<MacroJudgment>, };
 
@@ -144,9 +150,11 @@ export type PlanAllocation = { symbol: string, targetWeightPct: number, rational
 
 export type PlanDiffRow = { symbol: string, previousTargetWeightPct?: number | null, currentWeightPct: number, targetWeightPct: number, targetDeltaPp?: number | null, allocationGapPp: number, action: string, rationale: string, baseScenarioReturnPct?: number | null, currentContributionPct?: number | null, proposedContributionPct?: number | null, };
 
-export type ScenarioBridge = { comparable: boolean, comparabilityKey?: string | null, currentBaseReturnPct?: number | null, proposedBaseReturnPct?: number | null, deltaPp?: number | null, missingSymbols: Array<string>, };
+export type ScenarioBridge = { comparable: boolean, comparabilityKey?: string | null, currentBaseReturnPct?: number | null, proposedBaseReturnPct?: number | null, deltaPp?: number | null, fundingSourceBaseReturnPct?: number | null, fundedTargetBaseReturnPct?: number | null, fundingSpreadPp?: number | null, missingSymbols: Array<string>, };
 
 export type PortfolioPlan = { id: string, revision: number, accountScope: string, title: string, baseAsOf: string, contextFingerprint: string, cashTargetWeightPct: number, allocations: Array<PlanAllocation>, rationale: string, currentVolatilityPct?: number | null, proposedVolatilityPct?: number | null, volatilityDeltaPp?: number | null, policyMode: ConstraintMode, policyPassed: boolean, policyViolations: Array<string>, status: string, createdAt: string, };
+
+export type PortfolioPlanComparison = { plan: PortfolioPlan, asOf: string, previousPlanRevision?: number | null, rows: Array<PlanDiffRow>, scenarioBridge: ScenarioBridge, };
 
 export type PortfolioPlanProposal = { title: string, accountScope: string, broker?: Broker | null, accountId?: string | null, baseAsOf: string, contextFingerprint: string, cashTargetWeightPct: number, allocations: Array<PlanAllocation>, rationale: string, rows: Array<PlanDiffRow>, previousPlanId?: string | null, previousPlanRevision?: number | null, currentVolatilityPct?: number | null, proposedVolatilityPct?: number | null, volatilityDeltaPp?: number | null, riskIssues: Array<string>, policyMode: ConstraintMode, policyPassed: boolean, policyViolations: Array<string>, scenarioBridge: ScenarioBridge, };
 
@@ -160,7 +168,7 @@ export type PortfolioHoldingSummary = { symbol: string, name: string, assetClass
 
 export type PortfolioCashSummary = { currency: string, amount: number, baseEquivalent?: number | null, };
 
-export type PortfolioSummary = { netLiquidation?: number | null, totalCash?: number | null, marketValue?: number | null, unrealizedPnl?: number | null, realizedPnl?: number | null, dayPnl?: number | null, buyingPower?: number | null, positionsCount: number, netLiquidationDelta?: number | null, totalCashDelta?: number | null, };
+export type PortfolioSummary = { netLiquidation?: number | null, totalCash?: number | null, marketValue?: number | null, unrealizedPnl?: number | null, realizedPnl?: number | null, dayPnl?: number | null, buyingPower?: number | null, twrPct?: number | null, positionsCount: number, netLiquidationDelta?: number | null, totalCashDelta?: number | null, };
 
 export type PortfolioDiff = { addedCount: number, removedCount: number, changedCount: number, unchangedCount: number, added: Array<PortfolioDiffAdded>, removed: Array<PortfolioDiffRemoved>, changed: Array<PortfolioDiffChanged>, };
 

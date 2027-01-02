@@ -127,6 +127,23 @@ pub(crate) fn compute_indicators_from_history(
 
     let (as_of, latest_bar) = *ordered.last().unwrap();
     let closes: Vec<f64> = ordered.iter().map(|(_, b)| b.close).collect();
+    // Detect split-like single-session discontinuities across the trailing 252 sessions.
+    let trailing_check = &ordered[ordered.len().saturating_sub(253)..];
+    for pair in trailing_check.windows(2) {
+        let prev = pair[0].1.close;
+        let curr = pair[1].1.close;
+        if prev > 0.0 && curr > 0.0 {
+            let lr = (curr / prev).ln();
+            if lr.is_finite() && lr.abs() > 0.60 {
+                let pct = ((curr / prev) - 1.0) * 100.0;
+                issues.push(format!(
+                    "{symbol}: possible unadjusted split or corporate action on {} ({pct:+.1}% 1-day move); verify split adjustment.",
+                    pair[1].0
+                ));
+                break;
+            }
+        }
+    }
     let close = latest_bar.close;
     let prev_close = closes.len().checked_sub(2).map(|i| closes[i]);
     let daily_change_pct =

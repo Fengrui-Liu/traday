@@ -219,11 +219,24 @@ describe("bilingual i18n dictionary and locale switching", () => {
     })
     syncAppLocale("en")
     expect(localizeIpcMessage(strictPolicyPayload)).toBe(
-      "Strict policy violation(s) cannot be waived: Target cash weight 10.00% is below minimum 15.00%; [HK cap] Market=HK weight 35.00% violates ≤ 30.00%; [ETF cap] cannot verify Asset Class=etf because Asset Class metadata is unavailable for: QQQ; [Invalidation] 0700.HK is missing required research claim (Invalidation Condition).",
+      "Strict policy violation(s) cannot be waived: Target cash weight 10.00% is below minimum 15.00%; [HK cap] Market=HK weight 35.00% violates ≤ 30.00%; [ETF cap] cannot verify Asset Class=etf because Asset Class metadata is unavailable for: QQQ; [Invalidation] 0700.HK is missing required thesis item (Invalidation Condition).",
     )
     syncAppLocale("zh-CN")
     expect(localizeIpcMessage(strictPolicyPayload)).toBe(
-      "触发了严格限制策略，无法自动豁免或保存：目标现金仓位 10.00% 低于下限 15.00%；[HK cap] 市场=HK 合计仓位 35.00% 违反约束 ≤ 30.00%；[ETF cap] 无法校验 资产类别=etf，以下标的缺少资产类别属性：QQQ；[Invalidation] 0700.HK 缺少必备研究断言（证伪条件）。",
+      "触发了严格限制策略，无法自动豁免或保存：目标现金仓位 10.00% 低于下限 15.00%；[HK cap] 市场=HK 合计仓位 35.00% 违反约束 ≤ 30.00%；[ETF cap] 无法校验 资产类别=etf，以下标的缺少资产类别属性：QQQ；[Invalidation] 0700.HK 缺少必备研究要点（证伪条件）。",
     )
+
+    syncAppLocale("en")
+    expect(localizeIpcError("error.journalDeleteBlockedByLinks")).toContain("referenced")
+    expect(localizeIpcError("error.methodDeleteBlockedByLinks")).toContain("referenced")
+    expect(localizeIpcError("error.linkImmutablePlanEdge")).toContain("immutable")
+    expect(localizeIpcError("error.portfolioPlanNotFound")).toContain("not found")
+    expect(localizeIpcError("error.researchProtocolControlChars")).toContain("control")
+    syncAppLocale("zh-CN")
+    expect(localizeIpcError("error.journalDeleteBlockedByLinks")).toContain("引用")
+    expect(localizeIpcError("error.methodDeleteBlockedByLinks")).toContain("引用")
+    expect(localizeIpcError("error.linkImmutablePlanEdge")).toContain("不可变")
+    expect(localizeIpcError("error.portfolioPlanNotFound")).toContain("未找到")
+    expect(localizeIpcError("error.researchProtocolControlChars")).toContain("控制字符")
   })
 })

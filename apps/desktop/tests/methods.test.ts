@@ -1,6 +1,13 @@
 import { describe, it, expect } from "vitest"
 import { tagsOf } from "../src/lib/tags"
-import { fresh, matchesMethod, reviewDraft, type Review } from "../src/features/methods/methods"
+import {
+  fresh,
+  matchesMethod,
+  reviewDraft,
+  selectActiveProfile,
+  tabForMethodKind,
+  type Review,
+} from "../src/features/methods/methods"
 import {
   createEmptyClause,
   METRICS_BY_SCOPE,
@@ -101,5 +108,30 @@ describe("研究方法", () => {
     expect(normalized).toHaveLength(2)
     expect(normalized[0].thresholdMax).toBeNull()
     expect(normalized[0].id).not.toBe(normalized[1].id)
+  })
+  it("将历史经验记录平滑映射到研究规则标签页", () => {
+    // Legacy experience records route cleanly into the Rules tab.
+    expect(tabForMethodKind("strategy")).toBe("strategy")
+    expect(tabForMethodKind("rule")).toBe("rule")
+    expect(tabForMethodKind("experience")).toBe("rule")
+    expect(tabForMethodKind("profile")).toBe("profile")
+  })
+  it("多投资画像并存时完整保留访问并按选中 ID 定位", () => {
+    const p1 = { ...fresh("profile"), title: "核心稳健组合", body: "偏低波动" }
+    const p2 = { ...fresh("profile"), title: "事件机会账户", body: "高现金机动" }
+    const rule = { ...fresh("rule"), title: "检查库存", body: "关注存货增速" }
+
+    const defaultPick = selectActiveProfile([rule, p1, p2], "")
+    expect(defaultPick.profiles).toEqual([p1, p2])
+    expect(defaultPick.active).toEqual(p1)
+
+    const secondPick = selectActiveProfile([rule, p1, p2], p2.id)
+    expect(secondPick.profiles).toEqual([p1, p2])
+    expect(secondPick.active).toEqual(p2)
+
+    const missingPick = selectActiveProfile([rule, p1, p2], "unknown-id")
+    expect(missingPick.active).toEqual(p1)
+
+    expect(selectActiveProfile([rule], "")).toEqual({ profiles: [], active: undefined })
   })
 })

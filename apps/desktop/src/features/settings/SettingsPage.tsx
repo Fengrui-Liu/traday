@@ -257,11 +257,7 @@ export function SettingsPage({
 
   return (
     <div className="wp-page settings-root">
-      <PageHeader
-        className="work-title settings-header-row"
-        title={t("settings.title")}
-        subtitle={t("settings.subtitle")}
-      />
+      <PageHeader className="work-title settings-header-row" title={t("settings.title")} />
       <div className="wp-scroll">
         <div className="settings-page">
           <div className="settings-accordion" aria-label={t("settings.title")}>

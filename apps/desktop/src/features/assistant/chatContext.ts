@@ -3,7 +3,7 @@ import type { PortfolioPlan, PortfolioPlanProposal, TableInput } from "../../lib
 import type { Board, Workspace } from "../../lib/workspace"
 import type { Proposal, Target } from "../boards/board"
 import type { JournalDay, JournalDayReview, JournalEntry, JournalFocus, JournalReview } from "../journal"
-import type { Kind, Method, Review } from "../methods/methods"
+import type { Method, MethodTab, Review } from "../methods/methods"
 import type { NewsStory } from "../news/types"
 import type { PreferencesState } from "../settings/preferences"
 import type { sessionChatStorage } from "./ChatStorage"
@@ -30,7 +30,7 @@ export type ChatProps = {
   reviewJournalDay: (value: JournalDayReview, done: (d: JournalDay) => void, editFirst?: boolean) => void
   confirmPortfolioPlan: (value: PortfolioPlanReview, done: (p: PortfolioPlan) => void) => Promise<void>
   viewingBoard: boolean
-  methodKind?: Kind
+  methodKind?: MethodTab
   target?: Target
   draft: boolean
   clear: () => void

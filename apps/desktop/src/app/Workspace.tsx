@@ -4,6 +4,7 @@ import type { WindowChrome } from "./WindowChrome"
 import { Button, Input } from "@openuidev/react-ui"
 import {
   BookOpen,
+  Compass,
   Hash,
   LayoutDashboard,
   Newspaper,
@@ -19,7 +20,7 @@ import type { Board } from "../lib/workspace"
 import { type JournalEntry } from "../features/journal"
 import type { NewsStory } from "../features/news/types"
 import { cardsOf } from "../features/boards/layout"
-import { kindTitle, matchesMethod, type Kind, type Method } from "../features/methods/methods"
+import { kindTitle, matchesMethod, type Kind, type Method, type MethodTab } from "../features/methods/methods"
 import { Modal } from "../components/Modal"
 import type { Page } from "../features/settings/preferences"
 
@@ -31,7 +32,7 @@ export type Navigation = {
   journal: (entry?: JournalEntry) => void
   journalDue: number
   news: () => void
-  methods: (kind?: Kind, id?: string) => void
+  methods: (kind?: MethodTab | Kind, id?: string) => void
   settings: () => void
   newChat: () => void
   newBoard: () => void
@@ -217,7 +218,7 @@ export function WorkspaceSearch({
       subtitle: t("nav.pageMethodsSub"),
       icon: BookOpen,
       go: () => nav.methods(),
-      keywords: "研究方法 规则 画像 经验 methods rules profile lessons",
+      keywords: "研究方法 研究策略 策略 规则 画像 methods strategy rules profile",
     },
     {
       title: t("nav.settings"),
@@ -237,12 +238,16 @@ export function WorkspaceSearch({
   const results = [
     ...pages.filter((p) => (p.title + " " + (p.keywords ?? p.subtitle)).toLowerCase().includes(q)),
     ...(q
-      ? (["experience", "rule", "profile"] as const)
-          .filter((k) => t(`methods.kind.${k}`).toLowerCase().includes(q) || kindTitle[k].includes(q))
+      ? (["strategy", "rule", "profile"] as const)
+          .filter((k) => {
+            const label = k === "strategy" ? t("methods.tab.strategy") : t(`methods.kind.${k}`)
+            const fallback = k === "strategy" ? "研究策略 strategy" : kindTitle[k]
+            return label.toLowerCase().includes(q) || fallback.toLowerCase().includes(q)
+          })
           .map((k) => ({
-            title: t(`methods.kind.${k}`),
+            title: k === "strategy" ? t("methods.tab.strategy") : t(`methods.kind.${k}`),
             subtitle: t("nav.methods"),
-            icon: k === "profile" ? UserRound : k === "rule" ? ListChecks : BookOpen,
+            icon: k === "strategy" ? Compass : k === "profile" ? UserRound : ListChecks,
             go: () => nav.methods(k),
           }))
       : []),

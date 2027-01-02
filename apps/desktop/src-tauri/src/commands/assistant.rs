@@ -157,7 +157,10 @@ pub(crate) async fn start_turn(
         request.endpoint = Some(connections.select(&dir, http_id.as_deref())?);
     }
     request.research.prepare(&db)?;
-    request.journal.prepare(&db)?;
+    request.research_protocol = Some(db.research_protocol_stored()?);
+    request
+        .journal
+        .prepare_with_warehouse(&db, &sources.warehouse)?;
     let news_rt = app.state::<news::NewsRuntime>();
     request.news.prepare(&db, &news_rt)?;
     enum OwnedChat {

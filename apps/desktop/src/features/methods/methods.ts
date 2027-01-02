@@ -28,6 +28,8 @@ export type {
   RequiredClaimKind,
   Suggestion,
 }
+export type MethodTab = "strategy" | "rule" | "profile"
+
 export const kindTitle: Record<Kind, string> = {
   profile: "投资画像",
   rule: "研究规则",
@@ -35,6 +37,17 @@ export const kindTitle: Record<Kind, string> = {
 }
 export type MethodRef = Pick<Method, "id" | "revision">
 export type Review = Suggestion & { key: string; target?: MethodRef }
+
+export function tabForMethodKind(kind: MethodTab | Kind): MethodTab {
+  if (kind === "strategy" || kind === "profile") return kind
+  return "rule"
+}
+
+export function selectActiveProfile(items: Method[], selectedId = "") {
+  const profiles = items.filter((m) => m.kind === "profile")
+  const active = profiles.find((m) => m.id === selectedId) ?? profiles[0]
+  return { profiles, active }
+}
 
 export function fresh(kind: Kind): Method {
   return {
@@ -85,13 +98,14 @@ export function useMethods() {
   const [items, setItems] = useState<Method[]>([])
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(true)
-  const [kind, setKind] = useState<Kind>("experience")
+  const [tab, setTab] = useState<MethodTab>("strategy")
   const [selected, setSelected] = useState("")
   const [term, search] = useState("")
   const [filter, filterBy] = useState("all")
   const [editor, edit] = useState<MethodEditorState>()
   const [reference, refer] = useState<Method>()
   const [busy, setBusy] = useState(false)
+  const kind: Kind = tab === "profile" ? "profile" : "rule"
   async function refresh() {
     setLoading(true)
     try {
@@ -106,8 +120,8 @@ export function useMethods() {
   useEffect(() => {
     void refresh()
   }, [])
-  function select(section: Kind, id = "") {
-    setKind(section)
+  function select(section: MethodTab | Kind, id = "") {
+    setTab(tabForMethodKind(section))
     setSelected(id)
     search("")
     filterBy("all")
@@ -132,6 +146,7 @@ export function useMethods() {
     error,
     loading,
     refresh,
+    tab,
     kind,
     selected,
     setSelected,

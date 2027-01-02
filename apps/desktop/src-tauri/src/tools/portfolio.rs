@@ -190,6 +190,7 @@ pub(crate) fn source() -> ConnectionSource {
                         "total_cash": "number | null", "market_value": "number | null",
                         "unrealized_pnl": "number | null", "realized_pnl": "number | null",
                         "day_pnl": "number | null", "buying_power": "number | null",
+                        "twr_pct": "number | null",
                         "positions_count": "integer"
                     }],
                     "truncated": false
