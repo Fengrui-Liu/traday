@@ -94,6 +94,7 @@ struct RunningServer {
     url: String,
     token: String,
     sources: Arc<Sources>,
+    startup_epoch: u64,
     startup_allowed: Arc<BTreeSet<String>>,
     shutdown: CancellationToken,
 }
@@ -111,11 +112,17 @@ pub struct LocalMcpManager {
 
 impl LocalMcpManager {
     pub fn status(&self) -> LocalMcpStatus {
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(srv) = guard.as_ref() {
+            if srv.sources.epoch() != srv.startup_epoch {
+                // Permission epoch changed since startup; fail closed and tear down the server.
+                *guard = None;
+            }
+        }
         match guard.as_ref() {
             Some(srv) => {
                 let tool_names: Vec<String> =
-                    build_read_only_tools(&srv.sources, &srv.startup_allowed)
+                    build_read_only_tools(&srv.sources, srv.startup_epoch, &srv.startup_allowed)
                         .into_iter()
                         .map(|t| t.name.to_string())
                         .collect();
@@ -168,14 +175,17 @@ impl LocalMcpManager {
         let expected_auth = Arc::new(format!("Bearer {token}"));
         let shutdown = CancellationToken::new();
 
-        // Snapshot the authorized tool set at startup; subsequent runs enforce
-        // (startup_allowed ∩ currently_enabled) so disabling a source takes effect
-        // immediately while enabling new sources never silently expands external access.
-        let startup_allowed = Arc::new(snapshot_initial_allowed_tools(&sources));
+        // Pin the authorization epoch and read-only tool snapshot at startup.
+        // Any subsequent permission change bumps `sources.epoch()`, causing all
+        // shared and source-specific queries (`sqlite_tables`, `sqlite_query`,
+        // `journal_entries`, `entity_links`, etc.) to fail closed until restarted.
+        let startup_epoch = sources.epoch();
+        let startup_allowed = Arc::new(snapshot_initial_allowed_tools(&sources, startup_epoch));
 
         let handler = LocalReadOnlyMcpHandler {
             sources: sources.clone(),
             store: store.clone(),
+            startup_epoch,
             startup_allowed: startup_allowed.clone(),
         };
         let config = StreamableHttpServerConfig::default()
@@ -233,6 +243,7 @@ impl LocalMcpManager {
             url,
             token,
             sources,
+            startup_epoch,
             startup_allowed,
             shutdown,
         });
@@ -249,7 +260,12 @@ impl LocalMcpManager {
 
     #[cfg(test)]
     pub fn client_config(&self, client: &str) -> Result<String> {
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(srv) = guard.as_ref() {
+            if srv.sources.epoch() != srv.startup_epoch {
+                *guard = None;
+            }
+        }
         let Some(srv) = guard.as_ref() else {
             return Err("error.localMcpNotRunning".into());
         };
@@ -260,7 +276,12 @@ impl LocalMcpManager {
     /// the ephemeral Bearer token never crosses IPC into the WebView.
     pub fn copy_client_config(&self, client: &str) -> Result<()> {
         let snippet = {
-            let guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(srv) = guard.as_ref() {
+                if srv.sources.epoch() != srv.startup_epoch {
+                    *guard = None;
+                }
+            }
             let Some(srv) = guard.as_ref() else {
                 return Err("error.localMcpNotRunning".into());
             };
@@ -326,10 +347,9 @@ pub(crate) fn format_client_config(client: &str, url: &str, token: &str) -> Resu
     }
 }
 
-fn snapshot_initial_allowed_tools(sources: &Sources) -> BTreeSet<String> {
+fn snapshot_initial_allowed_tools(sources: &Sources, startup_epoch: u64) -> BTreeSet<String> {
     let mut allowed = BTreeSet::new();
-    let epoch = sources.epoch();
-    if let Ok(specs) = sources.descriptors(Caller::Agent, epoch) {
+    if let Ok(specs) = sources.descriptors(Caller::Agent, startup_epoch) {
         if let Some(arr) = specs.as_array() {
             for desc in arr {
                 if let Some(name) = desc["name"].as_str() {
@@ -341,16 +361,25 @@ fn snapshot_initial_allowed_tools(sources: &Sources) -> BTreeSet<String> {
         }
     }
     allowed.insert("read_research_methods".to_owned());
-    if sources.source_enabled("portfolio", epoch).unwrap_or(false) {
+    if sources
+        .source_enabled("portfolio", startup_epoch)
+        .unwrap_or(false)
+    {
         allowed.insert("list_portfolio_plans".to_owned());
     }
     allowed
 }
 
-fn build_read_only_tools(sources: &Sources, startup_allowed: &BTreeSet<String>) -> Vec<Tool> {
+fn build_read_only_tools(
+    sources: &Sources,
+    startup_epoch: u64,
+    startup_allowed: &BTreeSet<String>,
+) -> Vec<Tool> {
+    if sources.epoch() != startup_epoch {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let epoch = sources.epoch();
-    if let Ok(specs) = sources.descriptors(Caller::Agent, epoch) {
+    if let Ok(specs) = sources.descriptors(Caller::Agent, startup_epoch) {
         if let Some(arr) = specs.as_array() {
             for desc in arr {
                 let Some(name) = desc["name"].as_str() else {
@@ -377,7 +406,9 @@ fn build_read_only_tools(sources: &Sources, startup_allowed: &BTreeSet<String>) 
         }
     }
     if startup_allowed.contains("list_portfolio_plans")
-        && sources.source_enabled("portfolio", epoch).unwrap_or(false)
+        && sources
+            .source_enabled("portfolio", startup_epoch)
+            .unwrap_or(false)
     {
         let spec = crate::tools::ToolSpec::agent::<ListPlansArgs>(
             "list_portfolio_plans",
@@ -401,6 +432,7 @@ struct ListPlansArgs {
 struct LocalReadOnlyMcpHandler {
     sources: Arc<Sources>,
     store: Store,
+    startup_epoch: u64,
     startup_allowed: Arc<BTreeSet<String>>,
 }
 
@@ -415,7 +447,7 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = std::result::Result<ListToolsResult, McpError>> + Send + '_ {
-        let tools = build_read_only_tools(&self.sources, &self.startup_allowed);
+        let tools = build_read_only_tools(&self.sources, self.startup_epoch, &self.startup_allowed);
         std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
     }
 
@@ -426,6 +458,7 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
     ) -> impl Future<Output = std::result::Result<CallToolResponse, McpError>> + Send + '_ {
         let sources = self.sources.clone();
         let store = self.store.clone();
+        let startup_epoch = self.startup_epoch;
         let startup_allowed = self.startup_allowed.clone();
         async move {
             let name = request.name.into_owned();
@@ -447,10 +480,17 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
                 CallToolResponse::from(res)
             };
 
-            let live_names: BTreeSet<String> = build_read_only_tools(&sources, &startup_allowed)
-                .into_iter()
-                .map(|t| t.name.to_string())
-                .collect();
+            if sources.epoch() != startup_epoch {
+                return Ok(err_resp(
+                    "Data source permissions changed since local MCP started; restart the local MCP server in Traday Settings".into(),
+                ));
+            }
+
+            let live_names: BTreeSet<String> =
+                build_read_only_tools(&sources, startup_epoch, &startup_allowed)
+                    .into_iter()
+                    .map(|t| t.name.to_string())
+                    .collect();
             if !live_names.contains(&name) {
                 return Ok(err_resp(format!(
                     "Tool '{name}' is not allowed or currently disabled in read-only local MCP mode"
@@ -464,12 +504,15 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
                 };
             }
 
-            let epoch = sources.epoch();
             if name == "list_portfolio_plans" {
-                if !sources.source_enabled("portfolio", epoch).unwrap_or(false) {
-                    return Ok(err_resp(
-                        "Portfolio data source is currently disabled".into(),
-                    ));
+                match sources.source_enabled("portfolio", startup_epoch) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Ok(err_resp(
+                            "Portfolio data source is currently disabled".into(),
+                        ));
+                    }
+                    Err(e) => return Ok(err_resp(e)),
                 }
                 let parsed: std::result::Result<ListPlansArgs, _> =
                     crate::tools::parse_validated(args);
@@ -485,7 +528,10 @@ impl ServerHandler for LocalReadOnlyMcpHandler {
                 };
             }
 
-            match sources.run(Caller::Agent, &name, args, "", epoch).await {
+            match sources
+                .run(Caller::Agent, &name, args, "", startup_epoch)
+                .await
+            {
                 Ok(data) => Ok(ok_resp(data)),
                 Err(e) => Ok(err_resp(e)),
             }
@@ -626,6 +672,33 @@ mod tests {
         .unwrap();
         store.change_method(rule, false).unwrap();
 
+        // Seed a portfolio_plan -> journal_entry link containing target weights in `note`, plus a
+        // normal journal_entry -> method link so we can verify entity_links authorization filtering.
+        store
+            .create_entity_link(crate::links::CreateEntityLinkInput {
+                from_kind: crate::links::EntityKind::PortfolioPlan,
+                from_id: "plan-1".into(),
+                from_rev: 1,
+                to_kind: crate::links::EntityKind::JournalEntry,
+                to_id: "je-aapl".into(),
+                to_rev: 1,
+                relation: crate::links::LinkRelation::BacksAllocation,
+                note: "SECRET PORTFOLIO TARGET AAPL 35%".into(),
+            })
+            .unwrap();
+        store
+            .create_entity_link(crate::links::CreateEntityLinkInput {
+                from_kind: crate::links::EntityKind::JournalEntry,
+                from_id: "je-aapl".into(),
+                from_rev: 1,
+                to_kind: crate::links::EntityKind::Method,
+                to_id: "method-1".into(),
+                to_rev: 1,
+                relation: crate::links::LinkRelation::AppliesMethod,
+                note: "public thesis link".into(),
+            })
+            .unwrap();
+
         let sources = Arc::new(Sources::new(true).with_store(store.clone()));
         // Disable `fred` BEFORE startup to verify enabling it later never silently expands access.
         let ep0 = sources.epoch();
@@ -728,60 +801,126 @@ mod tests {
         assert!(methods_arr[0].get("quote").is_none());
         assert!(!ok.to_string().contains("PRIVATE USER QUOTE"));
 
-        // 6. Disabling `portfolio` while running immediately revokes `list_portfolio_plans` & `portfolio_holdings`
-        //    and shrinks live status.tool_count to match `tools/list`.
+        // 5b. With `portfolio` enabled at startup, entity_links includes the portfolio_plan link.
+        let links_enabled: Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"entity_links","arguments":{"connection":"journal"}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            links_enabled["result"]["isError"], false,
+            "links_enabled={links_enabled}"
+        );
+        assert!(links_enabled
+            .to_string()
+            .contains("SECRET PORTFOLIO TARGET AAPL 35%"));
+
+        // 6. Enabling `fred` after startup bumps the permission epoch and MUST fail closed across
+        //    shared query tools (`sqlite_tables`, `sqlite_query`, `journal_entries`, `macro_snapshot`),
+        //    preventing silent scope expansion.
         let ep1 = sources.epoch();
         sources
-            .set_source(&store, ep1, "portfolio".into(), Some(false))
+            .set_source(&store, ep1, "fred".into(), Some(true))
             .unwrap();
-        let after_disable_list: Value = client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&json!({"jsonrpc":"2.0","id":6,"method":"tools/list"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let after_names: Vec<&str> = after_disable_list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(!after_names.contains(&"list_portfolio_plans"));
-        assert!(!after_names.contains(&"portfolio_holdings"));
-        assert_eq!(after_names.len(), mgr.status().tool_count);
+        for (req_id, tool_name, arguments) in [
+            (60, "sqlite_tables", json!({"connection":"warehouse"})),
+            (
+                61,
+                "sqlite_query",
+                json!({"connection":"warehouse","sql":"SELECT COUNT(*) AS n FROM macro_series"}),
+            ),
+            (62, "macro_snapshot", json!({"connection":"fred"})),
+            (63, "journal_entries", json!({"connection":"journal"})),
+            (64, "list_portfolio_plans", json!({})),
+        ] {
+            let denied: Value = client
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&json!({"jsonrpc":"2.0","id":req_id,"method":"tools/call","params":{"name":tool_name,"arguments":arguments}}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                denied["result"]["isError"], true,
+                "tool {tool_name} must fail closed after permission epoch changed"
+            );
+        }
+        // Status auto-stops on permission epoch drift.
+        assert!(!mgr.status().running);
+        assert!(mgr.client_config("claude").is_err());
 
-        let plans_denied: Value = client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_portfolio_plans","arguments":{}}}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(plans_denied["result"]["isError"], true);
-
-        // 7. Enabling `fred` after startup does NOT silently expand the running MCP's startup scope.
+        // 7. Disable `portfolio` and restart MCP: `list_portfolio_plans` and `portfolio_holdings`
+        //    are excluded, `sqlite_tables` hides portfolio tables, and `entity_links` filters out
+        //    `portfolio_plan` / `backs_allocation` links and their target-weight notes.
         let ep2 = sources.epoch();
         sources
-            .set_source(&store, ep2, "fred".into(), Some(true))
+            .set_source(&store, ep2, "portfolio".into(), Some(false))
             .unwrap();
-        let fred_denied: Value = client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"macro_snapshot","arguments":{}}}))
+        let restarted = mgr
+            .start(sources.clone(), store.clone(), Some(0))
+            .await
+            .unwrap();
+        assert!(restarted.running);
+        assert!(!restarted
+            .tool_names
+            .contains(&"list_portfolio_plans".to_owned()));
+        assert!(!restarted
+            .tool_names
+            .contains(&"portfolio_holdings".to_owned()));
+        let url2 = restarted.url.unwrap();
+        let cfg2 = mgr.client_config("http").unwrap();
+        let token2 = cfg2
+            .lines()
+            .find_map(|l| l.strip_prefix("Authorization: Bearer "))
+            .unwrap()
+            .to_owned();
+
+        let links_disabled: Value = client
+            .post(&url2)
+            .bearer_auth(&token2)
+            .json(&json!({"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"entity_links","arguments":{"connection":"journal"}}}))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        assert_eq!(fred_denied["result"]["isError"], true);
+        assert_eq!(
+            links_disabled["result"]["isError"], false,
+            "links_disabled={links_disabled}"
+        );
+        let link_rows = links_disabled["result"]["structuredContent"]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(link_rows.len(), 1);
+        assert_eq!(link_rows[0]["relation"], "applies_method");
+        assert!(!links_disabled
+            .to_string()
+            .contains("SECRET PORTFOLIO TARGET AAPL 35%"));
+
+        let tables_disabled: Value = client
+            .post(&url2)
+            .bearer_auth(&token2)
+            .json(&json!({"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"sqlite_tables","arguments":{"connection":"warehouse"}}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            tables_disabled["result"]["isError"], false,
+            "tables_disabled={tables_disabled}"
+        );
+        assert!(!tables_disabled.to_string().contains("portfolio_holdings"));
 
         let stopped = mgr.stop();
         assert!(!stopped.running);

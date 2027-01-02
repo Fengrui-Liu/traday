@@ -1190,6 +1190,44 @@ pub fn compute_realizations(
     out
 }
 
+fn scope_matches_symbol_or_tag(scope: &str, symbol: &str, tags: &[String]) -> bool {
+    let target_canon = crate::sources::Sources::canonical_symbol(symbol);
+    let target_lower = symbol.trim().to_ascii_lowercase();
+    let scope_lower = scope.to_ascii_lowercase();
+
+    // Whole-token matching for tickers and ASCII tags prevents short symbols like "A"
+    // or tags like "ai" from matching unrelated words such as "AAPL" or "retail".
+    for token in scope
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '^' | '_'))
+        .filter(|t| !t.is_empty())
+    {
+        if !target_canon.is_empty()
+            && crate::sources::Sources::canonical_symbol(token) == target_canon
+        {
+            return true;
+        }
+        if !target_lower.is_empty() && token.to_ascii_lowercase() == target_lower {
+            return true;
+        }
+    }
+
+    let word_tokens: BTreeSet<String> = scope_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for tag in tags {
+        if tag.is_ascii() {
+            if word_tokens.contains(tag) {
+                return true;
+            }
+        } else if scope_lower.contains(tag) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects deterministic input staleness on each symbol's latest active entry:
 /// - `MethodUpdated`: a pinned linked method, global Profile, enabled Research Protocol, or
 ///   applicable Rule (global or matching symbol/tags) was updated after `entry.updated_at`
@@ -1239,22 +1277,31 @@ pub fn compute_staleness(
     let global_protocol_updated: Option<&str> =
         protocol_updated_at.map(str::trim).filter(|s| !s.is_empty());
 
-    let mut pinned_links_by_entry: BTreeMap<&str, Vec<(&str, i64)>> = BTreeMap::new();
+    // Deduplicate append-only immutable links by (entry_id, method_id) using the highest pinned
+    // method revision (> 0), so re-linking a newer revision clears staleness and unpinned
+    // references (`rev <= 0`) do not falsely trigger version lag.
+    let mut pinned_links_by_entry: BTreeMap<&str, BTreeMap<&str, i64>> = BTreeMap::new();
     for l in links {
-        if l.from_kind == crate::links::EntityKind::JournalEntry
+        let pair = if l.from_kind == crate::links::EntityKind::JournalEntry
             && l.to_kind == crate::links::EntityKind::Method
         {
-            pinned_links_by_entry
-                .entry(l.from_id.as_str())
-                .or_default()
-                .push((l.to_id.as_str(), l.to_rev));
+            Some((l.from_id.as_str(), l.to_id.as_str(), l.to_rev))
         } else if l.to_kind == crate::links::EntityKind::JournalEntry
             && l.from_kind == crate::links::EntityKind::Method
         {
-            pinned_links_by_entry
-                .entry(l.to_id.as_str())
-                .or_default()
-                .push((l.from_id.as_str(), l.from_rev));
+            Some((l.to_id.as_str(), l.from_id.as_str(), l.from_rev))
+        } else {
+            None
+        };
+        if let Some((entry_id, method_id, method_rev)) = pair {
+            if method_rev > 0 {
+                pinned_links_by_entry
+                    .entry(entry_id)
+                    .or_default()
+                    .entry(method_id)
+                    .and_modify(|cur| *cur = (*cur).max(method_rev))
+                    .or_insert(method_rev);
+            }
         }
     }
 
@@ -1263,35 +1310,39 @@ pub fn compute_staleness(
             return None;
         }
         let mut latest_ts: Option<String> = None;
-        let mut consider = |ts: &str| {
+        let mut record_ts = |ts: &str, require_newer: bool| {
             if !ts.is_empty()
-                && ts > entry.updated_at.as_str()
+                && (!require_newer || ts > entry.updated_at.as_str())
                 && latest_ts.as_deref().is_none_or(|cur| ts > cur)
             {
                 latest_ts = Some(ts.to_owned());
             }
         };
         if let Some(ts) = global_profile_updated {
-            consider(ts);
+            record_ts(ts, true);
         }
         if let Some(ts) = global_protocol_updated {
-            consider(ts);
+            record_ts(ts, true);
         }
-        // Check pinned methods explicitly linked to this journal entry.
+        // Check pinned methods explicitly linked to this journal entry:
+        // a pinned revision strictly older than the enabled method's current revision
+        // always flags staleness even if the journal entry text was later edited.
         if let Some(pinned) = pinned_links_by_entry.get(entry.id.as_str()) {
             for (method_id, linked_rev) in pinned {
                 if let Some(m) = methods_by_id.get(method_id) {
-                    if m.enabled
-                        && (m.revision > *linked_rev
-                            || m.updated_at.as_str() > entry.updated_at.as_str())
-                    {
-                        consider(m.updated_at.as_str());
+                    if m.enabled && m.revision > *linked_rev {
+                        let ts = if m.updated_at.trim().is_empty() {
+                            format!("rev {}", m.revision)
+                        } else {
+                            m.updated_at.clone()
+                        };
+                        record_ts(&ts, false);
                     }
                 }
             }
         }
-        // Check enabled rules that apply globally (empty scope) or match this entry's symbol/tags.
-        let sym_lower = entry.symbol.to_ascii_lowercase();
+        // Check enabled rules that apply globally (empty scope) or match this entry's
+        // canonical symbol / tags using whole-token matching for ASCII identifiers.
         let entry_tags: Vec<String> = entry
             .tags
             .iter()
@@ -1303,15 +1354,10 @@ pub fn compute_staleness(
                 continue;
             }
             let scope_trim = m.scope.trim();
-            let applies = if scope_trim.is_empty() {
-                true
-            } else {
-                let scope_lower = scope_trim.to_ascii_lowercase();
-                scope_lower.contains(&sym_lower)
-                    || entry_tags.iter().any(|tag| scope_lower.contains(tag))
-            };
+            let applies = scope_trim.is_empty()
+                || scope_matches_symbol_or_tag(scope_trim, &entry.symbol, &entry_tags);
             if applies {
-                consider(m.updated_at.as_str());
+                record_ts(m.updated_at.as_str(), true);
             }
         }
         latest_ts
@@ -3231,5 +3277,156 @@ mod tests {
         // 2026-06-03 close (80.0) preceded anchor_observed_at (2026-06-05), and biotech rule does not apply to AAPL.
         assert!(!bundle2.stale_entries.contains_key(&aapl.id));
         assert!(bundle2.stale_unchecked_symbols.contains(&"AAPL".to_owned()));
+
+        // Pinned method version bump must STILL trigger MethodUpdated even if the entry text was
+        // edited later (making entry.updated_at newer than method.updated_at).
+        let mut pinned_entry = sample_entry("A", "2026-07-01", Stance::Watching);
+        pinned_entry.tags = vec!["ai".into()];
+        let pinned_entry = db.save_journal_entry(pinned_entry, false).unwrap().unwrap();
+        db.create_entity_link(crate::links::CreateEntityLinkInput {
+            from_kind: crate::links::EntityKind::JournalEntry,
+            from_id: pinned_entry.id.clone(),
+            from_rev: pinned_entry.revision,
+            to_kind: crate::links::EntityKind::Method,
+            to_id: "m-pinned".into(),
+            to_rev: 1,
+            relation: LinkRelation::AppliesMethod,
+            note: "pinned v1".into(),
+        })
+        .unwrap();
+        // Edit entry text later without re-linking the new method revision.
+        let mut edited = pinned_entry.clone();
+        edited.summary = "Fixed typo".into();
+        let edited = db.save_journal_entry(edited, false).unwrap().unwrap();
+
+        let older_ts_newer_rev_method = crate::methods::Method {
+            id: "m-pinned".into(),
+            revision: 2,
+            kind: crate::methods::Kind::Rule,
+            title: "Pinned rule".into(),
+            body: "Updated rule".into(),
+            group: String::new(),
+            tags: vec![],
+            scope: "Unrelated scope".into(),
+            quote: String::new(),
+            enabled: true,
+            constraints: None,
+            clauses: vec![],
+            updated_at: "2020-01-01T00:00:00Z".into(),
+        };
+        let bundle_pinned = enrich_bundle_for_ui(
+            db.journal_bundle_as_of("2026-07-10").unwrap(),
+            &wh,
+            std::slice::from_ref(&older_ts_newer_rev_method),
+            None,
+        );
+        let a_stale = bundle_pinned
+            .stale_entries
+            .get(&edited.id)
+            .expect("pinned revision lag must survive later entry edits");
+        assert!(a_stale.reasons.contains(&StalenessReason::MethodUpdated));
+
+        // Re-linking the entry to v2 of the same method must clear staleness even though the
+        // immutable v1 link remains in entity_links; unpinned (to_rev = 0) links must not trigger lag.
+        db.create_entity_link(crate::links::CreateEntityLinkInput {
+            from_kind: crate::links::EntityKind::JournalEntry,
+            from_id: edited.id.clone(),
+            from_rev: edited.revision,
+            to_kind: crate::links::EntityKind::Method,
+            to_id: "m-pinned".into(),
+            to_rev: 2,
+            relation: LinkRelation::AppliesMethod,
+            note: "re-linked v2".into(),
+        })
+        .unwrap();
+        db.create_entity_link(crate::links::CreateEntityLinkInput {
+            from_kind: crate::links::EntityKind::JournalEntry,
+            from_id: edited.id.clone(),
+            from_rev: edited.revision,
+            to_kind: crate::links::EntityKind::Method,
+            to_id: "m-unpinned".into(),
+            to_rev: 0,
+            relation: LinkRelation::AppliesMethod,
+            note: "unpinned reference".into(),
+        })
+        .unwrap();
+        let unpinned_method = crate::methods::Method {
+            id: "m-unpinned".into(),
+            revision: 3,
+            kind: crate::methods::Kind::Rule,
+            title: "Unpinned rule".into(),
+            body: "Unpinned".into(),
+            group: String::new(),
+            tags: vec![],
+            scope: "Unrelated scope".into(),
+            quote: String::new(),
+            enabled: true,
+            constraints: None,
+            clauses: vec![],
+            updated_at: "2020-01-01T00:00:00Z".into(),
+        };
+        let bundle_relinked = enrich_bundle_for_ui(
+            db.journal_bundle_as_of("2026-07-10").unwrap(),
+            &wh,
+            &[older_ts_newer_rev_method, unpinned_method],
+            None,
+        );
+        assert!(
+            !bundle_relinked.stale_entries.contains_key(&edited.id),
+            "re-linking method v2 and unpinned rev=0 references must not remain stale"
+        );
+
+        // Short ticker "A" and short tag "ai" must NOT falsely match "AAPL retail valuation".
+        let unrelated_rule = crate::methods::Method {
+            id: "r-aapl-retail".into(),
+            revision: 1,
+            kind: crate::methods::Kind::Rule,
+            title: "AAPL retail".into(),
+            body: "Check AAPL retail".into(),
+            group: String::new(),
+            tags: vec![],
+            scope: "AAPL retail valuation".into(),
+            quote: String::new(),
+            enabled: true,
+            constraints: None,
+            clauses: vec![],
+            updated_at: "2099-01-01T00:00:00Z".into(),
+        };
+        let bundle_isolated = enrich_bundle_for_ui(
+            db.journal_bundle_as_of("2026-07-10").unwrap(),
+            &wh,
+            &[unrelated_rule],
+            None,
+        );
+        assert!(
+            !bundle_isolated.stale_entries.contains_key(&edited.id),
+            "short symbol 'A' and tag 'ai' must not match 'AAPL retail valuation'"
+        );
+
+        let matching_rule = crate::methods::Method {
+            id: "r-a-exact".into(),
+            revision: 1,
+            kind: crate::methods::Kind::Rule,
+            title: "Agilent / AI".into(),
+            body: "Check A and AI".into(),
+            group: String::new(),
+            tags: vec![],
+            scope: "A / AI".into(),
+            quote: String::new(),
+            enabled: true,
+            constraints: None,
+            clauses: vec![],
+            updated_at: "2099-01-01T00:00:00Z".into(),
+        };
+        let bundle_matched = enrich_bundle_for_ui(
+            db.journal_bundle_as_of("2026-07-10").unwrap(),
+            &wh,
+            &[matching_rule],
+            None,
+        );
+        assert!(bundle_matched
+            .stale_entries
+            .get(&edited.id)
+            .is_some_and(|s| s.reasons.contains(&StalenessReason::MethodUpdated)));
     }
 }

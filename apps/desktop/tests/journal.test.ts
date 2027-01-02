@@ -27,7 +27,11 @@ import {
   upsidePct,
   type MatrixFilters,
 } from "../src/features/journal"
-import { applyAssistantPrefill, findVisibleAssistantInput } from "../src/features/assistant/composerInput"
+import {
+  applyAssistantPrefill,
+  findVisibleAssistantInput,
+  hasAnyAssistantDraft,
+} from "../src/features/assistant/composerInput"
 import { interpolateSessionX, selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
 import { clearDerivedClaimTargetDates, updateDistributionHorizon } from "../src/features/journal/ClaimsEditor"
 import { buildScopedResearchPrompt } from "../src/features/journal/ResearchRunModal"
@@ -1013,5 +1017,54 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(prompt).toContain("+12.5%")
     expect(prompt).toContain("MSFT")
     expect(prompt).toContain("2026-03-01")
+  })
+
+  it("detects existing assistant drafts even when the assistant drawer is collapsed (inert)", () => {
+    const collapsedSlot = {
+      closest: (sel: string) => (sel === "[inert]" ? ({} as Element) : null),
+    }
+    const inertDraftTextarea = {
+      tagName: "TEXTAREA",
+      value: "unfinished analysis draft",
+      offsetWidth: 0,
+      offsetHeight: 0,
+      closest: collapsedSlot.closest,
+    } as unknown as HTMLElement
+    const emptyVisibleTextarea = {
+      tagName: "TEXTAREA",
+      value: "",
+      offsetWidth: 320,
+      offsetHeight: 60,
+      closest: () => null,
+    } as unknown as HTMLElement
+
+    const collapsedRoot = {
+      querySelectorAll: () => [inertDraftTextarea],
+    } as unknown as ParentNode
+    expect(hasAnyAssistantDraft(collapsedRoot)).toBe(true)
+
+    const expandedEmptyRoot = {
+      querySelectorAll: () => [inertDraftTextarea, emptyVisibleTextarea],
+    } as unknown as ParentNode
+    // When an active visible composer exists and is empty, hidden/inert clones do not false-trigger.
+    expect(hasAnyAssistantDraft(expandedEmptyRoot)).toBe(false)
+
+    // And applyAssistantPrefill preserves non-empty drafts under if_empty while returning false.
+    const events: string[] = []
+    const liveTextarea = {
+      tagName: "TEXTAREA",
+      value: "keep my draft",
+      dispatchEvent: (e: Event) => {
+        events.push(e.type)
+        return true
+      },
+      focus: () => {},
+      setSelectionRange: () => {},
+    } as unknown as HTMLTextAreaElement
+    expect(applyAssistantPrefill(liveTextarea, "new prompt", "if_empty")).toBe(false)
+    expect(liveTextarea.value).toBe("keep my draft")
+    expect(applyAssistantPrefill(liveTextarea, "new prompt", "append")).toBe(true)
+    expect(liveTextarea.value).toBe("keep my draft\n\nnew prompt")
+    expect(events).toEqual(["input"])
   })
 })

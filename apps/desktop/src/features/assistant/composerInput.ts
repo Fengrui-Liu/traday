@@ -19,12 +19,21 @@ export function findVisibleAssistantInput(root: ParentNode = document): Assistan
 
 export type PrefillMode = "if_empty" | "append" | "replace"
 
-/** Returns true when the visible assistant composer currently contains a non-empty user draft. */
+/** Returns true when the given assistant composer currently contains a non-empty user draft. */
 export function hasAssistantDraft(input: AssistantInput): boolean {
   if (isTextarea(input)) {
     return input.value.trim().length > 0
   }
   return (input.textContent ?? "").trim().length > 0
+}
+
+/** Checks whether the assistant composer currently holds a user draft, even when the assistant
+ *  drawer is collapsed (`inert`) so conflict detection still works before expanding it. */
+export function hasAnyAssistantDraft(root: ParentNode = document): boolean {
+  const visible = findVisibleAssistantInput(root)
+  if (visible) return hasAssistantDraft(visible)
+  const inputs = root.querySelectorAll<HTMLElement>(".agent textarea, .agent [contenteditable=true]")
+  return Array.from(inputs).some((el) => hasAssistantDraft(el))
 }
 
 /** Focuses the assistant input and prefills `text`. By default (`if_empty`), preserves existing

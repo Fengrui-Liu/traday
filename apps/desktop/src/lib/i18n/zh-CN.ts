@@ -1890,7 +1890,7 @@ export const zhCN = {
   "settings.localMcp.copiedToast":
     "已由本机直接复制 {{client}} 配置到系统剪贴板（含临时 Bearer 令牌，粘贴到外部配置后请注意清理或重启失效）",
   "settings.localMcp.securityNote":
-    "安全边界：仅监听 127.0.0.1，拒绝 Origin 跨域并校验 Host；工具权限取启动时与当前已启用数据源的交集，绝不写入日记/方法/持仓或下单（联网模式下查询可能刷新公开行情/宏观本地缓存）；研究方法不暴露原始摘录；临时 Bearer 令牌仅驻留内存，复制时由 Rust 直接写入系统剪贴板，停止或退出即失效。",
+    "安全边界：仅监听 127.0.0.1，拒绝 Origin 跨域并校验 Host；服务会固定启动时的数据源权限纪元，权限发生任何变更时自动停止并失效，需重启生效；绝不写入日记/方法/持仓或下单（联网模式下查询可能刷新公开行情/宏观本地缓存）；研究方法不暴露原始摘录；临时 Bearer 令牌仅驻留内存，复制时由 Rust 直接写入系统剪贴板，停止或退出即失效。",
   "error.localMcpPortInvalid": "本地 MCP 端口须为 1024 至 65535。",
   "error.localMcpBindFailed": "无法在 127.0.0.1 上绑定该端口，请换一个空闲端口或留空自动分配。",
   "error.localMcpNotRunning": "本地只读 MCP 服务当前未启动。",

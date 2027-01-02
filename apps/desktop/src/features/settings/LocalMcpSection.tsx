@@ -19,7 +19,7 @@ const CLIENTS: ReadonlyArray<{ id: LocalMcpClientKind; labelKey: string }> = [
   { id: "http", labelKey: "settings.localMcp.clientHttp" },
 ]
 
-export function LocalMcpSection({ notify }: { notify: (message: string) => void }) {
+export function LocalMcpSection({ epoch, notify }: { epoch?: number; notify: (message: string) => void }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const [status, setStatus] = useState<LocalMcpStatus>({
@@ -37,15 +37,20 @@ export function LocalMcpSection({ notify }: { notify: (message: string) => void 
 
   useEffect(() => {
     let active = true
-    void localMcpStatus()
-      .then((res) => {
-        if (active) setStatus(res)
-      })
-      .catch(() => {})
+    const refresh = () => {
+      void localMcpStatus()
+        .then((res) => {
+          if (active) setStatus(res)
+        })
+        .catch(() => {})
+    }
+    refresh()
+    window.addEventListener("focus", refresh)
     return () => {
       active = false
+      window.removeEventListener("focus", refresh)
     }
-  }, [])
+  }, [epoch])
 
   async function handleStart() {
     setError("")

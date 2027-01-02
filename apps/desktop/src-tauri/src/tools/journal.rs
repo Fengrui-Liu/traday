@@ -191,8 +191,7 @@ pub(crate) fn source() -> ConnectionSource {
                             .map(|p| p.updated_at);
                         let portfolio_enabled = ctx
                             .sources
-                            .source_enabled("portfolio", ctx.epoch)
-                            .unwrap_or(false);
+                            .source_enabled("portfolio", ctx.epoch)?;
                         let bundle = enrich_bundle_for_journal_tool(
                             store.journal_bundle()?,
                             &ctx.sources.warehouse,
@@ -410,12 +409,20 @@ pub(crate) fn source() -> ConnectionSource {
                         let Some(store) = ctx.sources.store.as_ref() else {
                             return Ok(json!({ "asOf": today, "rows": [], "truncated": false }));
                         };
-                        let links = store.list_entity_links(&EntityLinkQuery {
-                            kind: args.kind,
-                            id: args.id,
-                            relation: args.relation,
-                            limit: Some(args.limit + 1),
-                        })?;
+                        let portfolio_enabled = ctx
+                            .sources
+                            .source_enabled("portfolio", ctx.epoch)?;
+                        let sec_enabled = ctx.sources.source_enabled("sec", ctx.epoch)?;
+                        let links = store.list_entity_links_filtered(
+                            &EntityLinkQuery {
+                                kind: args.kind,
+                                id: args.id,
+                                relation: args.relation,
+                                limit: Some(args.limit + 1),
+                            },
+                            portfolio_enabled,
+                            sec_enabled,
+                        )?;
                         let truncated = links.len() > args.limit;
                         let rows: Vec<Value> = links
                             .into_iter()

@@ -255,16 +255,24 @@ export function useJournal(epoch: number, active = true) {
       setBundle(next)
       if (saved) {
         setSelectedCell({ symbol: saved.symbol, sessionDate: saved.sessionDate })
-        if (view.mode === "detail" && view.entryId === item.id) {
-          setView({
-            mode: "detail",
-            symbol: saved.symbol,
-            sessionDate: saved.sessionDate,
-            entryId: saved.id,
-          })
-        }
-      } else if (remove && view.mode === "detail" && view.entryId === item.id) {
-        setView({ mode: "matrix" })
+        setView((prev) =>
+          prev.mode === "detail" && prev.entryId === item.id
+            ? {
+                mode: "detail",
+                symbol: saved.symbol,
+                sessionDate: saved.sessionDate,
+                entryId: saved.id,
+                returnTo: prev.returnTo,
+              }
+            : prev,
+        )
+      } else if (remove) {
+        setView((prev) => {
+          if (prev.mode !== "detail" || prev.entryId !== item.id) return prev
+          return prev.returnTo?.mode === "timeline"
+            ? { mode: "timeline", symbol: prev.returnTo.symbol }
+            : { mode: "matrix" }
+        })
       }
       return saved
     } finally {
@@ -292,10 +300,8 @@ export function useJournal(epoch: number, active = true) {
     setBusy(true)
     try {
       const saved = await createEntityLink(input)
-      setBundle((old) => ({
-        ...old,
-        links: [saved, ...old.links.filter((l) => l.id !== saved.id)],
-      }))
+      const next = await listJournal()
+      setBundle(next)
       return saved
     } finally {
       setBusy(false)
@@ -306,10 +312,8 @@ export function useJournal(epoch: number, active = true) {
     setBusy(true)
     try {
       await deleteEntityLink(id)
-      setBundle((old) => ({
-        ...old,
-        links: old.links.filter((l) => l.id !== id),
-      }))
+      const next = await listJournal()
+      setBundle(next)
     } finally {
       setBusy(false)
     }

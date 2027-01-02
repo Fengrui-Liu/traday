@@ -430,7 +430,7 @@ export function SettingsPage({
                   footerSlot={
                     <>
                       <CustomRssSection onChanged={onKeysChanged} notify={notify} />
-                      <LocalMcpSection notify={notify} />
+                      <LocalMcpSection epoch={catalog.epoch} notify={notify} />
                       {(date || catalog.tools.some((tool) => tool.name === "reports")) && (
                         <details
                           className="settings-advanced-details"

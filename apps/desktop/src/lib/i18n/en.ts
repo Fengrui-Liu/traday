@@ -1964,7 +1964,7 @@ export const en: Record<keyof TranslationDict, string> = {
   "settings.localMcp.copiedToast":
     "Copied {{client}} config directly to the macOS clipboard (includes ephemeral Bearer token; stop/restart to revoke)",
   "settings.localMcp.securityNote":
-    "Security boundary: binds strictly to 127.0.0.1, rejects browser Origin headers and non-loopback Hosts; tool access is the intersection of startup and currently enabled sources and never writes workspace data or trades (online queries may refresh public market/macro cache); research methods redact source quotes; ephemeral Bearer tokens stay in Rust memory, are copied via the host clipboard without crossing WebView IPC, and expire on stop/exit.",
+    "Security boundary: binds strictly to 127.0.0.1, rejects browser Origin headers and non-loopback Hosts; pins the startup data-source permission epoch and automatically stops if permissions change until restarted; never writes workspace data or trades (online queries may refresh public market/macro cache); research methods redact source quotes; ephemeral Bearer tokens stay in Rust memory, are copied via the host clipboard without crossing WebView IPC, and expire on stop/exit.",
   "error.localMcpPortInvalid": "Local MCP port must be between 1024 and 65535.",
   "error.localMcpBindFailed": "Could not bind on 127.0.0.1. Choose another port or leave blank for auto.",
   "error.localMcpNotRunning": "Local read-only MCP server is not currently running.",
