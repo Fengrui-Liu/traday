@@ -27,7 +27,6 @@ import { Chat } from "../features/assistant/Chat"
 import {
   applyAssistantPrefill,
   findVisibleAssistantInput,
-  hasAnyAssistantDraft,
   type PrefillMode,
 } from "../features/assistant/composerInput"
 import { Modal } from "../components/Modal"
@@ -310,7 +309,6 @@ export function App({ setup }: { setup: Setup }) {
                   journal={journal}
                   methods={methods.items}
                   askAssistant={focus}
-                  hasAssistantDraft={() => hasAnyAssistantDraft()}
                   prefillAssistant={(prompt, mode = "if_empty") => {
                     pendingPrefill.current = { text: prompt, mode }
                     chrome.assistant(true)
@@ -562,39 +560,37 @@ export function App({ setup }: { setup: Setup }) {
             notify={notify}
           />
           {draftConflictPrompt && (
-            <Modal title={t("journal.run.title")} close={() => setDraftConflictPrompt(null)}>
-              <div className="jr-modal">
-                <p className="secondary">{t("journal.run.draftConflictDesc")}</p>
-                <div className="actions">
-                  <Button size="small" variant="tertiary" onClick={() => setDraftConflictPrompt(null)}>
-                    {t("common.cancel")}
-                  </Button>
-                  <Button
-                    size="small"
-                    variant="secondary"
-                    onClick={() => {
-                      const prompt = draftConflictPrompt
-                      setDraftConflictPrompt(null)
-                      pendingPrefill.current = { text: prompt, mode: "append" }
-                      chrome.assistant(true)
-                      requestFocus()
-                    }}
-                  >
-                    {t("journal.run.appendDraft")}
-                  </Button>
-                  <Button
-                    size="small"
-                    onClick={() => {
-                      const prompt = draftConflictPrompt
-                      setDraftConflictPrompt(null)
-                      pendingPrefill.current = { text: prompt, mode: "replace" }
-                      chrome.assistant(true)
-                      requestFocus()
-                    }}
-                  >
-                    {t("journal.run.replaceDraft")}
-                  </Button>
-                </div>
+            <Modal title={t("journal.run.draftConflictTitle")} close={() => setDraftConflictPrompt(null)}>
+              <p className="secondary">{t("journal.run.draftConflictDesc")}</p>
+              <div className="actions">
+                <Button size="small" variant="tertiary" onClick={() => setDraftConflictPrompt(null)}>
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  size="small"
+                  variant="secondary"
+                  onClick={() => {
+                    const prompt = draftConflictPrompt
+                    setDraftConflictPrompt(null)
+                    pendingPrefill.current = { text: prompt, mode: "append" }
+                    chrome.assistant(true)
+                    requestFocus()
+                  }}
+                >
+                  {t("journal.run.appendDraft")}
+                </Button>
+                <Button
+                  size="small"
+                  onClick={() => {
+                    const prompt = draftConflictPrompt
+                    setDraftConflictPrompt(null)
+                    pendingPrefill.current = { text: prompt, mode: "replace" }
+                    chrome.assistant(true)
+                    requestFocus()
+                  }}
+                >
+                  {t("journal.run.replaceDraft")}
+                </Button>
               </div>
             </Modal>
           )}

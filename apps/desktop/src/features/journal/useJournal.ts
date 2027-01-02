@@ -12,18 +12,17 @@ import { listPortfolioPlans } from "../../lib/ipc"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   buildMatrixModel,
-  computeLocalComparisonScore,
+  computeExpectedReturn,
   DEFAULT_MATRIX_FILTERS,
-  loadLocalComparisonPrefs,
-  saveLocalComparisonPrefs,
+  loadMatrixCompactDensity,
+  saveMatrixCompactDensity,
   type CreateEntityLinkInput,
+  type ExpectedReturnScore,
   type JournalBundle,
   type JournalDay,
   type JournalEntry,
   type JournalFocus,
   type JournalQuote,
-  type LocalComparisonPrefs,
-  type LocalComparisonScore,
   type MatrixFilters,
 } from "./index"
 
@@ -73,19 +72,14 @@ export function useJournal(epoch: number, active = true) {
   const [selectedCell, setSelectedCell] = useState<{ symbol: string; sessionDate: string } | null>(null)
   const [hideWeight, setHideWeight] = useState(false)
   const [timelineOnlyChanged, setTimelineOnlyChanged] = useState(false)
-  const [comparisonPrefs, setComparisonPrefsState] = useState<LocalComparisonPrefs>(() =>
-    loadLocalComparisonPrefs(),
-  )
-  const setComparisonPrefs = useCallback(
-    (next: LocalComparisonPrefs | ((prev: LocalComparisonPrefs) => LocalComparisonPrefs)) => {
-      setComparisonPrefsState((prev) => {
-        const resolved = typeof next === "function" ? next(prev) : next
-        saveLocalComparisonPrefs(resolved)
-        return resolved
-      })
-    },
-    [],
-  )
+  const [compactDensity, setCompactDensityState] = useState<boolean>(() => loadMatrixCompactDensity())
+  const setCompactDensity = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setCompactDensityState((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next
+      saveMatrixCompactDensity(resolved)
+      return resolved
+    })
+  }, [])
   const [filters, setFilters] = useState<MatrixFilters>(DEFAULT_MATRIX_FILTERS)
   const [entryEditor, setEntryEditor] = useState<JournalEntryEditorState | null>(null)
   const [dayEditor, setDayEditor] = useState<JournalDayEditorState | null>(null)
@@ -184,33 +178,33 @@ export function useJournal(epoch: number, active = true) {
 
   const matrix = useMemo(() => buildMatrixModel(bundle, filters), [bundle, filters])
 
-  // Optional local read-only comparison formula scores (default off; never persisted to SQLite).
-  const localScoresBySym = useMemo(() => {
-    const map = new Map<string, LocalComparisonScore>()
-    if (comparisonPrefs.mode === "none") return map
+  // Optional local read-only expected return scores when sorted by expected return (never persisted).
+  const expectedReturnBySym = useMemo(() => {
+    const map = new Map<string, ExpectedReturnScore>()
+    if (filters.sort !== "expected_return") return map
     for (const col of matrix.columns) {
       const liveClose = quotes[col.symbol]?.close ?? null
       const refPrice = liveClose ?? col.latest?.anchorPrice ?? null
       const priceSource = liveClose !== null ? "live" : "anchor"
-      const scored = computeLocalComparisonScore(col.latest, refPrice, comparisonPrefs, priceSource)
+      const scored = computeExpectedReturn(col.latest, refPrice, priceSource)
       if (scored) map.set(col.symbol, scored)
     }
     return map
-  }, [matrix.columns, quotes, comparisonPrefs])
+  }, [matrix.columns, quotes, filters.sort])
 
-  // Unified display matrix so both JournalMatrix and StockDetailView D-Pad follow the exact visible column order.
+  // Unified display matrix so both JournalMatrix and StockDetailView follow the exact visible column order.
   const displayMatrix = useMemo(() => {
-    if (comparisonPrefs.mode === "none") return matrix
+    if (filters.sort !== "expected_return") return matrix
     const columns = [...matrix.columns].sort((a, b) => {
-      const sa = localScoresBySym.get(a.symbol)?.score
-      const sb = localScoresBySym.get(b.symbol)?.score
+      const sa = expectedReturnBySym.get(a.symbol)?.expectedReturnPct
+      const sb = expectedReturnBySym.get(b.symbol)?.expectedReturnPct
       if (sa === undefined && sb === undefined) return 0
       if (sa === undefined) return 1
       if (sb === undefined) return -1
       return sb - sa
     })
     return { ...matrix, columns }
-  }, [matrix, comparisonPrefs.mode, localScoresBySym])
+  }, [matrix, filters.sort, expectedReturnBySym])
 
   const focus: JournalFocus = useMemo(() => {
     if (view.mode === "detail") {
@@ -367,7 +361,7 @@ export function useJournal(epoch: number, active = true) {
     refreshQuotesNow,
     matrix,
     displayMatrix,
-    localScoresBySym,
+    expectedReturnBySym,
     view,
     focus,
     selectedCell,
@@ -376,8 +370,8 @@ export function useJournal(epoch: number, active = true) {
     setHideWeight,
     timelineOnlyChanged,
     setTimelineOnlyChanged,
-    comparisonPrefs,
-    setComparisonPrefs,
+    compactDensity,
+    setCompactDensity,
     filters,
     setFilters,
     entryEditor,

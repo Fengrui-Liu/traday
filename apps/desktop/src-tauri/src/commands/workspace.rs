@@ -29,11 +29,10 @@ pub(crate) fn get_research_protocol(
 #[tauri::command]
 pub(crate) fn save_research_protocol(
     state: State<store::Store>,
-    enabled: bool,
     custom_prompt: String,
     locale: Option<String>,
 ) -> Result<model::ResearchProtocol> {
-    state.save_research_protocol(enabled, custom_prompt, locale.as_deref().unwrap_or("zh-CN"))
+    state.save_research_protocol(custom_prompt, locale.as_deref().unwrap_or("zh-CN"))
 }
 
 #[tauri::command]
@@ -45,7 +44,7 @@ pub(crate) fn list_journal(
     let protocol_updated_at = state
         .research_protocol_stored()
         .ok()
-        .filter(|p| p.enabled && !p.updated_at.trim().is_empty())
+        .filter(|p| !p.updated_at.trim().is_empty())
         .map(|p| p.updated_at);
     Ok(journal::enrich_bundle_for_ui(
         state.journal_bundle()?,

@@ -204,35 +204,18 @@ pub const DEFAULT_RESEARCH_PROTOCOL_ZH: &str = "\
 - 复盘多只股票或组合时，优先核对已触发或过期的条件、到期复核事项以及实盘持仓变化，聚焦真正的增量信息。
 - 深度研究 3 只及以上公司时，先逐只独立形成判断，再做横向对比与组合权衡，避免前一只标的锚定后一只标的。";
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredResearchProtocol {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
     #[serde(default)]
     pub custom_prompt: String,
     #[serde(default)]
     pub updated_at: String,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-impl Default for StoredResearchProtocol {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            custom_prompt: String::new(),
-            updated_at: String::new(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ResearchProtocol {
-    pub enabled: bool,
     pub custom_prompt: String,
     pub default_prompt: String,
     pub effective_prompt: String,
@@ -277,15 +260,12 @@ pub fn resolve_research_protocol(
     } else {
         String::new()
     };
-    let effective_prompt = if !stored.enabled {
-        String::new()
-    } else if is_custom {
+    let effective_prompt = if is_custom {
         custom_prompt.clone()
     } else {
         default_prompt.clone()
     };
     ResearchProtocol {
-        enabled: stored.enabled,
         custom_prompt,
         default_prompt,
         effective_prompt,
@@ -300,9 +280,6 @@ pub(crate) fn research_protocol_instruction_block(
 ) -> String {
     let fallback = StoredResearchProtocol::default();
     let cfg = stored.unwrap_or(&fallback);
-    if !cfg.enabled {
-        return String::new();
-    }
     let locale = if is_en { "en" } else { "zh-CN" };
     let resolved = resolve_research_protocol(cfg, locale);
     if resolved.effective_prompt.is_empty() {
@@ -1256,14 +1233,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::store::open(&dir.path().join("traday.sqlite")).unwrap();
 
-        // 1. Default enabled protocol matches locale verbatim.
+        // 1. Default protocol matches locale verbatim.
         let zh_default = db.research_protocol("zh-CN").unwrap();
-        assert!(zh_default.enabled);
         assert!(!zh_default.is_custom);
         assert_eq!(zh_default.effective_prompt, DEFAULT_RESEARCH_PROTOCOL_ZH);
 
         let en_default = db.research_protocol("en").unwrap();
-        assert!(en_default.enabled);
         assert!(!en_default.is_custom);
         assert_eq!(en_default.effective_prompt, DEFAULT_RESEARCH_PROTOCOL_EN);
 
@@ -1288,9 +1263,8 @@ mod tests {
         // 2. Custom prompt persists across reload and injects verbatim into instructions().
         let custom_text = "1. 先检查自由现金流转化率。\n2. 严禁追高，必须给出明确证伪指标。";
         let saved = db
-            .save_research_protocol(true, custom_text.into(), "zh-CN")
+            .save_research_protocol(custom_text.into(), "zh-CN")
             .unwrap();
-        assert!(saved.enabled);
         assert!(saved.is_custom);
         assert_eq!(saved.effective_prompt, custom_text);
         let stored = db.research_protocol_stored().unwrap();
@@ -1303,24 +1277,19 @@ mod tests {
         assert!(custom_instructions.contains(custom_text));
         assert!(!custom_instructions.contains("多方法定量估值"));
 
-        // 3. Disabling omits the research protocol block completely.
-        let disabled = db
-            .save_research_protocol(false, custom_text.into(), "zh-CN")
-            .unwrap();
-        assert!(!disabled.enabled);
-        assert!(disabled.effective_prompt.is_empty());
-        let disabled_instructions = instructions(
-            &make_req("zh-CN", db.research_protocol_stored().unwrap()),
-            &[],
-            true,
-            SourceHints::default(),
-        );
-        assert!(!disabled_instructions.contains(custom_text));
-        assert!(!disabled_instructions.contains("投研纪律协议"));
+        // 3. Legacy stored JSON with an `enabled: false` field still deserializes and stays active.
+        let legacy: StoredResearchProtocol = serde_json::from_value(json!({
+            "enabled": false,
+            "customPrompt": custom_text,
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let resolved_legacy = resolve_research_protocol(&legacy, "zh-CN");
+        assert!(resolved_legacy.is_custom);
+        assert_eq!(resolved_legacy.effective_prompt, custom_text);
 
         // 4. Clearing custom_prompt restores built-in default.
-        let restored = db.save_research_protocol(true, "   ".into(), "en").unwrap();
-        assert!(restored.enabled);
+        let restored = db.save_research_protocol("   ".into(), "en").unwrap();
         assert!(!restored.is_custom);
         assert_eq!(restored.effective_prompt, DEFAULT_RESEARCH_PROTOCOL_EN);
         let restored_instructions = instructions(
@@ -1333,10 +1302,10 @@ mod tests {
 
         // 5. Validation rejects oversized prompts and disallowed control characters.
         assert!(db
-            .save_research_protocol(true, "a".repeat(MAX_RESEARCH_PROTOCOL_CHARS + 1), "en")
+            .save_research_protocol("a".repeat(MAX_RESEARCH_PROTOCOL_CHARS + 1), "en")
             .is_err());
         assert_eq!(
-            db.save_research_protocol(true, "bad\u{0007}prompt".into(), "en")
+            db.save_research_protocol("bad\u{0007}prompt".into(), "en")
                 .unwrap_err(),
             "error.researchProtocolControlChars"
         );

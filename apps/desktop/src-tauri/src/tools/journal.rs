@@ -187,7 +187,7 @@ pub(crate) fn source() -> ConnectionSource {
                         let protocol_updated_at = store
                             .research_protocol_stored()
                             .ok()
-                            .filter(|p| p.enabled && !p.updated_at.trim().is_empty())
+                            .filter(|p| !p.updated_at.trim().is_empty())
                             .map(|p| p.updated_at);
                         let portfolio_enabled = ctx
                             .sources

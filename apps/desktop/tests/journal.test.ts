@@ -3,10 +3,10 @@ import {
   addDaysIso,
   buildMatrixModel,
   buildNewsJournalPrefill,
+  buildScopedResearchPrompt,
   canonicalJournalSymbol,
   comparabilityKeyForEntry,
-  computeLocalComparisonScore,
-  DEFAULT_COMPARISON_PREFS,
+  computeExpectedReturn,
   DEFAULT_MATRIX_FILTERS,
   freshEntry,
   groupJournalTickers,
@@ -33,8 +33,7 @@ import {
   hasAnyAssistantDraft,
 } from "../src/features/assistant/composerInput"
 import { interpolateSessionX, selectVisibleTargets } from "../src/features/journal/PriceTargetChart"
-import { clearDerivedClaimTargetDates, updateDistributionHorizon } from "../src/features/journal/ClaimsEditor"
-import { buildScopedResearchPrompt } from "../src/features/journal/ResearchRunModal"
+import { clearDerivedClaimTargetDates } from "../src/features/journal/ClaimsEditor"
 import { NEWS_CUSTOM_TAG, NEWS_MACRO_TAG } from "../src/features/news/types"
 
 const defaultFilters: MatrixFilters = DEFAULT_MATRIX_FILTERS
@@ -671,7 +670,7 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     expect(noPrices.clipped).toEqual([])
   })
 
-  it("clears derived distribution claim target dates when horizon or session date changes", () => {
+  it("clears derived distribution claim target dates when session date changes", () => {
     const savedDist = {
       kind: "distribution" as const,
       id: "dist-1",
@@ -688,16 +687,6 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       ],
       comparabilityKey: "price:calendar_days:90",
     }
-
-    const updatedDays = updateDistributionHorizon(savedDist, { horizonDays: 180 })
-    expect(updatedDays.horizonDays).toBe(180)
-    expect(updatedDays.targetDate).toBe("")
-    expect(updatedDays.calendarVersion).toBe("")
-
-    const updatedUnit = updateDistributionHorizon(savedDist, { horizonUnit: "us_trading_days" })
-    expect(updatedUnit.horizonUnit).toBe("us_trading_days")
-    expect(updatedUnit.targetDate).toBe("")
-    expect(updatedUnit.calendarVersion).toBe("")
 
     const fixedDateDist = {
       ...savedDist,
@@ -837,22 +826,11 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
       ),
     ).toBe(true)
 
-    // Local read-only comparison formula is disabled by default.
-    expect(computeLocalComparisonScore(currSame, 120, DEFAULT_COMPARISON_PREFS)).toBeNull()
-    const evScore = computeLocalComparisonScore(currSame, 120, {
-      mode: "expected_return",
-      downsidePenalty: 1.5,
-      compactDensity: false,
-    })
-    expect(evScore?.score).toBeCloseTo(10, 1)
-
-    const downScore = computeLocalComparisonScore(currSame, 120, {
-      mode: "downside_adjusted",
-      downsidePenalty: 1.5,
-      compactDensity: false,
-    })
-    // Bear 110 vs 120 => -8.33% downside => 10 - 1.5 * 8.333 = -2.5
-    expect(downScore?.score).toBeCloseTo(-2.5, 1)
+    // Local read-only expected return returns null on missing/invalid price and computes cleanly otherwise.
+    expect(computeExpectedReturn(currSame, null)).toBeNull()
+    const evScore = computeExpectedReturn(currSame, 120)
+    expect(evScore?.expectedReturnPct).toBeCloseTo(10, 1)
+    expect(evScore?.downsidePct).toBeCloseTo(8.3, 1)
 
     // A 5-day tactical distribution MUST NOT override a 90-day primary target or mix horizons.
     const withTacticalAndValuation = {
@@ -880,13 +858,9 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
         },
       ],
     }
-    const ignoreTactical = computeLocalComparisonScore(withTacticalAndValuation, 100, {
-      mode: "expected_return",
-      downsidePenalty: 1.5,
-      compactDensity: false,
-    })
+    const ignoreTactical = computeExpectedReturn(withTacticalAndValuation, 100)
     expect(ignoreTactical?.usedDistribution).toBe(false)
-    expect(ignoreTactical?.score).toBeCloseTo(30, 1)
+    expect(ignoreTactical?.expectedReturnPct).toBeCloseTo(30, 1)
 
     // A matching-horizon valuation distribution IS used and derives BOTH EV and downside from itself.
     const withMatchingValuation = {
@@ -911,39 +885,21 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
         },
       ],
     }
-    const matchingDistScore = computeLocalComparisonScore(withMatchingValuation, 100, {
-      mode: "downside_adjusted",
-      downsidePenalty: 1.5,
-      compactDensity: false,
-    })
+    const matchingDistScore = computeExpectedReturn(withMatchingValuation, 100)
     // EV = 0.25*90 + 0.5*120 + 0.25*150 = 120 (+20%); downside from same dist Bear=90 (-10%, NOT targetBear=80!)
-    // Score = 20 - 1.5 * 10 = 5.0
     expect(matchingDistScore?.usedDistribution).toBe(true)
     expect(matchingDistScore?.expectedReturnPct).toBeCloseTo(20, 1)
     expect(matchingDistScore?.downsidePct).toBeCloseTo(10, 1)
-    expect(matchingDistScore?.score).toBeCloseTo(5, 1)
 
-    // Missing Bear target MUST NOT be rewarded with 0% downside in downside_adjusted mode.
     const noBearEntry = {
       ...freshEntry("MSFT", "2026-02-10"),
       targetBear: null,
       targetBase: 120,
       targetBull: 150,
     }
-    expect(
-      computeLocalComparisonScore(noBearEntry, 100, {
-        mode: "downside_adjusted",
-        downsidePenalty: 1.5,
-        compactDensity: false,
-      }),
-    ).toBeNull()
-    expect(
-      computeLocalComparisonScore(noBearEntry, 100, {
-        mode: "expected_return",
-        downsidePenalty: 1.5,
-        compactDensity: false,
-      })?.score,
-    ).toBeCloseTo(20, 1)
+    const noBearScore = computeExpectedReturn(noBearEntry, 100)
+    expect(noBearScore?.expectedReturnPct).toBeCloseTo(20, 1)
+    expect(noBearScore?.downsidePct).toBeNull()
 
     // Multiple ambiguous same-horizon valuation distributions MUST fall back cleanly and stay order-invariant.
     const distA = {
@@ -971,18 +927,10 @@ describe("journal matrix, 3-tier targets, and 4-way D-Pad navigation", () => {
     }
     const orderAB = { ...withTacticalAndValuation, claims: [distA, distB] }
     const orderBA = { ...withTacticalAndValuation, claims: [distB, distA] }
-    const scoreAB = computeLocalComparisonScore(orderAB, 100, {
-      mode: "downside_adjusted",
-      downsidePenalty: 1.5,
-      compactDensity: false,
-    })
-    const scoreBA = computeLocalComparisonScore(orderBA, 100, {
-      mode: "downside_adjusted",
-      downsidePenalty: 1.5,
-      compactDensity: false,
-    })
+    const scoreAB = computeExpectedReturn(orderAB, 100)
+    const scoreBA = computeExpectedReturn(orderBA, 100)
     expect(scoreAB?.usedDistribution).toBe(false)
-    expect(scoreAB?.score).toBe(scoreBA?.score)
+    expect(scoreAB?.expectedReturnPct).toBe(scoreBA?.expectedReturnPct)
 
     // Comparability key matches Rust `primary_comparability_key` (including tier set) & symbol canonicalization.
     expect(comparabilityKeyForEntry({ ...prev, targetBear: null, targetBull: null })).toBe(

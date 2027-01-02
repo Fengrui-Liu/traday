@@ -7,5 +7,5 @@ export const changeMethod = (item: Method, remove = false) =>
   invoke<Method | null>("change_method", { item, remove })
 export const getResearchProtocol = (locale?: string) =>
   invoke<ResearchProtocol>("get_research_protocol", { locale })
-export const saveResearchProtocol = (enabled: boolean, customPrompt: string, locale?: string) =>
-  invoke<ResearchProtocol>("save_research_protocol", { enabled, customPrompt, locale })
+export const saveResearchProtocol = (customPrompt: string, locale?: string) =>
+  invoke<ResearchProtocol>("save_research_protocol", { customPrompt, locale })

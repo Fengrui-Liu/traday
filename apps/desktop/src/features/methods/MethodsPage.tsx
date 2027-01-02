@@ -92,6 +92,179 @@ function formatTimestamp(raw: string) {
   })
 }
 
+function ProfilePresetChips({
+  presets,
+  onPick,
+  className,
+}: {
+  presets: StylePreset[]
+  onPick: (preset: StylePreset) => void
+  className?: string
+}) {
+  const { t } = useTranslation()
+  return (
+    <div className={className ? `method-preset-chips ${className}` : "method-preset-chips"}>
+      <span className="secondary">{t("methods.preset.quickApply")}</span>
+      {presets.map((preset) => (
+        <button
+          key={preset.id}
+          type="button"
+          className="method-preset-chip"
+          title={preset.summary}
+          onClick={() => onPick(preset)}
+        >
+          {preset.title}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function ProfileGuardrailsBox({
+  constraints,
+  clauses,
+  onConstraintsChange,
+  onClausesChange,
+}: {
+  constraints: PortfolioConstraints
+  clauses: PolicyClause[]
+  onConstraintsChange: (next: PortfolioConstraints) => void
+  onClausesChange: (next: PolicyClause[]) => void
+}) {
+  const { t } = useTranslation()
+  const guardrailsCount =
+    (constraints.mode !== "none"
+      ? CONSTRAINT_FIELDS.filter(([field]) => constraints[field] != null).length
+      : 0) + clauses.length
+
+  return (
+    <details className="method-advanced-box">
+      <summary>
+        <span>{t("methods.editor.advancedRisk")}</span>
+        {(constraints.mode !== "none" || clauses.length > 0) && (
+          <span className="jm-pill is-neutral">
+            {t("methods.editor.configuredCount", { count: guardrailsCount })}
+          </span>
+        )}
+      </summary>
+      <div className="method-advanced-body">
+        <div className="method-core-guardrails-head">
+          <span>{t("methods.constraints.modeLabel")}</span>
+          <Select
+            size="sm"
+            aria-label={t("methods.constraints.modeLabel")}
+            value={constraints.mode}
+            onChange={(e) => onConstraintsChange({ ...constraints, mode: e.target.value as ConstraintMode })}
+          >
+            <option value="none">{t("methods.constraints.mode.none")}</option>
+            <option value="guidance">{t("methods.constraints.mode.guidance")}</option>
+            <option value="strict">{t("methods.constraints.mode.strict")}</option>
+          </Select>
+        </div>
+        {constraints.mode !== "none" && (
+          <div className="method-constraints-grid">
+            {CONSTRAINT_FIELDS.map(([field, labelKey, isInt]) => (
+              <label key={field}>
+                {t(labelKey)}
+                <Input
+                  type="number"
+                  step={isInt ? "1" : "0.5"}
+                  min={0}
+                  max={isInt ? 500 : 100}
+                  placeholder={t("journal.modal.optional")}
+                  value={
+                    constraints[field] !== null && constraints[field] !== undefined
+                      ? String(constraints[field])
+                      : ""
+                  }
+                  onChange={(e) =>
+                    onConstraintsChange({
+                      ...constraints,
+                      [field]: parseOptNum(e.target.value, isInt),
+                    })
+                  }
+                />
+              </label>
+            ))}
+          </div>
+        )}
+        <PolicyClausesEditor clauses={clauses} onChange={onClausesChange} embedded />
+      </div>
+    </details>
+  )
+}
+
+function MarkdownEditorField({
+  value,
+  onChange,
+  rows,
+  placeholder,
+  previewFallback,
+  ariaLabel,
+  disabled,
+  autoFocus,
+  preview,
+  onPreviewChange,
+}: {
+  value: string
+  onChange: (next: string) => void
+  rows: number
+  placeholder?: string
+  previewFallback: string
+  ariaLabel: string
+  disabled?: boolean
+  autoFocus?: boolean
+  preview: boolean
+  onPreviewChange: (next: boolean) => void
+}) {
+  const { t } = useTranslation()
+  return (
+    <>
+      <div className="method-strategy-editor-meta">
+        <div className="method-md-mode-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!preview}
+            className={"method-md-tab" + (!preview ? " is-active" : "")}
+            onClick={() => onPreviewChange(false)}
+          >
+            {t("methods.strategy.tabWrite")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={preview}
+            className={"method-md-tab" + (preview ? " is-active" : "")}
+            onClick={() => onPreviewChange(true)}
+          >
+            {t("methods.strategy.tabPreview")}
+          </button>
+        </div>
+        <span className="secondary">
+          {t("methods.strategy.markdownHint")} · {value.length} / 6000
+        </span>
+      </div>
+      {preview ? (
+        <div className="method-md-preview-box">
+          <MarkdownText text={value.trim() || previewFallback} />
+        </div>
+      ) : (
+        <TextArea
+          autoFocus={autoFocus}
+          rows={rows}
+          maxLength={6000}
+          disabled={disabled}
+          placeholder={placeholder}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          aria-label={ariaLabel}
+        />
+      )}
+    </>
+  )
+}
+
 export function MethodEditor({
   state,
   library,
@@ -194,22 +367,7 @@ export function MethodEditor({
             </details>
           )}
           {item.quote && <blockquote>“{item.quote}”</blockquote>}
-          {profile && (
-            <div className="method-preset-chips">
-              <span className="secondary">{t("methods.preset.quickApply")}</span>
-              {presets.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className="method-preset-chip"
-                  title={preset.summary}
-                  onClick={() => applyPreset(preset)}
-                >
-                  {preset.title}
-                </button>
-              ))}
-            </div>
-          )}
+          {profile && <ProfilePresetChips presets={presets} onPick={applyPreset} />}
           <label>
             {profile ? t("methods.editor.profileTitleLabel") : t("methods.editor.titleLabel")}
             <Input
@@ -238,66 +396,12 @@ export function MethodEditor({
             />
           </label>
           {profile && (
-            <details className="method-advanced-box">
-              <summary>
-                <span>{t("methods.editor.advancedRisk")}</span>
-                {(constraints.mode !== "none" || clauses.length > 0) && (
-                  <span className="jm-pill is-neutral">
-                    {t("methods.editor.configuredCount", {
-                      count:
-                        (constraints.mode !== "none"
-                          ? CONSTRAINT_FIELDS.filter(([field]) => constraints[field] != null).length
-                          : 0) + clauses.length,
-                    })}
-                  </span>
-                )}
-              </summary>
-              <div className="method-advanced-body">
-                <div className="method-core-guardrails-head">
-                  <span>{t("methods.constraints.modeLabel")}</span>
-                  <Select
-                    size="sm"
-                    aria-label={t("methods.constraints.modeLabel")}
-                    value={constraints.mode}
-                    onChange={(e) =>
-                      setConstraints({ ...constraints, mode: e.target.value as ConstraintMode })
-                    }
-                  >
-                    <option value="none">{t("methods.constraints.mode.none")}</option>
-                    <option value="guidance">{t("methods.constraints.mode.guidance")}</option>
-                    <option value="strict">{t("methods.constraints.mode.strict")}</option>
-                  </Select>
-                </div>
-                {constraints.mode !== "none" && (
-                  <div className="method-constraints-grid">
-                    {CONSTRAINT_FIELDS.map(([field, labelKey, isInt]) => (
-                      <label key={field}>
-                        {t(labelKey)}
-                        <Input
-                          type="number"
-                          step={isInt ? "1" : "0.5"}
-                          min={0}
-                          max={isInt ? 500 : 100}
-                          placeholder={t("journal.modal.optional")}
-                          value={
-                            constraints[field] !== null && constraints[field] !== undefined
-                              ? String(constraints[field])
-                              : ""
-                          }
-                          onChange={(e) =>
-                            setConstraints({
-                              ...constraints,
-                              [field]: parseOptNum(e.target.value, isInt),
-                            })
-                          }
-                        />
-                      </label>
-                    ))}
-                  </div>
-                )}
-                <PolicyClausesEditor clauses={clauses} onChange={setClauses} embedded />
-              </div>
-            </details>
+            <ProfileGuardrailsBox
+              constraints={constraints}
+              clauses={clauses}
+              onConstraintsChange={setConstraints}
+              onClausesChange={setClauses}
+            />
           )}
           {!profile && (
             <details className="method-advanced-box" open={Boolean(original && ruleExtrasCount > 0)}>
@@ -389,7 +493,8 @@ function Detail({
   onOpenEntry,
   onOpenDay,
   onOpenPlans,
-  onEditOverride,
+  hideEditAction = false,
+  hideEnabledPill = false,
 }: {
   item: Method
   library: MethodLibrary
@@ -399,7 +504,8 @@ function Detail({
   onOpenEntry?: (entry: JournalEntry) => void
   onOpenDay?: (sessionDate: string) => void
   onOpenPlans?: () => void
-  onEditOverride?: () => void
+  hideEditAction?: boolean
+  hideEnabledPill?: boolean
 }) {
   const { t } = useTranslation()
   const [history, show] = useState<Method[]>()
@@ -452,9 +558,11 @@ function Detail({
   return (
     <article className="method-detail">
       <div className="detail-top">
-        <span className={"jm-pill " + (item.enabled ? "is-pine" : "is-neutral")}>
-          {item.enabled ? t("common.enabled") : t("common.disabled")}
-        </span>
+        {!(hideEnabledPill && item.enabled) && (
+          <span className={"jm-pill " + (item.enabled ? "is-pine" : "is-neutral")}>
+            {item.enabled ? t("common.enabled") : t("common.disabled")}
+          </span>
+        )}
         {item.kind === "experience" && (
           <span className="jm-pill is-neutral">{t("methods.kind.experience")}</span>
         )}
@@ -473,14 +581,16 @@ function Detail({
               .catch((e) => notify(String(e)))
           }
         />
-        <IconButton
-          aria-label={t("methods.editMethod")}
-          title={t("common.edit")}
-          icon={<Pencil size={15} />}
-          size="small"
-          variant="tertiary"
-          onClick={() => (onEditOverride ? onEditOverride() : edit({ value: item, original: item }))}
-        />
+        {!hideEditAction && (
+          <IconButton
+            aria-label={t("methods.editMethod")}
+            title={t("common.edit")}
+            icon={<Pencil size={15} />}
+            size="small"
+            variant="tertiary"
+            onClick={() => edit({ value: item, original: item })}
+          />
+        )}
         <IconButton
           aria-label={t("methods.deleteMethod")}
           title={t("common.delete")}
@@ -692,8 +802,6 @@ function StrategyView({
   setDraft,
   onCancelEdit,
   onSave,
-  onToggleEnabled,
-  onResetDefault,
 }: {
   strategy: ResearchProtocol | null
   loading: boolean
@@ -704,8 +812,6 @@ function StrategyView({
   setDraft: (v: string) => void
   onCancelEdit: () => void
   onSave: () => void
-  onToggleEnabled: () => void
-  onResetDefault: () => void
 }) {
   const { t } = useTranslation()
   const [previewDraft, setPreviewDraft] = useState(false)
@@ -714,8 +820,18 @@ function StrategyView({
     if (!editing) setPreviewDraft(false)
   }, [editing])
 
-  if (loading || !strategy) {
+  if (loading) {
     return <LoadingPanel label={t("common.loading")} />
+  }
+
+  if (!strategy) {
+    return error ? (
+      <div className="notice" role="alert">
+        {error}
+      </div>
+    ) : (
+      <LoadingPanel label={t("common.loading")} />
+    )
   }
 
   const draftMatchesDefault = draft.trim() === strategy.defaultPrompt.trim() || draft.trim() === ""
@@ -724,74 +840,19 @@ function StrategyView({
   return (
     <div className="method-layout single">
       <article className="method-detail method-strategy-sheet">
-        <div className="detail-top">
-          <span className={"jm-pill " + (strategy.enabled ? "is-pine" : "is-neutral")}>
-            {strategy.enabled ? t("common.enabled") : t("common.disabled")}
-          </span>
-          <span className={"jm-pill " + (strategy.isCustom ? "is-bronze" : "is-neutral")}>
-            {strategy.isCustom ? t("methods.strategy.statusCustom") : t("methods.strategy.statusDefault")}
-          </span>
-          {strategy.updatedAt && <span className="secondary">{formatTimestamp(strategy.updatedAt)}</span>}
-          {!editing && strategy.isCustom && (
-            <Button
-              size="extra-small"
-              variant="tertiary"
-              disabled={saving}
-              iconLeft={<RotateCcw size={12} />}
-              onClick={onResetDefault}
-            >
-              {t("methods.strategy.resetDefault")}
-            </Button>
-          )}
-          {!editing && (
-            <Button size="extra-small" variant="secondary" disabled={saving} onClick={onToggleEnabled}>
-              {strategy.enabled ? t("common.disable") : t("common.enable")}
-            </Button>
-          )}
-        </div>
-
         {editing ? (
           <div className="method-strategy-editor">
-            <div className="method-strategy-editor-meta">
-              <div className="method-md-mode-tabs" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={!previewDraft}
-                  className={"method-md-tab" + (!previewDraft ? " is-active" : "")}
-                  onClick={() => setPreviewDraft(false)}
-                >
-                  {t("methods.strategy.tabWrite")}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={previewDraft}
-                  className={"method-md-tab" + (previewDraft ? " is-active" : "")}
-                  onClick={() => setPreviewDraft(true)}
-                >
-                  {t("methods.strategy.tabPreview")}
-                </button>
-              </div>
-              <span className="secondary">
-                {t("methods.strategy.markdownHint")} · {draft.length} / 6000
-              </span>
-            </div>
-            {previewDraft ? (
-              <div className="method-md-preview-box">
-                <MarkdownText text={draft.trim() || strategy.defaultPrompt} />
-              </div>
-            ) : (
-              <TextArea
-                autoFocus
-                rows={13}
-                maxLength={6000}
-                disabled={saving}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                aria-label={t("methods.tab.strategy")}
-              />
-            )}
+            <MarkdownEditorField
+              autoFocus
+              rows={13}
+              disabled={saving}
+              value={draft}
+              onChange={setDraft}
+              previewFallback={strategy.defaultPrompt}
+              ariaLabel={t("methods.tab.strategy")}
+              preview={previewDraft}
+              onPreviewChange={setPreviewDraft}
+            />
             {error && (
               <p role="alert" className="notice">
                 {error}
@@ -817,15 +878,8 @@ function StrategyView({
               </div>
             </div>
           </div>
-        ) : !strategy.enabled ? (
-          <div className="method-strategy-paused">
-            <p className="secondary">{t("methods.strategy.disabledDesc")}</p>
-            <Button size="small" variant="secondary" disabled={saving} onClick={onToggleEnabled}>
-              {t("methods.strategy.enableNow")}
-            </Button>
-          </div>
         ) : (
-          <MarkdownText text={strategy.effectivePrompt} className="method-strategy-md" />
+          <MarkdownText text={strategy.effectivePrompt} />
         )}
 
         {!editing && error && (
@@ -859,10 +913,6 @@ function ProfileInlineEditor({
   const [preview, setPreview] = useState(false)
   const constraints = draft.constraints ?? EMPTY_CONSTRAINTS
   const clauses = draft.clauses ?? []
-  const guardrailsCount =
-    (constraints.mode !== "none"
-      ? CONSTRAINT_FIELDS.filter(([field]) => constraints[field] != null).length
-      : 0) + clauses.length
 
   function applyPreset(preset: StylePreset) {
     setDraft((old) =>
@@ -880,24 +930,7 @@ function ProfileInlineEditor({
 
   return (
     <article className="method-detail method-strategy-sheet">
-      <div className="detail-top">
-        <span className="jm-pill is-pine">{t("methods.kind.profile")}</span>
-      </div>
-
-      <div className="method-preset-chips method-profile-chips">
-        <span className="secondary">{t("methods.preset.quickApply")}</span>
-        {presets.map((preset) => (
-          <button
-            key={preset.id}
-            type="button"
-            className="method-preset-chip"
-            title={preset.summary}
-            onClick={() => applyPreset(preset)}
-          >
-            {preset.title}
-          </button>
-        ))}
-      </div>
+      <ProfilePresetChips presets={presets} onPick={applyPreset} className="method-profile-chips" />
 
       <div className="method-strategy-editor">
         <label className="method-profile-title-field">
@@ -911,122 +944,27 @@ function ProfileInlineEditor({
           />
         </label>
 
-        <div className="method-strategy-editor-meta">
-          <div className="method-md-mode-tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={!preview}
-              className={"method-md-tab" + (!preview ? " is-active" : "")}
-              onClick={() => setPreview(false)}
-            >
-              {t("methods.strategy.tabWrite")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={preview}
-              className={"method-md-tab" + (preview ? " is-active" : "")}
-              onClick={() => setPreview(true)}
-            >
-              {t("methods.strategy.tabPreview")}
-            </button>
-          </div>
-          <span className="secondary">
-            {t("methods.strategy.markdownHint")} · {draft.body.length} / 6000
-          </span>
-        </div>
+        <MarkdownEditorField
+          autoFocus
+          rows={12}
+          disabled={saving}
+          placeholder={t("methods.empty.profile")}
+          previewFallback={t("methods.empty.profile")}
+          ariaLabel={t("methods.editor.bodyAria")}
+          value={draft.body}
+          onChange={(body) => setDraft((old) => (old ? { ...old, body } : old))}
+          preview={preview}
+          onPreviewChange={setPreview}
+        />
 
-        {preview ? (
-          <div className="method-md-preview-box">
-            <MarkdownText text={draft.body.trim() || t("methods.empty.profile")} />
-          </div>
-        ) : (
-          <TextArea
-            autoFocus
-            rows={12}
-            maxLength={6000}
-            disabled={saving}
-            placeholder={t("methods.empty.profile")}
-            value={draft.body}
-            onChange={(e) => setDraft((old) => (old ? { ...old, body: e.target.value } : old))}
-            aria-label={t("methods.editor.bodyAria")}
-          />
-        )}
-
-        <details className="method-advanced-box">
-          <summary>
-            <span>{t("methods.editor.advancedRisk")}</span>
-            {guardrailsCount > 0 && (
-              <span className="jm-pill is-neutral">
-                {t("methods.editor.configuredCount", { count: guardrailsCount })}
-              </span>
-            )}
-          </summary>
-          <div className="method-advanced-body">
-            <div className="method-core-guardrails-head">
-              <span>{t("methods.constraints.modeLabel")}</span>
-              <Select
-                size="sm"
-                aria-label={t("methods.constraints.modeLabel")}
-                value={constraints.mode}
-                onChange={(e) =>
-                  setDraft((old) =>
-                    old
-                      ? {
-                          ...old,
-                          constraints: { ...constraints, mode: e.target.value as ConstraintMode },
-                        }
-                      : old,
-                  )
-                }
-              >
-                <option value="none">{t("methods.constraints.mode.none")}</option>
-                <option value="guidance">{t("methods.constraints.mode.guidance")}</option>
-                <option value="strict">{t("methods.constraints.mode.strict")}</option>
-              </Select>
-            </div>
-            {constraints.mode !== "none" && (
-              <div className="method-constraints-grid">
-                {CONSTRAINT_FIELDS.map(([field, labelKey, isInt]) => (
-                  <label key={field}>
-                    {t(labelKey)}
-                    <Input
-                      type="number"
-                      step={isInt ? "1" : "0.5"}
-                      min={0}
-                      max={isInt ? 500 : 100}
-                      placeholder={t("journal.modal.optional")}
-                      value={
-                        constraints[field] !== null && constraints[field] !== undefined
-                          ? String(constraints[field])
-                          : ""
-                      }
-                      onChange={(e) =>
-                        setDraft((old) =>
-                          old
-                            ? {
-                                ...old,
-                                constraints: {
-                                  ...constraints,
-                                  [field]: parseOptNum(e.target.value, isInt),
-                                },
-                              }
-                            : old,
-                        )
-                      }
-                    />
-                  </label>
-                ))}
-              </div>
-            )}
-            <PolicyClausesEditor
-              clauses={clauses}
-              onChange={(nextClauses) => setDraft((old) => (old ? { ...old, clauses: nextClauses } : old))}
-              embedded
-            />
-          </div>
-        </details>
+        <ProfileGuardrailsBox
+          constraints={constraints}
+          clauses={clauses}
+          onConstraintsChange={(nextConstraints) =>
+            setDraft((old) => (old ? { ...old, constraints: nextConstraints } : old))
+          }
+          onClausesChange={(nextClauses) => setDraft((old) => (old ? { ...old, clauses: nextClauses } : old))}
+        />
 
         {error && (
           <p role="alert" className="notice">
@@ -1212,22 +1150,18 @@ export function MethodsPage({
     setEditingStrategy(true)
   }
 
-  async function saveStrategy(nextEnabled: boolean, rawText: string) {
+  async function saveStrategy(rawText: string) {
     if (!strategy || strategySaving) return
     setStrategySaving(true)
     setStrategyError("")
     try {
       const trimmed = rawText.trim()
       const customToSave = trimmed === "" || trimmed === strategy.defaultPrompt.trim() ? "" : rawText
-      const saved = await saveResearchProtocol(nextEnabled, customToSave, resolvedLocale)
+      const saved = await saveResearchProtocol(customToSave, resolvedLocale)
       setStrategy(saved)
       setEditingStrategy(false)
       notify(
-        !saved.enabled
-          ? t("methods.strategy.savedDisabledToast")
-          : saved.isCustom
-            ? t("methods.strategy.savedCustomToast")
-            : t("methods.strategy.savedDefaultToast"),
+        saved.isCustom ? t("methods.strategy.savedCustomToast") : t("methods.strategy.savedDefaultToast"),
       )
     } catch (e) {
       setStrategyError(localizeIpcMessage(String(e)))
@@ -1335,7 +1269,6 @@ export function MethodsPage({
             onClick={() => library.select("strategy")}
           >
             {t("methods.tab.strategy")}
-            {strategy && !strategy.enabled && <span>{t("common.disabled")}</span>}
           </button>
           <button
             type="button"
@@ -1412,9 +1345,7 @@ export function MethodsPage({
               setEditingStrategy(false)
               setStrategyError("")
             }}
-            onSave={() => void saveStrategy(true, strategyDraft)}
-            onToggleEnabled={() => strategy && void saveStrategy(!strategy.enabled, strategy.customPrompt)}
-            onResetDefault={() => void saveStrategy(true, "")}
+            onSave={() => void saveStrategy(strategyDraft)}
           />
         ) : loading ? (
           <LoadingPanel label={t("common.loading")} />
@@ -1476,7 +1407,7 @@ export function MethodsPage({
                     onOpenEntry={onOpenEntry}
                     onOpenDay={onOpenDay}
                     onOpenPlans={onOpenPlans}
-                    onEditOverride={() => startEditProfile(activeProfile)}
+                    hideEditAction
                   />
                 )
               )}
@@ -1508,7 +1439,8 @@ export function MethodsPage({
                 onOpenEntry={onOpenEntry}
                 onOpenDay={onOpenDay}
                 onOpenPlans={onOpenPlans}
-                onEditOverride={() => startEditProfile(activeProfile)}
+                hideEditAction
+                hideEnabledPill
               />
             </div>
           ) : (

@@ -234,7 +234,6 @@ export function SettingsPage({
     general: false,
     sources: false,
   })
-  const [sourcesAdvancedOpen, setSourcesAdvancedOpen] = useState(false)
 
   function handleToggle(id: SectionId, nextOpen: boolean) {
     setOpenSections((prev) => (prev[id] === nextOpen ? prev : { ...prev, [id]: nextOpen }))
@@ -432,43 +431,29 @@ export function SettingsPage({
                       <CustomRssSection onChanged={onKeysChanged} notify={notify} />
                       <LocalMcpSection epoch={catalog.epoch} notify={notify} />
                       {(date || catalog.tools.some((tool) => tool.name === "reports")) && (
-                        <details
-                          className="settings-advanced-details"
-                          open={sourcesAdvancedOpen || Boolean(date)}
-                          onToggle={(event) => setSourcesAdvancedOpen(event.currentTarget.open)}
-                        >
-                          <summary className="settings-advanced-summary">
-                            <span>{t("settings.sourcesAdvanced")}</span>
-                            {date && (
-                              <span className="settings-status-pill is-warn">
-                                {t("settings.filingsCutoffBadge", { date })}
-                              </span>
-                            )}
-                          </summary>
-                          <div className="settings-group settings-filings-bar">
+                        <div className="settings-group settings-filings-bar">
+                          <div>
                             <div>
-                              <div>
-                                <label htmlFor="filings-date">{t("settings.filingsDateLabel")}</label>
-                                <p>{t("settings.filingsDateDesc")}</p>
-                              </div>
-                              <div className="filings-date">
-                                <Input
-                                  id="filings-date"
-                                  size="small"
-                                  type="date"
-                                  max={today}
-                                  value={date || today}
-                                  onChange={(event) => setDate(event.target.value)}
-                                />
-                                {date && (
-                                  <Button size="small" variant="tertiary" onClick={() => setDate("")}>
-                                    {t("common.latest")}
-                                  </Button>
-                                )}
-                              </div>
+                              <label htmlFor="filings-date">{t("settings.filingsDateLabel")}</label>
+                              <p>{t("settings.filingsDateDesc")}</p>
+                            </div>
+                            <div className="filings-date">
+                              <Input
+                                id="filings-date"
+                                size="small"
+                                type="date"
+                                max={today}
+                                value={date || today}
+                                onChange={(event) => setDate(event.target.value)}
+                              />
+                              {date && (
+                                <Button size="small" variant="tertiary" onClick={() => setDate("")}>
+                                  {t("common.latest")}
+                                </Button>
+                              )}
                             </div>
                           </div>
-                        </details>
+                        </div>
                       )}
                     </>
                   }

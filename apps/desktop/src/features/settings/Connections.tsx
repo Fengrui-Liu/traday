@@ -215,9 +215,92 @@ function DataSourceKeyPanel({
   )
 }
 
+function TableConnectForm({
+  proposal,
+  provider,
+  providerLabel,
+  busy,
+  onCancel,
+  onSubmit,
+}: {
+  proposal?: TableInput
+  provider: string
+  providerLabel: string
+  busy: boolean
+  onCancel: () => void
+  onSubmit: (table: TableInput, useAiDesign: boolean) => void
+}) {
+  const { t } = useTranslation()
+  const [design, setDesign] = useState(!!provider)
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        const values = new FormData(e.currentTarget)
+        const get = (key: string) => String(values.get(key) ?? "").trim()
+        onSubmit({ name: get("name"), url: get("url"), path: get("path") }, design)
+      }}
+    >
+      <label>
+        {t("conn.nameLabel")}
+        <Input defaultValue={proposal?.name} name="name" maxLength={48} required autoFocus />
+      </label>
+      <label>
+        {t("conn.urlLabel")}
+        <Input
+          defaultValue={proposal?.url}
+          name="url"
+          type="url"
+          maxLength={1024}
+          placeholder={t("conn.urlPlaceholder")}
+          required
+        />
+      </label>
+      <label>
+        {t("conn.pathLabel")}
+        <Input
+          defaultValue={proposal?.path}
+          name="path"
+          maxLength={160}
+          placeholder={t("conn.pathPlaceholder")}
+        />
+      </label>
+      {provider && (
+        <SwitchItem
+          checked={design}
+          label={t("conn.designSchemaLabel", { provider: providerLabel })}
+          description={t("conn.designSchemaDesc")}
+          onChange={setDesign}
+        />
+      )}
+      <p>
+        {t("conn.tableNote")}
+        {!provider && " " + t("conn.tableNoProvider")}
+      </p>
+      <div className="actions">
+        <Button variant="secondary" size="small" type="button" disabled={busy} onClick={onCancel}>
+          {t("common.cancel")}
+        </Button>
+        <Button size="small" disabled={busy} type="submit">
+          {busy ? t("conn.validatingTable") : t("conn.validateTable")}
+        </Button>
+      </div>
+    </form>
+  )
+}
+
+function providerDisplayLabel(provider: string, t: (key: TranslationKey) => string) {
+  return provider === "codex"
+    ? t("model.codex")
+    : provider === "claude"
+      ? t("model.claude")
+      : provider === "antigravity"
+        ? t("model.antigravity")
+        : t("model.compatibleApi")
+}
+
 export function ConnectionsPanel({
   configure,
-  proposal,
   provider,
   httpId,
   inline = false,
@@ -228,7 +311,6 @@ export function ConnectionsPanel({
   configure: (next: Catalog) => void
   provider: string
   httpId?: string
-  proposal?: TableInput
   inline?: boolean
   footerSlot?: ReactNode
   onKeysChanged?: () => void
@@ -237,8 +319,7 @@ export function ConnectionsPanel({
   const { t } = useTranslation()
   const { catalog } = useContext(DataContext)
   const { epoch } = catalog
-  const [design, setDesign] = useState(!!provider)
-  const [add, show] = useState<AddMode>(proposal ? "table" : null)
+  const [add, show] = useState<AddMode>(null)
   const [busy, wait] = useState(false)
   const [remove, confirm] = useState("")
   const [message, report] = useState("")
@@ -279,14 +360,7 @@ export function ConnectionsPanel({
     }
   }
 
-  const providerLabel =
-    provider === "codex"
-      ? t("model.codex")
-      : provider === "claude"
-        ? t("model.claude")
-        : provider === "antigravity"
-          ? t("model.antigravity")
-          : t("model.compatibleApi")
+  const providerLabel = providerDisplayLabel(provider, t)
 
   const finnhubConfigured = keys?.finnhub.configured ?? false
   const finnhubSource = keys?.finnhub.source ?? ""
@@ -297,66 +371,22 @@ export function ConnectionsPanel({
     <div className={inline ? "connections is-inline" : "connections"}>
       <p className={inline ? "connections-intro" : undefined}>{t("conn.intro")}</p>
       {add === "table" ? (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            const values = new FormData(e.currentTarget)
-            const get = (key: string) => String(values.get(key) ?? "").trim()
+        <TableConnectForm
+          provider={provider}
+          providerLabel={providerLabel}
+          busy={busy}
+          onCancel={() => show(null)}
+          onSubmit={(table, useAiDesign) =>
             void perform(() =>
               connectTable(
                 epoch,
-                { name: get("name"), url: get("url"), path: get("path") },
-                design && provider ? (provider as Provider) : undefined,
+                table,
+                useAiDesign && provider ? (provider as Provider) : undefined,
                 httpId,
               ),
             )
-          }}
-        >
-          <label>
-            {t("conn.nameLabel")}
-            <Input defaultValue={proposal?.name} name="name" maxLength={48} required autoFocus />
-          </label>
-          <label>
-            {t("conn.urlLabel")}
-            <Input
-              defaultValue={proposal?.url}
-              name="url"
-              type="url"
-              maxLength={1024}
-              placeholder={t("conn.urlPlaceholder")}
-              required
-            />
-          </label>
-          <label>
-            {t("conn.pathLabel")}
-            <Input
-              defaultValue={proposal?.path}
-              name="path"
-              maxLength={160}
-              placeholder={t("conn.pathPlaceholder")}
-            />
-          </label>
-          {provider && (
-            <SwitchItem
-              checked={design}
-              label={t("conn.designSchemaLabel", { provider: providerLabel })}
-              description={t("conn.designSchemaDesc")}
-              onChange={setDesign}
-            />
-          )}
-          <p>
-            {t("conn.tableNote")}
-            {!provider && " " + t("conn.tableNoProvider")}
-          </p>
-          <div className="actions">
-            <Button variant="secondary" size="small" type="button" disabled={busy} onClick={() => show(null)}>
-              {t("common.cancel")}
-            </Button>
-            <Button size="small" disabled={busy} type="submit">
-              {busy ? t("conn.validatingTable") : t("conn.validateTable")}
-            </Button>
-          </div>
-        </form>
+          }
+        />
       ) : add === "mcp" ? (
         <form
           onSubmit={(e) => {
@@ -626,15 +656,54 @@ export function Connections({
   proposal?: TableInput
 }) {
   const { t } = useTranslation()
+  const { catalog } = useContext(DataContext)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState("")
+
+  if (proposal) {
+    return (
+      <Modal title={t("conn.addJsonTable")} close={() => !busy && close()}>
+        <div className="connections">
+          <TableConnectForm
+            proposal={proposal}
+            provider={provider}
+            providerLabel={providerDisplayLabel(provider, t)}
+            busy={busy}
+            onCancel={close}
+            onSubmit={(table, useAiDesign) => {
+              if (busy) return
+              setBusy(true)
+              setMessage("")
+              void connectTable(
+                catalog.epoch,
+                table,
+                useAiDesign && provider ? (provider as Provider) : undefined,
+                httpId,
+              )
+                .then((next) => {
+                  configure(next)
+                  close()
+                })
+                .catch((e) => {
+                  const msg = String(e)
+                  setMessage(Object.hasOwn(en, msg) ? t(msg as TranslationKey) : msg)
+                })
+                .finally(() => setBusy(false))
+            }}
+          />
+          {message && (
+            <div className="notice" role="alert">
+              {message}
+            </div>
+          )}
+        </div>
+      </Modal>
+    )
+  }
+
   return (
     <Modal title={t("conn.title")} close={close}>
-      <ConnectionsPanel
-        configure={configure}
-        proposal={proposal}
-        provider={provider}
-        httpId={httpId}
-        onClose={close}
-      />
+      <ConnectionsPanel configure={configure} provider={provider} httpId={httpId} onClose={close} />
     </Modal>
   )
 }

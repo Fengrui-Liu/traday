@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { Button } from "@openuidev/react-ui"
+import { Button, IconButton } from "@openuidev/react-ui"
 import {
-  ArrowDown,
   ArrowLeft,
-  ArrowRight,
-  ArrowUp,
   BookOpen,
   Calendar,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   History,
   Link2,
@@ -21,6 +20,7 @@ import {
 import { LoadingPanel } from "../../components/Controls"
 import { MarkdownText } from "../../components/MarkdownText"
 import { MetricTerm } from "../../components/MetricTerm"
+import { Modal } from "../../components/Modal"
 import { getResolvedLocale } from "../../lib/i18n"
 import { openExternalUrl } from "../../lib/ipc"
 import { listMethods } from "../../lib/ipc/methods"
@@ -36,6 +36,7 @@ import {
   formatRatio,
   formatShortMonthDay,
   formatSignedPct,
+  formatStalenessReasonLabel,
   formatTargetPrice,
   isReviewDateDueForCompletion,
   pinnedMethodKey,
@@ -48,7 +49,6 @@ import {
 } from "./index"
 import { JournalClaimsSection } from "./JournalClaimsSection"
 import { PriceTargetChart } from "./PriceTargetChart"
-import { formatStalenessReasonLabel } from "./ResearchRunModal"
 import type { JournalStore } from "./useJournal"
 
 type DetailTab = "summary" | "history" | "methods"
@@ -342,15 +342,22 @@ export function StockDetailView({
       ? ((livePrice - entry.targetBase) / entry.targetBase) * 100
       : null
   const isLatestForSymbol = entry.sessionDate === latestDateForSymbol
+  const hasRevisions = versions.length > 1 || entry.revision > 1
   const pendingReview = journal.matrix.latestDueIds.has(entry.id)
   const staleInfo = journal.bundle.staleEntries?.[entry.id]
   const returnToTimeline = journal.view.mode === "detail" && journal.view.returnTo?.mode === "timeline"
   const dateLocale = getResolvedLocale() === "en" ? "en-US" : "zh-CN"
 
+  useEffect(() => {
+    if (tab === "history" && !loadingHistory && !hasRevisions) {
+      setTab("summary")
+    }
+  }, [tab, loadingHistory, hasRevisions])
+
   return (
     <div className="jd-root jd-detail-root">
       <div className="jd-top-chrome">
-        {/* Header + Streamlined Inline 4-Way Matrix D-Pad */}
+        {/* Header + Clean Prev/Next Session Navigation */}
         <header className="jd-header">
           <div className="jd-id-block">
             <Button
@@ -371,8 +378,8 @@ export function StockDetailView({
                       ? ` · ${ticker.companyName}`
                       : ""}
                 </h1>
-                {isLatestForSymbol && (
-                  <span className="jm-pill is-pine">{t("journal.detail.latestRecord")}</span>
+                {!isLatestForSymbol && (
+                  <span className="jm-pill is-neutral">{t("journal.detail.historicalRecord")}</span>
                 )}
                 {pendingReview && (
                   <span className="jm-pill is-bronze">
@@ -412,62 +419,38 @@ export function StockDetailView({
             </div>
           </div>
 
-          {/* Signature 4-Way Matrix D-Pad (inline, zero bulky card frame) */}
-          <div className="jd-dpad-box">
-            <div className="jd-dpad-hints">
-              <div>
-                {t("journal.detail.dpadVertical", { symbol: entry.symbol })}
-                {(neighbors.up || neighbors.down) && (
-                  <span>
-                    {" "}
-                    ({neighbors.up ? formatShortMonthDay(neighbors.up.sessionDate) : "—"} /{" "}
-                    {neighbors.down ? formatShortMonthDay(neighbors.down.sessionDate) : "—"})
-                  </span>
-                )}
-              </div>
-              <div>
-                {t("journal.detail.dpadHorizontal")}
-                {(neighbors.left || neighbors.right) && (
-                  <span>
-                    {" "}
-                    ({neighbors.left?.symbol ?? "—"} / {neighbors.right?.symbol ?? "—"})
-                  </span>
-                )}
-              </div>
+          {(neighbors.down || neighbors.up) && (
+            <div className="jd-header-nav">
+              <Button
+                size="small"
+                variant="secondary"
+                disabled={!neighbors.down}
+                iconLeft={<ChevronLeft size={13} />}
+                title={
+                  neighbors.down
+                    ? t("journal.detail.olderSession", { date: neighbors.down.sessionDate })
+                    : t("journal.detail.noOlderSession")
+                }
+                onClick={() => neighbors.down && journal.openDetail(neighbors.down)}
+              >
+                {neighbors.down ? formatShortMonthDay(neighbors.down.sessionDate) : t("journal.day.older")}
+              </Button>
+              <Button
+                size="small"
+                variant="secondary"
+                disabled={!neighbors.up}
+                iconRight={<ChevronRight size={13} />}
+                title={
+                  neighbors.up
+                    ? t("journal.detail.newerSession", { date: neighbors.up.sessionDate })
+                    : t("journal.detail.noNewerSession")
+                }
+                onClick={() => neighbors.up && journal.openDetail(neighbors.up)}
+              >
+                {neighbors.up ? formatShortMonthDay(neighbors.up.sessionDate) : t("common.latest")}
+              </Button>
             </div>
-            <div className="jd-dpad" role="group" aria-label={t("journal.detail.dpadAria")}>
-              {(
-                [
-                  ["up", "Up", ArrowUp],
-                  ["left", "Left", ArrowLeft],
-                  ["down", "Down", ArrowDown],
-                  ["right", "Right", ArrowRight],
-                ] as const
-              ).map(([dir, cap, Icon]) => {
-                const target = neighbors[dir]
-                return (
-                  <button
-                    key={dir}
-                    type="button"
-                    className={`jd-dpad-btn is-${dir}-btn`}
-                    disabled={!target}
-                    title={
-                      target
-                        ? t(`journal.detail.dpad${cap}`, {
-                            date: target.sessionDate,
-                            symbol: target.symbol,
-                          })
-                        : t(`journal.detail.dpad${cap}None`)
-                    }
-                    aria-label={t(`journal.detail.dpad${cap}Aria`)}
-                    onClick={() => target && journal.openDetail(target)}
-                  >
-                    <Icon size={13} />
-                  </button>
-                )
-              })}
-            </div>
-          </div>
+          )}
         </header>
 
         {/* Inner Tabs + Actions (unified .wp-bar.is-section-tabs) */}
@@ -482,15 +465,17 @@ export function StockDetailView({
             >
               {t("journal.detail.tabSummary")}
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "history"}
-              className={"wp-tab" + (tab === "history" ? " is-active" : "")}
-              onClick={() => setTab("history")}
-            >
-              {t("journal.detail.tabHistory")} <span>{versions.length || entry.revision}</span>
-            </button>
+            {hasRevisions && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "history"}
+                className={"wp-tab" + (tab === "history" ? " is-active" : "")}
+                onClick={() => setTab("history")}
+              >
+                {t("journal.detail.tabHistory")} <span>{versions.length || entry.revision}</span>
+              </button>
+            )}
             <button
               type="button"
               role="tab"
@@ -522,6 +507,15 @@ export function StockDetailView({
             >
               {t("journal.detail.editFields")}
             </Button>
+            <IconButton
+              size="small"
+              variant="tertiary"
+              icon={<Trash2 size={14} />}
+              aria-label={t("journal.detail.deleteRecord")}
+              title={t("journal.detail.deleteRecord")}
+              disabled={journal.busy}
+              onClick={() => setConfirmDelete(true)}
+            />
             <Button size="small" iconLeft={<MessageSquareText size={13} />} onClick={askAssistant}>
               {t("journal.detail.askBear")}
             </Button>
@@ -755,28 +749,29 @@ export function StockDetailView({
             <section className="jd-card">
               <div className="jd-card-head">
                 <h2>{t("journal.detail.thesisHeading")}</h2>
-                <div className="jd-head-pills">
-                  <span className={`jm-pill jm-stance-${entry.stance}`}>
-                    {t(`journal.stance.${entry.stance}`)}
-                  </span>
-                  {entry.direction && (
-                    <span
-                      className={
-                        "jm-pill " +
-                        (entry.direction === "no_consensus"
-                          ? "is-bronze"
-                          : entry.direction === "bullish"
-                            ? "is-pine"
-                            : "is-neutral")
-                      }
-                    >
-                      {t(`journal.direction.${entry.direction}`)}
-                    </span>
-                  )}
-                  {entry.conviction && (
-                    <span className="jm-pill is-neutral">{t(`journal.conviction.${entry.conviction}`)}</span>
-                  )}
-                </div>
+                {(entry.direction || entry.conviction) && (
+                  <div className="jd-head-pills">
+                    {entry.direction && (
+                      <span
+                        className={
+                          "jm-pill " +
+                          (entry.direction === "no_consensus"
+                            ? "is-bronze"
+                            : entry.direction === "bullish"
+                              ? "is-pine"
+                              : "is-neutral")
+                        }
+                      >
+                        {t(`journal.direction.${entry.direction}`)}
+                      </span>
+                    )}
+                    {entry.conviction && (
+                      <span className="jm-pill is-neutral">
+                        {t(`journal.conviction.${entry.conviction}`)}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <MarkdownText text={entry.analysis || entry.summary} />
@@ -914,30 +909,6 @@ export function StockDetailView({
           <section className="jd-card">
             <div className="jd-card-head">
               <h2>{t("journal.detail.historyHeading")}</h2>
-              {confirmDelete ? (
-                <div className="jd-head-pills">
-                  <Button size="small" variant="tertiary" onClick={() => setConfirmDelete(false)}>
-                    {t("common.cancel")}
-                  </Button>
-                  <Button
-                    size="small"
-                    buttonType="destructive"
-                    disabled={journal.busy}
-                    onClick={() => void removeEntry()}
-                  >
-                    {t("journal.detail.confirmDeleteRecord")}
-                  </Button>
-                </div>
-              ) : (
-                <Button
-                  size="small"
-                  variant="tertiary"
-                  iconLeft={<Trash2 size={13} />}
-                  onClick={() => setConfirmDelete(true)}
-                >
-                  {t("journal.detail.deleteRecord")}
-                </Button>
-              )}
             </div>
 
             {loadingHistory ? (
@@ -947,7 +918,11 @@ export function StockDetailView({
                 {versions.map((v) => (
                   <article key={v.revision} className="jd-history-item">
                     <div className="jd-history-head">
-                      <span className="jm-pill is-pine">v{v.revision}</span>
+                      <span
+                        className={"jm-pill " + (v.revision === entry.revision ? "is-pine" : "is-neutral")}
+                      >
+                        v{v.revision}
+                      </span>
                       <span className={`jm-pill jm-stance-${v.stance}`}>
                         {t(`journal.stance.${v.stance}`)}
                       </span>
@@ -1164,6 +1139,33 @@ export function StockDetailView({
             </>
           )}
         </footer>
+      )}
+
+      {confirmDelete && (
+        <Modal
+          title={t("journal.detail.deleteConfirmTitle", { symbol: entry.symbol, date: entry.sessionDate })}
+          close={() => !journal.busy && setConfirmDelete(false)}
+        >
+          <p>{t("journal.detail.deleteConfirmDesc")}</p>
+          <div className="actions">
+            <Button
+              size="small"
+              variant="tertiary"
+              disabled={journal.busy}
+              onClick={() => setConfirmDelete(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              size="small"
+              buttonType="destructive"
+              disabled={journal.busy}
+              onClick={() => void removeEntry()}
+            >
+              {t("journal.detail.confirmDeleteRecord")}
+            </Button>
+          </div>
+        </Modal>
       )}
     </div>
   )
