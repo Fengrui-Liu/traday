@@ -2588,12 +2588,16 @@ mod tests {
         let db = store::open(Path::new(":memory:")).unwrap();
         let wh = Warehouse::temporary();
 
-        // Seed stock_daily bars for NVDA: day 1 low dips to 94.5 (triggers <= 95 entry limit),
-        // while AMD stays at 150 (never triggers <= 120 limit, which expires after 2026-04-10).
+        // Seed stock_daily bars for NVDA:
+        // - 2026-04-01 has an intraday morning low of 94.0 (before the 16:00 ET close anchor at 100.0),
+        //   which MUST NOT trigger a buy limit recorded at 2026-04-01 close.
+        // - 2026-04-02 dips to 94.5 (subsequent session -> triggers <= 95 entry limit).
+        // Meanwhile AMD stays at 150 (never triggers <= 120 limit, which expires after 2026-04-10).
         wh.with(|c| {
             c.execute(
                 "INSERT INTO stock_daily(symbol,trade_date,close,observed_at,open,high,low,volume,source)
-                 VALUES('NVDA','2026-04-02',98.0,'2026-04-02T20:00:00Z',99.0,100.0,94.5,1000,'yahoo'),
+                 VALUES('NVDA','2026-04-01',100.0,'2026-04-01T20:00:00Z',96.0,101.0,94.0,1000,'yahoo'),
+                       ('NVDA','2026-04-02',98.0,'2026-04-02T20:00:00Z',99.0,100.0,94.5,1000,'yahoo'),
                        ('AMD','2026-04-05',150.0,'2026-04-05T20:00:00Z',149.0,152.0,148.0,1000,'yahoo')",
                 [],
             )?;
@@ -2652,6 +2656,21 @@ mod tests {
             "codex",
         )
         .unwrap();
+
+        // On the observation day itself (2026-04-01), morning low 94.0 must stay Pending (not Triggered or MissingPrice).
+        let same_day = compute_realizations(std::slice::from_ref(&saved_nvda), &wh, "2026-04-01");
+        let nvda_same_day = &same_day[&saved_nvda.id].condition_evaluations[0];
+        assert_eq!(nvda_same_day.status, ConditionEvalStatus::Pending);
+        assert_eq!(nvda_same_day.trigger_date, None);
+
+        // If anchor_observed_at is on 2026-04-02 close, 2026-04-02 low 94.5 must also be excluded.
+        let mut late_obs = saved_nvda.clone();
+        late_obs.anchor_observed_at = "2026-04-02T20:00:00Z".into();
+        let late_reals = compute_realizations(std::slice::from_ref(&late_obs), &wh, "2026-04-02");
+        assert_eq!(
+            late_reals[&late_obs.id].condition_evaluations[0].status,
+            ConditionEvalStatus::Pending
+        );
 
         let reals =
             compute_realizations(&[saved_nvda.clone(), saved_amd.clone()], &wh, "2026-04-15");
